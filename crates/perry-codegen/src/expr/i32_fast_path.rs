@@ -1898,8 +1898,12 @@ fn lower_expr_native_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
                     // so the double slot may hold `undefined`: ToInt32 gives 0
                     // where a bare `fptosi` is poison.
                     ctx.toint32_wrap(&d)
+                } else if is_known_i32_range(ctx, e) {
+                    // A bare `fptosi f64 -> i32` on a local whose value can
+                    // exceed i32::MAX (e.g. a `>>> 0` reassignment) is poison.
+                    ctx.block().toint32_fast(&d)
                 } else {
-                    ctx.block().fptosi(DOUBLE, &d, I32)
+                    ctx.block().toint32(&d)
                 }
             }
         }
@@ -1988,7 +1992,11 @@ fn lower_expr_native_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
                 // elsewhere, so optimized IR can still collapse this bridge.
                 None => {
                     let d = lower_expr(ctx, e)?;
-                    ctx.block().fptosi(DOUBLE, &d, I32)
+                    if is_known_i32_range(ctx, e) {
+                        ctx.block().toint32_fast(&d)
+                    } else {
+                        ctx.block().toint32(&d)
+                    }
                 }
             }
         }
@@ -2022,9 +2030,21 @@ fn lower_expr_native_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
             i32_from_indexed_get_lowered(ctx, lowered)
         }
         // Fallback for other expressions.
+        //
+        // A bare `fptosi f64 -> i32` here is LLVM poison for values outside
+        // [i32::MIN, i32::MAX] — in particular for the UNSIGNED [2^31, 2^32)
+        // range, which JS `>>>`/bitwise chains routinely produce (an array
+        // element holding a `>>> 0` result, e.g. SHA-256 state words, would
+        // collapse to 0x80000000). Mirror the guarded F64 arm above: use
+        // `toint32_fast` only when the i32-RANGE proof holds, otherwise the
+        // exact `toint32` (NaN/±Inf -> 0, i64-truncate, wrap mod 2^32).
         _ => {
             let d = lower_expr(ctx, e)?;
-            ctx.block().fptosi(DOUBLE, &d, I32)
+            if is_known_i32_range(ctx, e) {
+                ctx.block().toint32_fast(&d)
+            } else {
+                ctx.block().toint32(&d)
+            }
         }
     };
     let lowered = i32_lowered(value);
