@@ -104,8 +104,8 @@ unsafe fn alloc_iterator(arr_ptr: *mut ArrayHeader, kind: i32) -> f64 {
 
 /// `arr.values()` iterator — yields each element value.
 pub fn array_values_iter(arr_f64: f64) -> f64 {
-    if super::generic::is_generic_arraylike_receiver(arr_f64) {
-        return unsafe { alloc_iterator_backing(arr_f64, KIND_PROXY_VALUES) };
+    if let Some(receiver) = super::generic::generic_arraylike_receiver(arr_f64) {
+        return unsafe { alloc_iterator_backing(receiver, KIND_PROXY_VALUES) };
     }
     let arr_ptr = unbox_array_ptr(arr_f64);
     if arr_ptr.is_null() {
@@ -116,8 +116,8 @@ pub fn array_values_iter(arr_f64: f64) -> f64 {
 
 /// `arr.keys()` iterator — yields each index `0..length`.
 pub fn array_keys_iter(arr_f64: f64) -> f64 {
-    if super::generic::is_generic_arraylike_receiver(arr_f64) {
-        return unsafe { alloc_iterator_backing(arr_f64, KIND_PROXY_KEYS) };
+    if let Some(receiver) = super::generic::generic_arraylike_receiver(arr_f64) {
+        return unsafe { alloc_iterator_backing(receiver, KIND_PROXY_KEYS) };
     }
     let arr_ptr = unbox_array_ptr(arr_f64);
     if arr_ptr.is_null() {
@@ -128,8 +128,8 @@ pub fn array_keys_iter(arr_f64: f64) -> f64 {
 
 /// `arr.entries()` iterator — yields `[index, value]` pairs.
 pub fn array_entries_iter(arr_f64: f64) -> f64 {
-    if super::generic::is_generic_arraylike_receiver(arr_f64) {
-        return unsafe { alloc_iterator_backing(arr_f64, KIND_PROXY_ENTRIES) };
+    if let Some(receiver) = super::generic::generic_arraylike_receiver(arr_f64) {
+        return unsafe { alloc_iterator_backing(receiver, KIND_PROXY_ENTRIES) };
     }
     let arr_ptr = unbox_array_ptr(arr_f64);
     if arr_ptr.is_null() {
@@ -392,19 +392,22 @@ unsafe fn collection_iter_obj_for_receiver(arr: *const ArrayHeader, kind: u8) ->
     // NOT a fetch-band handle): the #597 any-typed fold lands here too, e.g.
     // `const sp = new URL(u).searchParams; sp.entries()` where `sp`'s static
     // type erased to Any. Reading the params object as an `ArrayHeader`
-    // yielded an EMPTY iterator. Materialize the requested view as an eager
-    // array and drive it with the standard array iterator object.
+    // yielded an EMPTY iterator. Answer with its URLSearchParams Iterator of
+    // the requested kind.
     {
         let obj = raw as *mut crate::object::ObjectHeader;
         if crate::url_hooks::shape_is_url_search_params(obj) {
-            let boxed = match kind {
-                1 => crate::url_hooks::url_search_params_keys_arr(obj),
-                2 => crate::url_hooks::url_search_params_entries_arr(obj),
-                _ => crate::url_hooks::url_search_params_values_arr(obj),
-            };
-            let ptr = (boxed.to_bits() & 0x0000_FFFF_FFFF_FFFF) as *const ArrayHeader;
-            if !ptr.is_null() {
-                return Some(array_iter_obj_raw(ptr, KIND_VALUES));
+            let iter = crate::url_hooks::url_search_params_iterator(
+                obj,
+                match kind {
+                    1 => crate::url_hooks::USP_ITER_KEYS,
+                    2 => crate::url_hooks::USP_ITER_ENTRIES,
+                    _ => crate::url_hooks::USP_ITER_VALUES,
+                },
+            );
+            let ptr = (iter.to_bits() & crate::value::POINTER_MASK) as i64;
+            if ptr != 0 {
+                return Some(ptr);
             }
         }
     }
@@ -526,7 +529,7 @@ unsafe fn route_iter_obj_receiver(arr: *const ArrayHeader, kind: u8) -> IterRece
     );
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_values_iter_obj(arr: *const ArrayHeader) -> i64 {
     unsafe {
         let arr = match route_iter_obj_receiver(arr, 0) {
@@ -542,7 +545,7 @@ pub extern "C" fn js_array_values_iter_obj(arr: *const ArrayHeader) -> i64 {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_keys_iter_obj(arr: *const ArrayHeader) -> i64 {
     unsafe {
         let arr = match route_iter_obj_receiver(arr, 1) {
@@ -558,7 +561,7 @@ pub extern "C" fn js_array_keys_iter_obj(arr: *const ArrayHeader) -> i64 {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_entries_iter_obj(arr: *const ArrayHeader) -> i64 {
     unsafe {
         let arr = match route_iter_obj_receiver(arr, 2) {

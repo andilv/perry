@@ -60,8 +60,9 @@ fn an_escaped_array_keeps_its_own_length() {
     for units in [false, true] {
         let v = lengths(
             r#"
+            declare function opaque(): any;
             function main() {
-                const ext: any = (globalThis as any)[process.argv[2]];
+                const ext: any = opaque();
                 const a = [1, 2];
                 ext(a);
                 console.log(a.length);
@@ -127,7 +128,7 @@ fn an_array_made_through_a_written_constructor_is_no_array() {
                 let v = lengths(
                     &format!(
                         r#"
-                    const ext: any = (globalThis as any)[process.argv[3]];
+                    declare function opaque(): any; const ext: any = opaque();
                     function C(this: any) {{ return {{ length: "x" }}; }}
                     (C as any)[Symbol.species] = C;
                     const a = [1, 2];
@@ -178,9 +179,11 @@ fn containers_that_may_be_no_array_and_other_objects_are_not_own_length() {
         );
         // The two `process.argv.length` reads in the conditions are reads of
         // the one array the runtime makes: own length. The reads under test
-        // (`m`, `o`, `n`) are not.
+        // (`m`, `o`) are not. `n?.length` reads the length of the
+        // non-nullish `n` only, the array: own length.
         assert!(v[..2].iter().all(own), "units={units}: {v:?}");
-        assert!(!v[2..].iter().any(own), "units={units}: {v:?}");
+        assert!(!v[2..4].iter().any(own), "units={units}: {v:?}");
+        assert!(own(&v[4]), "units={units}: {v:?}");
     }
 }
 

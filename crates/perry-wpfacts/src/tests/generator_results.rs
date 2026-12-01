@@ -8,6 +8,7 @@ use super::*;
 fn facts_of(outer: &str) -> ProgramFacts {
     let src = format!(
         r#"
+        declare function external(x?: unknown): any;
         class Svc {{ size = 3; }}
         function g(a: any) {{ return a.size; }}
         function* inner() {{ yield new Svc(); }}
@@ -44,6 +45,23 @@ fn a_generator_yields_its_values() {
 fn next_value_is_the_yielded_value() {
     let v = verdict("function* outer() { const i = inner(); yield i.next().value; }");
     assert!(proven(&v), "{v:?}");
+}
+
+/// node: prints `3`. GetIterator's result is the object the delegate's
+/// `[Symbol.iterator]()` returns, so its `next` is the step.
+#[test]
+fn a_delegated_iterable_steps_the_iterator_it_returns() {
+    let pf = facts_of(
+        "const it: any = { [Symbol.iterator]() { let n = 0; return { next: () => ({ value: new Svc(), done: n++ > 0 }) }; } }; \
+         function* outer() { yield* it; }",
+    );
+    let s = site(&pf, "size");
+    assert!(
+        s.receivers.iter().any(|r| r.contains("Svc")),
+        "{:?} {:?}",
+        s.receivers,
+        s.verdict
+    );
 }
 
 /// node: prints `3`. `yield*` re-yields the delegate's values; its inner
@@ -92,6 +110,6 @@ fn a_yielded_value_joins_the_receivers() {
 /// node (`hostIter = [{ size: 'x' }]`): prints `x`.
 #[test]
 fn a_delegate_from_unmodeled_code_yields_top() {
-    let v = verdict("function* outer() { yield* (globalThis as any).hostIter; }");
+    let v = verdict("function* outer() { yield* external(); }");
     assert!(!proven(&v), "{v:?}");
 }

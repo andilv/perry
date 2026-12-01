@@ -11,7 +11,7 @@ use super::println;
 use super::*;
 
 /// Print a value to stdout (console.log implementation)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_log(value: JSValue) {
     if value.is_undefined() {
         println!("undefined");
@@ -42,7 +42,7 @@ pub extern "C" fn js_console_log(value: JSValue) {
 /// - Numbers are stored as regular f64 values
 /// - Strings are stored as NaN-boxed pointers (tag 0x7FFF)
 /// - Objects are stored as NaN-boxed pointers (tag 0x7FFD)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_log_dynamic(value: f64) {
     let jsval = JSValue::from_bits(value.to_bits());
     let p = console_group_prefix();
@@ -140,7 +140,7 @@ per_test_global! {
 /// promise either hung (when `.then` was the consumer) or silently dropped
 /// the value. Lazily allocated on first use; the closure carries no
 /// captures so it's a single 16-byte allocation per process.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_log_as_closure() -> f64 {
     let cached = CONSOLE_LOG_SINGLETON.load(Ordering::Acquire);
     let closure_ptr = if cached != 0 {
@@ -197,7 +197,7 @@ fn release_console_log_singleton_in_freed_ranges(freed: &crate::arena::thread_ex
 /// threw `(number).log is not a function` (the Next.js `_log.event` wall:
 /// `prefixedLog` does `console[consoleMethod](...)`). A non-string key or an
 /// unknown method name yields `undefined`, matching a real object miss.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_method_by_value(key: f64) -> f64 {
     // Apply JS property-key coercion before the lookup: `console[0]` → "0",
     // `console[{toString:()=>'log'}]` → "log". A Symbol key coerces to a
@@ -230,7 +230,7 @@ pub fn scan_console_log_singleton_roots_mut(visitor: &mut crate::gc::RuntimeRoot
 }
 
 /// Print a number to stdout (optimized path for known numbers)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_log_number(value: f64) {
     if is_negative_zero(value) {
         println!("-0");
@@ -250,13 +250,13 @@ pub extern "C" fn js_console_log_number(value: f64) {
 }
 
 /// Print an i32 to stderr (console.error)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_error_i32(value: i32) {
     eprintln!("{}", value);
 }
 
 /// Print a dynamic value to stderr (console.error for union types)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_error_dynamic(value: f64) {
     let jsval = JSValue::from_bits(value.to_bits());
 
@@ -297,7 +297,7 @@ pub extern "C" fn js_console_error_dynamic(value: f64) {
 }
 
 /// Print a number to stderr (console.error for numbers)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_error_number(value: f64) {
     if is_negative_zero(value) {
         eprintln!("-0");
@@ -309,13 +309,13 @@ pub extern "C" fn js_console_error_number(value: f64) {
 }
 
 /// Print an i32 to stderr (console.warn)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_warn_i32(value: i32) {
     eprintln!("{}", value);
 }
 
 /// Print a dynamic value to stderr (console.warn for union types)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_warn_dynamic(value: f64) {
     let jsval = JSValue::from_bits(value.to_bits());
 
@@ -356,7 +356,7 @@ pub extern "C" fn js_console_warn_dynamic(value: f64) {
 }
 
 /// Print a number to stderr (console.warn for numbers)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_warn_number(value: f64) {
     if is_negative_zero(value) {
         eprintln!("-0");
@@ -368,18 +368,18 @@ pub extern "C" fn js_console_warn_number(value: f64) {
 }
 
 /// Print an i32 to stdout
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_log_i32(value: i32) {
     println!("{}", value);
 }
 
 /// Print an i64 to stdout
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_log_i64(value: i64) {
     println!("{}", value);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_log_spread(arr_ptr: *const crate::array::ArrayHeader) {
     if arr_ptr.is_null() {
         println!();
@@ -390,7 +390,7 @@ pub extern "C" fn js_console_log_spread(arr_ptr: *const crate::array::ArrayHeade
     print_console_formatted(arr_ptr, false);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_info_spread(arr_ptr: *const crate::array::ArrayHeader) {
     if arr_ptr.is_null() {
         println!();
@@ -401,7 +401,7 @@ pub extern "C" fn js_console_info_spread(arr_ptr: *const crate::array::ArrayHead
     print_console_formatted(arr_ptr, false);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_debug_spread(arr_ptr: *const crate::array::ArrayHeader) {
     if arr_ptr.is_null() {
         println!();
@@ -413,7 +413,7 @@ pub extern "C" fn js_console_debug_spread(arr_ptr: *const crate::array::ArrayHea
 }
 
 /// Print multiple values to stderr (console.error with spread support)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_error_spread(arr_ptr: *const crate::array::ArrayHeader) {
     if arr_ptr.is_null() {
         eprintln!();
@@ -425,7 +425,7 @@ pub extern "C" fn js_console_error_spread(arr_ptr: *const crate::array::ArrayHea
 }
 
 /// Print multiple values to stderr (console.warn with spread support)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_warn_spread(arr_ptr: *const crate::array::ArrayHeader) {
     // console.warn is essentially the same as console.error in Node.js
     if arr_ptr.is_null() {
@@ -464,7 +464,7 @@ fn print_console_text(text: &str, stderr: bool) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_noop() {}
 
 fn console_undefined() -> f64 {
@@ -507,21 +507,28 @@ fn console_make_named_function(
 ) -> f64 {
     let closure = crate::closure::js_closure_alloc(info, 0);
     let closure_handle = scope.root_raw_mut_ptr(closure);
-    crate::object::set_bound_native_closure_name(
-        closure_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>(),
-        name,
-    );
-    crate::object::set_builtin_closure_length(
-        closure_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-        exposed_length,
-    );
-    let closure = closure_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>();
-    crate::value::js_nanbox_pointer(closure as i64)
+    closure_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|closure| {
+        crate::object::set_bound_native_closure_name(closure, name)
+    });
+    closure_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|closure| {
+        crate::object::set_builtin_closure_length(closure as usize, exposed_length)
+    });
+    closure_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|closure| {
+        crate::value::js_nanbox_pointer(closure as i64)
+    })
 }
 
-fn console_set_field(obj: *mut crate::object::ObjectHeader, name: &str, value: f64) {
+/// The key is allocated before `obj` and `value` are read, so neither copy
+/// can name an object the allocation moved.
+fn console_set_field(
+    obj: &crate::gc::RuntimeHandle<'_>,
+    name: &str,
+    value: &crate::gc::RuntimeHandle<'_>,
+) {
     let key = js_string_from_bytes(name.as_ptr(), name.len() as u32);
-    crate::object::js_object_set_field_by_name(obj, key, value);
+    obj.with_mut_ptr::<crate::object::ObjectHeader, _>(|obj| {
+        crate::object::js_object_set_field_by_name(obj, key, value.get_nanbox_f64())
+    });
 }
 
 extern "C" fn console_context_method_noop(
@@ -552,7 +559,7 @@ extern "C" fn console_task_run(
 /// `console.context([name])` returns an inspector-scoped console object in
 /// Node. Perry has no inspector context plumbing here, but the object shape is
 /// observable by feature detection.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_context(name: f64) -> f64 {
     let jsval = JSValue::from_bits(name.to_bits());
     if !jsval.is_undefined() {
@@ -596,22 +603,18 @@ pub extern "C" fn js_console_context(name: f64) -> f64 {
             1,
         );
         let func_handle = scope.root_nanbox_f64(func);
-        console_set_field(
-            obj_handle.get_raw_mut_ptr::<crate::object::ObjectHeader>(),
-            method,
-            func_handle.get_nanbox_f64(),
-        );
+        console_set_field(&obj_handle, method, &func_handle);
     }
 
-    crate::value::js_nanbox_pointer(
-        obj_handle.get_raw_mut_ptr::<crate::object::ObjectHeader>() as i64
-    )
+    obj_handle.with_mut_ptr::<crate::object::ObjectHeader, _>(|obj| {
+        crate::value::js_nanbox_pointer(obj as i64)
+    })
 }
 
 /// `console.createTask(name)` is V8 inspector async-stack tagging. The
 /// compatibility surface returns `{ run(fn) }`; `run` executes and forwards
 /// the callback result while preserving thrown errors.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_create_task(name: f64) -> f64 {
     let len = unsafe { console_string_len(name) };
     if len.unwrap_or(0) == 0 {
@@ -628,23 +631,19 @@ pub extern "C" fn js_console_create_task(name: f64) -> f64 {
         0,
     );
     let run_handle = scope.root_nanbox_f64(run);
-    console_set_field(
-        obj_handle.get_raw_mut_ptr::<crate::object::ObjectHeader>(),
-        "run",
-        run_handle.get_nanbox_f64(),
-    );
-    crate::value::js_nanbox_pointer(
-        obj_handle.get_raw_mut_ptr::<crate::object::ObjectHeader>() as i64
-    )
+    console_set_field(&obj_handle, "run", &run_handle);
+    obj_handle.with_mut_ptr::<crate::object::ObjectHeader, _>(|obj| {
+        crate::value::js_nanbox_pointer(obj as i64)
+    })
 }
 
 /// Debug trace for module initialization order.
 /// Called before each _perry_init_* call to identify which module crashes.
 /// No-op in release builds; re-enable eprintln for debugging.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn perry_debug_trace_init(_index: i64, _name_ptr: *const u8, _name_len: i64) {}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn perry_debug_trace_init_done(_index: i64) {}
 
 // === console.time / timeEnd / timeLog ===
@@ -782,7 +781,7 @@ fn format_elapsed(dur: std::time::Duration) -> String {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_time(label_ptr: *const StringHeader) {
     // Capture wall-clock start before any string decoding or TLS overhead
     // so the stored Instant reflects the call site, not the bookkeeping cost.
@@ -850,7 +849,9 @@ fn object_property(value: f64, name: &[u8]) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let obj = scope.root_raw_const_ptr(obj);
     let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-    f64::from_bits(crate::object::js_object_get_field_by_name(obj.get_raw_const_ptr(), key).bits())
+    obj.with_const_ptr(|obj| {
+        f64::from_bits(crate::object::js_object_get_field_by_name(obj, key).bits())
+    })
 }
 
 fn value_gc_type(value: f64) -> Option<u8> {
@@ -972,7 +973,7 @@ fn validate_console_constructor_options(options: f64) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_new(options: f64) -> f64 {
     // Both `new Console(stdout, stderr?)` and `new Console(options)` are
     // normalized by codegen into a single value exposing `.stdout` / `.stderr`.
@@ -1011,7 +1012,7 @@ pub extern "C" fn js_console_new(options: f64) -> f64 {
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_new2(stdout: f64, stderr_candidate: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let stdout = scope.root_nanbox_f64(stdout);
@@ -1079,10 +1080,10 @@ fn format_console_instance_args(args: &[f64]) -> String {
         .collect();
     let arr = scope.root_raw_mut_ptr(crate::array::js_array_alloc(args.len() as u32));
     for arg in args {
-        let next = crate::array::js_array_push_f64(arr.get_raw_mut_ptr(), arg.get_nanbox_f64());
+        let next = arr.with_mut_ptr(|a| crate::array::js_array_push_f64(a, arg.get_nanbox_f64()));
         arr.set_raw_mut_ptr(next);
     }
-    jsvalue_string_content(js_util_format(arr.get_raw_const_ptr())).unwrap_or_default()
+    jsvalue_string_content(arr.with_const_ptr(|a| js_util_format(a))).unwrap_or_default()
 }
 
 fn console_instance_label(args: &[f64]) -> String {
@@ -1146,18 +1147,14 @@ pub(crate) unsafe fn try_console_instance_method_dispatch(
     };
     let action = {
         let state = scope.root_raw_mut_ptr(console_instance_state(obj)?);
-        let stdout =
-            f64::from_bits(crate::array::js_array_get(state.get_raw_const_ptr(), 0).bits());
-        let stderr =
-            f64::from_bits(crate::array::js_array_get(state.get_raw_const_ptr(), 1).bits());
-        let counters = (crate::array::js_array_get(state.get_raw_const_ptr(), 2).bits()
-            & crate::value::POINTER_MASK)
-            as *mut crate::object::ObjectHeader;
+        let slot = |index| state.with_const_ptr(|s| crate::array::js_array_get(s, index).bits());
+        let stdout = f64::from_bits(slot(0));
+        let stderr = f64::from_bits(slot(1));
+        let counters = (slot(2) & crate::value::POINTER_MASK) as *mut crate::object::ObjectHeader;
         let stdout = scope.root_nanbox_f64(stdout);
         let stderr = scope.root_nanbox_f64(stderr);
         let counters = scope.root_raw_mut_ptr(counters);
-        let depth = f64::from_bits(crate::array::js_array_get(state.get_raw_const_ptr(), 3).bits())
-            as usize;
+        let depth = f64::from_bits(slot(3)) as usize;
         let indent = "  ".repeat(depth);
         match method_name {
             "log" | "info" | "debug" | "dir" | "dirxml" => Some(ConsoleInstanceAction::Write {
@@ -1176,20 +1173,17 @@ pub(crate) unsafe fn try_console_instance_method_dispatch(
                     label.as_ptr(),
                     label.len() as u32,
                 ));
-                let previous = crate::object::js_object_get_field_by_name(
-                    counters.get_raw_const_ptr(),
-                    key.get_raw_const_ptr(),
-                );
+                let previous = counters.with_const_ptr(|c| {
+                    key.with_const_ptr(|k| crate::object::js_object_get_field_by_name(c, k))
+                });
                 let count = if previous.is_undefined() {
                     1.0
                 } else {
                     f64::from_bits(previous.bits()) + 1.0
                 };
-                crate::object::js_object_set_field_by_name(
-                    counters.get_raw_mut_ptr(),
-                    key.get_raw_const_ptr(),
-                    count,
-                );
+                counters.with_mut_ptr(|c| {
+                    key.with_const_ptr(|k| crate::object::js_object_set_field_by_name(c, k, count))
+                });
                 Some(ConsoleInstanceAction::Write {
                     stream: stdout,
                     line: format!("{indent}{label}: {count}"),
@@ -1202,15 +1196,14 @@ pub(crate) unsafe fn try_console_instance_method_dispatch(
                     label.as_ptr(),
                     label.len() as u32,
                 ));
-                let missing = crate::object::js_object_get_field_by_name(
-                    counters.get_raw_const_ptr(),
-                    key.get_raw_const_ptr(),
-                )
-                .is_undefined();
-                crate::object::js_object_delete_field(
-                    counters.get_raw_mut_ptr(),
-                    key.get_raw_const_ptr(),
-                );
+                let missing = counters
+                    .with_const_ptr(|c| {
+                        key.with_const_ptr(|k| crate::object::js_object_get_field_by_name(c, k))
+                    })
+                    .is_undefined();
+                counters.with_mut_ptr(|c| {
+                    key.with_const_ptr(|k| crate::object::js_object_delete_field(c, k))
+                });
                 if missing {
                     Some(ConsoleInstanceAction::Write {
                         stream: stderr,
@@ -1230,7 +1223,7 @@ pub(crate) unsafe fn try_console_instance_method_dispatch(
                         format_console_instance_args(&current_args())
                     ))
                 };
-                crate::array::js_array_set_f64(state.get_raw_mut_ptr(), 3, (depth + 1) as f64);
+                state.with_mut_ptr(|s| crate::array::js_array_set_f64(s, 3, (depth + 1) as f64));
                 line.map(|line| ConsoleInstanceAction::Write {
                     stream: stdout,
                     line,
@@ -1239,11 +1232,9 @@ pub(crate) unsafe fn try_console_instance_method_dispatch(
                 .or(Some(ConsoleInstanceAction::Noop))
             }
             "groupEnd" => {
-                crate::array::js_array_set_f64(
-                    state.get_raw_mut_ptr(),
-                    3,
-                    depth.saturating_sub(1) as f64,
-                );
+                state.with_mut_ptr(|s| {
+                    crate::array::js_array_set_f64(s, 3, depth.saturating_sub(1) as f64)
+                });
                 Some(ConsoleInstanceAction::Noop)
             }
             "clear" | "profile" | "profileEnd" | "timeStamp" => Some(ConsoleInstanceAction::Noop),
@@ -1262,22 +1253,22 @@ pub(crate) unsafe fn try_console_instance_method_dispatch(
     Some(undefined_value())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_time_value(label_value: f64) {
     js_console_time(console_label_from_value(label_value));
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_time_end_value(label_value: f64) {
     js_console_time_end(console_label_from_value(label_value));
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_time_log_value(label_value: f64) {
     js_console_time_log(console_label_from_value(label_value));
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_count_value(label_value: f64) {
     js_console_count(console_label_from_value(label_value));
 }
@@ -1286,7 +1277,7 @@ fn warn_console_count_missing(label: &str) {
     eprintln!("Warning: Count for '{}' does not exist", label);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_count_reset_value(label_value: f64) {
     let jsval = JSValue::from_bits(label_value.to_bits());
     if jsval.is_undefined() || jsval.is_any_string() {
@@ -1308,7 +1299,7 @@ pub extern "C" fn js_console_count_reset_value(label_value: f64) {
     warn_console_count_missing(&label);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_time_end(label_ptr: *const StringHeader) {
     let label = unsafe { label_from_str_ptr(label_ptr) };
     CONSOLE_TIMERS.with(
@@ -1323,7 +1314,7 @@ pub extern "C" fn js_console_time_end(label_ptr: *const StringHeader) {
     );
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_time_log(label_ptr: *const StringHeader) {
     let label = unsafe { label_from_str_ptr(label_ptr) };
     CONSOLE_TIMERS.with(|t| {
@@ -1335,7 +1326,7 @@ pub extern "C" fn js_console_time_log(label_ptr: *const StringHeader) {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_time_log_spread(
     label_value: f64,
     args_arr: *const crate::array::ArrayHeader,
@@ -1364,7 +1355,7 @@ pub extern "C" fn js_console_time_log_spread(
 
 // === console.count / countReset ===
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_count(label_ptr: *const StringHeader) {
     let label = unsafe { label_from_str_ptr(label_ptr) };
     CONSOLE_COUNTERS.with(|c| {
@@ -1378,7 +1369,7 @@ pub extern "C" fn js_console_count(label_ptr: *const StringHeader) {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_count_reset(label_ptr: *const StringHeader) {
     let label = unsafe { label_from_str_ptr(label_ptr) };
     if label == "NaN" {
@@ -1413,7 +1404,7 @@ pub(crate) fn console_group_prefix() -> String {
     CONSOLE_GROUP_INDENT.with(|l| "  ".repeat(l.get()))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_group(label_ptr: *const StringHeader) {
     let label = unsafe { label_from_str_ptr(label_ptr) };
     println!("{}{}", console_group_prefix(), label);
@@ -1422,12 +1413,12 @@ pub extern "C" fn js_console_group(label_ptr: *const StringHeader) {
 
 /// Called after the label is printed via the common console.log
 /// path; just bumps the indent level.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_group_begin() {
     CONSOLE_GROUP_INDENT.with(|l| l.set(l.get() + 1));
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_group_end() {
     CONSOLE_GROUP_INDENT.with(|l| {
         let cur = l.get();
@@ -1441,7 +1432,7 @@ pub extern "C" fn js_console_group_end() {
 //
 // Prints "Assertion failed" + the message args when the condition is false.
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_assert(cond: f64, msg_ptr: *const StringHeader) {
     use crate::value::js_is_truthy;
     if js_is_truthy(cond) != 0 {
@@ -1470,7 +1461,7 @@ pub extern "C" fn js_console_assert(cond: f64, msg_ptr: *const StringHeader) {
 /// messages by calling `format_jsvalue` on each element and joining
 /// with spaces, mirroring Node's `util.format` behavior for simple
 /// inputs (numbers, strings, objects).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_assert_spread(cond: f64, args_arr_handle: i64) {
     use crate::value::js_is_truthy;
     if js_is_truthy(cond) != 0 {
@@ -1511,7 +1502,7 @@ pub extern "C" fn js_console_assert_spread(cond: f64, args_arr_handle: i64) {
 // `std::backtrace::Backtrace::force_capture()`: it pulled the std DWARF
 // symbolizer (gimli/addr2line/dwarf, ~143KB) into every binary, and on stripped
 // release builds every frame symbolicated to `__mh_execute_header` anyway.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_trace(value: f64) {
     let jsval = JSValue::from_bits(value.to_bits());
     if jsval.is_undefined() {
@@ -1542,7 +1533,7 @@ pub extern "C" fn js_console_trace(value: f64) {
     emit_console_trace_stack();
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_trace_spread(arr_ptr: *const crate::array::ArrayHeader) {
     if arr_ptr.is_null() {
         js_console_trace(f64::from_bits(JSValue::undefined().bits()));
@@ -1576,7 +1567,7 @@ fn emit_console_trace_stack() {
 // flushing — swallowed it. Node's TTY writes are synchronous, so it flushes
 // here. The old sequence (`\x1b[2J\x1b[H`) also differed from Node's.
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_console_clear() {
     use std::io::{IsTerminal as _, Write as _};
     let term_is_dumb = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
@@ -1733,7 +1724,7 @@ pub(crate) unsafe fn decode_dir_bool_option(options_value: f64, option_name: &st
 /// # Safety
 ///
 /// Both args must be valid NaN-boxed JSValues.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_console_dir_with_options(value: f64, options_value: f64) {
     let max_depth = decode_dir_depth_option(options_value).unwrap_or(2);
     let show_hidden = decode_dir_show_hidden_option(options_value).unwrap_or(false);

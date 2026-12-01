@@ -76,10 +76,6 @@ use crate::types::{DOUBLE, F32, I1, I16, I32, I64, I8, PTR};
 // `lower_expr` and the foundational types (`FnCtx`, `FlatConstInfo`)
 // remain here. `pub(crate) use` keeps the public surface stable so
 // existing `crate::expr::X` paths resolve unchanged.
-// No emitted reader since the implicit-`this` cell (slot 1) was deleted; kept
-// for slot 0, reserved for the megamorphic follow-up's shape-record directory
-// (`perry_abi::AGENT_PTR_SLOTS`).
-#[allow(dead_code)]
 pub(crate) mod agent_ptr;
 pub(crate) mod borrowed_call;
 pub(crate) mod function_bind;
@@ -196,8 +192,8 @@ pub(crate) use helpers::{
 pub(crate) use i32_fast_path::temps as i32_temps;
 pub(crate) use i32_fast_path::{
     can_lower_expr_as_i32, can_lower_expr_as_i32_in_current_region, flat_const_index_get_target,
-    imul_operand_i32_lowerable_in_current_region, is_known_i32_range, lower_expr_as_i32,
-    lower_expr_native, lower_imul_operand_i32, lower_packed_u32_loop_index_get,
+    imul_operand_i32_lowerable_in_current_region, is_exact_int32_write, is_known_i32_range,
+    lower_expr_as_i32, lower_expr_native, lower_imul_operand_i32, lower_packed_u32_loop_index_get,
     try_flat_const_2d_int, try_lower_flat_const_index_get,
 };
 pub(crate) use index::lower_index_set_fast;
@@ -401,6 +397,10 @@ pub enum HeaderImageSource {
 }
 
 pub(crate) struct FnCtx<'a> {
+    /// The compound GetValue read of the `o.k op= v` store being lowered
+    /// (`Expr::compound_get`): that read is the `UpdateGet` site, not a
+    /// `Get` site, though both stand at the member's offset.
+    pub compound_get: Option<*const Expr>,
     /// The for-in loops of this function: receiver local -> the entry slot
     /// of the loop fact taken beside the snapshot (`js_for_in_loop_fact`).
     /// Per-loop state: born zero per invocation, written at loop start.
@@ -1003,12 +1003,6 @@ pub(crate) struct FnCtx<'a> {
     /// namespace can't clobber another namespace's unrenamed member of the
     /// same name.
     pub namespace_member_origin_names: &'a std::collections::HashMap<(String, String), String>,
-    /// Names of imported functions that are async. Used to wrap
-    /// cross-module calls in promise machinery.
-    // #854: cross-module async-import wrapping context; currently routed via
-    // other async-detection paths, so this borrowed field is not read yet.
-    #[allow(dead_code)]
-    pub imported_async_funcs: &'a std::collections::HashSet<String>,
     /// FuncIds of locally-defined async functions in this module.
     /// Used by `is_promise_expr` to recognize that `let p = asyncFn();`
     /// produces a Promise so subsequent `p.then(cb)` chains route
@@ -1097,7 +1091,7 @@ pub(crate) struct FnCtx<'a> {
     /// built-in constructors. See issue #602.
     pub imported_class_sources: &'a std::collections::HashMap<String, String>,
     /// Per-module alias → original imported export name (renamed named imports
-    /// only). Used by `lower_new` to recover the canonical built-in constructor
+    /// and the native SQLite default constructor). Used by `lower_new` to recover the canonical built-in constructor
     /// name when a bundle aliases the import (`import { AsyncLocalStorage as xQ5
     /// }`). See `CompileOptions::imported_class_original_names`.
     pub imported_class_original_names: &'a std::collections::HashMap<String, String>,
@@ -1132,6 +1126,9 @@ pub(crate) struct FnCtx<'a> {
     /// The by-name store being lowered was a 2c member of the run
     /// (`layout_read::RunTransparency::Store`).
     pub recv_run_store_member: bool,
+    /// The run of `this` stores in flight in an ordinary function
+    /// constructor's body (`layout_desc::function_families::run_arm`).
+    pub fn_ctor_run: Option<crate::expr::layout_read::FamilyRun>,
 
     /// Cross-module function declarations to add to `LlModule` after
     /// lowering finishes. Each entry is `(llvm_name, return_type, param_types)`.
@@ -1588,10 +1585,10 @@ pub(crate) struct FnCtx<'a> {
     /// body, in module init, in methods and in every closure.
     pub spec_bool_params: std::collections::HashSet<u32>,
     /// P2: the signature's `ret` when this body is a typed entry (`F$sig`):
-    /// an I32 `return` hands back the raw i32 (DESIGN-p2 §3.1), and check
+    /// an I32 `return` hands back the raw i32, and check
     /// mode witnesses every returned value against it (§5).
     pub sig_return: Option<crate::codegen::FactsRep>,
-    /// DESIGN-p4l4 VR-3b: the value record this typed entry returns as its
+    /// VR-3b: the value record this typed entry returns as its
     /// lanes (`codegen::record_sig::lower_return`).
     pub sig_record_return: Option<crate::codegen::FactsRecRep>,
     /// P2: the module's typed methods (`CrossModuleCtx::typed_methods`).
@@ -1820,6 +1817,10 @@ pub(crate) struct FnCtx<'a> {
     pub suffix_cursor_locals: std::collections::HashSet<u32>,
     /// Stack storage holds byte/UTF-16 offsets only, never a GC pointer.
     pub suffix_cursors: std::collections::HashMap<u32, String>,
+    /// Parameters the body never rebinds, each with its lazily allocated
+    /// `charCodeAt` cursor (`lower_string_method/char_code_at.rs`). The slot
+    /// holds byte/UTF-16 offsets only, never a GC pointer.
+    pub utf16_cursors: std::collections::HashMap<u32, Option<String>>,
 
     /// Non-escaping object literals identified by escape analysis. Maps
     /// local_id → field names (declaration order, deduplicated). Used by
@@ -2693,7 +2694,7 @@ pub(crate) fn element_shape_loop_fact_for_property_get<'f>(
         return None;
     }
     match object {
-        Expr::IndexGet { object, index, .. } => {
+        Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
             let Expr::LocalGet(array_local_id) = object.as_ref() else {
                 return None;
             };
@@ -2937,6 +2938,15 @@ mod inline_cache_name_tests {
 }
 
 impl<'a> FnCtx<'a> {
+    /// Whether the existing i1 `proof` dominates the end of the current
+    /// block, counting the body start's edge its activation adds later
+    /// (`LlFunction::proof_dominates_block_end`).
+    pub(crate) fn proof_dominates_here(&self, proof: &str) -> bool {
+        let pending = self.agent_block.as_ref().map(|a| a.pending_edge());
+        self.func
+            .proof_dominates_block_end(proof, self.current_block, pending)
+    }
+
     /// Is `e` the `this` of a STATIC class member — i.e. a receiver that holds
     /// the class CONSTRUCTOR function object rather than an instance?
     ///
@@ -4890,7 +4900,9 @@ pub(crate) fn lower_expr_value(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Optio
             op: perry_hir::LogicalOp::And | perry_hir::LogicalOp::Or,
             ..
         } => binary::lower_boolean_logical_value(ctx, expr),
-        Expr::Compare { op, left, right } => lower_compare_value(ctx, *op, left, right),
+        Expr::Compare {
+            op, left, right, ..
+        } => lower_compare_value(ctx, *op, left, right),
         Expr::Unary {
             op: UnaryOp::Not,
             operand,
@@ -4959,7 +4971,9 @@ pub(crate) fn lower_expr_value(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Optio
             }
             Ok(None)
         }
-        Expr::Binary { op, left, right } => {
+        Expr::Binary {
+            op, left, right, ..
+        } => {
             if let Some(lowered) = lower_bitwise_binary_value(ctx, *op, left, right)? {
                 return Ok(Some(lowered));
             }

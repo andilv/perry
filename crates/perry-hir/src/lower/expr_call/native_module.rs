@@ -108,7 +108,7 @@ fn is_node_stream_class_name(name: &str) -> bool {
 /// reads and stores are the ordinary `[[Get]]`/`[[Set]]` node performs, so an
 /// accessor on a user prototype level sees them. The call's value is
 /// `undefined`.
-fn event_emitter_constructor_call(args: Vec<Expr>) -> Expr {
+fn event_emitter_constructor_call(args: Vec<Expr>, byte_offset: u32) -> Expr {
     let mut it = args.into_iter();
     let receiver = it.next().unwrap_or(Expr::Undefined);
     let options = it.next().unwrap_or(Expr::Undefined);
@@ -121,7 +121,7 @@ fn event_emitter_constructor_call(args: Vec<Expr>) -> Expr {
         }),
         args: vec![receiver, options],
         type_args: Vec::new(),
-        byte_offset: 0,
+        byte_offset,
     }];
     exprs.extend(it);
     exprs.push(Expr::Undefined);
@@ -153,6 +153,7 @@ fn lower_os_module_method_call(
         "networkInterfaces" => Some(Expr::OsNetworkInterfaces),
         "userInfo" => Some(user_info_expr_for_call(call, args.to_vec())),
         "getPriority" | "setPriority" => Some(Expr::NativeMethodCall {
+            byte_offset: crate::lower::call_token(call),
             module: "os".to_string(),
             class_name: None,
             object: None,
@@ -356,6 +357,83 @@ pub(super) fn namespace_call_needs_esm_binding(ctx: &LoweringContext, callee: &a
     is_node_core(module) && module != "module" && builtin_sync_reachable(ctx)
 }
 
+/// NXCALL3: is `callee` a member of a node-core namespace (`path.join`,
+/// `path.posix.join`, `fsp.readFile`, `require("fs").statSync`) that the
+/// program may replace (`patched_builtins::node_member_patched`: a program
+/// store, delete or `Object.assign` target anywhere in the program, directly
+/// or through a namespace it handed on)? The
+/// native arms would bind the built-in and ignore the replacement, so the call
+/// reads the member and calls what it holds.
+pub(super) fn node_namespace_call_patched(ctx: &LoweringContext, callee: &ast::Expr) -> bool {
+    let ast::Expr::Member(member) = unwrap_ts_wrappers(callee) else {
+        return false;
+    };
+    let Some(name) = super::static_call_prop_name(&member.prop) else {
+        return false;
+    };
+    let Some((module, mut path)) = node_namespace_value(ctx, &member.obj) else {
+        return false;
+    };
+    path.push(name.to_string());
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    let patched = crate::patched_builtins::node_member_patched(&module, &path);
+    // `PERRY_NODE_NS_REPORT=1`: one line per node-core namespace call site,
+    // with the recorded program write that makes it generic.
+    if std::env::var_os("PERRY_NODE_NS_REPORT").is_some() {
+        match crate::patched_builtins::node_member_patch_entry(&module, &path) {
+            Some((ns, member)) => {
+                eprintln!(
+                    "node-ns-call {module} {} generic {ns}:{member}",
+                    path.join(".")
+                )
+            }
+            None => eprintln!("node-ns-call {module} {} direct", path.join(".")),
+        }
+    }
+    patched
+}
+
+/// The module and member path of a namespace value the native arms treat as a
+/// node-core namespace (or a member of one).
+fn node_namespace_value(ctx: &LoweringContext, e: &ast::Expr) -> Option<(String, Vec<String>)> {
+    match unwrap_ts_wrappers(e) {
+        ast::Expr::Ident(ident) => node_namespace_by_name(ctx, ident.sym.as_ref()),
+        ast::Expr::Member(m) => {
+            let name = super::static_call_prop_name(&m.prop)?;
+            let (module, mut path) = node_namespace_value(ctx, &m.obj)?;
+            path.push(name.to_string());
+            Some((module, path))
+        }
+        other => require_literal_native_module(ctx, other).map(|m| (m, Vec::new())),
+    }
+}
+
+fn node_namespace_by_name(ctx: &LoweringContext, name: &str) -> Option<(String, Vec<String>)> {
+    if let Some((module, export)) = ctx.lookup_native_module(name) {
+        let path = match export {
+            None | Some("default") => Vec::new(),
+            Some(e) => vec![e.to_string()],
+        };
+        return Some((module.to_string(), path));
+    }
+    if let Some((root, sub)) = ctx.lookup_subns_path_alias(name) {
+        let sub = sub.to_string();
+        let (module, mut path) = node_namespace_by_name(ctx, root)?;
+        path.push(sub);
+        return Some((module, path));
+    }
+    if let Some(module) = ctx.lookup_builtin_module_alias(name) {
+        return Some((module.to_string(), Vec::new()));
+    }
+    // `path.posix.<m>(…)` lowers natively for any root named `path`
+    // (`nested_namespace::is_path_root`), so the check covers that name too.
+    if name == "path" {
+        return Some(("path".to_string(), Vec::new()));
+    }
+    (name == "process" && !ctx.shadows_unqualified_global("process"))
+        .then(|| ("process".to_string(), Vec::new()))
+}
+
 pub(super) fn try_native_module_methods(
     ctx: &mut LoweringContext,
     call: &ast::CallExpr,
@@ -370,6 +448,7 @@ pub(super) fn try_native_module_methods(
             Some(("inspector/promises", Some("Session")))
         ) {
             return Ok(Ok(Expr::NativeMethodCall {
+                byte_offset: crate::lower::call_token(call),
                 module: "inspector/promises".to_string(),
                 class_name: None,
                 object: None,
@@ -412,6 +491,7 @@ pub(super) fn try_native_module_methods(
                 if let ast::MemberProp::Ident(method_ident) = &member.prop {
                     if method_ident.sym.as_ref() == "from" {
                         return Ok(Ok(Expr::NativeMethodCall {
+                            byte_offset: crate::lower::call_token(call),
                             module: "readable_stream".to_string(),
                             class_name: Some("ReadableStream".to_string()),
                             object: None,
@@ -422,7 +502,13 @@ pub(super) fn try_native_module_methods(
                 }
             }
 
-            args = match process_module::try_process_module_methods(ctx, member, &obj_name, args)? {
+            args = match process_module::try_process_module_methods(
+                ctx,
+                member,
+                &obj_name,
+                args,
+                call.span.lo.0,
+            )? {
                 Ok(expr) => return Ok(Ok(expr)),
                 Err(rest) => rest,
             };
@@ -470,6 +556,7 @@ pub(super) fn try_native_module_methods(
                         | "getHeapSnapshot"
                         | "writeHeapSnapshot" => {
                             return Ok(Ok(Expr::NativeMethodCall {
+                                byte_offset: crate::lower::call_token(call),
                                 module: "v8".to_string(),
                                 class_name: None,
                                 object: None,

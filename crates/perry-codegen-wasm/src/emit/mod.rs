@@ -33,6 +33,7 @@ mod locals;
 mod memcall;
 mod method_call;
 mod module_emitter;
+mod module_namespace;
 mod runtime_imports;
 mod scoped_js;
 mod stmt;
@@ -40,6 +41,7 @@ mod string_collection;
 mod ui_method_map;
 
 // Shared prelude — each sibling re-imports these via `use super::*;`.
+use perry_hir::fn_proto::FnProtoKind;
 use perry_hir::ir::*;
 use perry_hir::types::{FuncId, GlobalId, LocalId};
 use std::collections::BTreeMap;
@@ -55,18 +57,18 @@ use closures::{
     closure_this, collect_closures_from_expr, collect_closures_from_stmts,
     generator_record_captures, ClosureThis, CollectedClosure,
 };
-// `f64_const_bits` is held alive for future use (matches the pre-split
-// `#[allow(dead_code)]` annotation on its original definition).
 use constants::{
     f64_const, EnumResolvedValue, STRING_TAG, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED,
+    WEB_PLATFORM_ID,
 };
 use func_emit_ctx::{FinallyTarget, FuncEmitCtx};
-use function::constructor_of;
+use function::{constructor_of, declares_no_constructor};
 use locals::{
     collect_exported_names, collect_expr_locals, collect_locals, collect_module_let_ids,
     collect_param_locals, resolve_export_to_func, resolve_export_to_let, resolve_source_module_idx,
 };
-use module_emitter::WasmModuleEmitter;
+use module_emitter::{accessor_code, WasmModuleEmitter};
+use module_namespace::{resolve_export_to_class, NamespaceImport};
 use runtime_imports::RuntimeImports;
 use stmt::has_return;
 use ui_method_map::map_ui_method;

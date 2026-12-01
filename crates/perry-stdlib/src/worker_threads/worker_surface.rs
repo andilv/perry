@@ -68,7 +68,7 @@ pub(super) fn worker_id_from_receiver(receiver: i64) -> Option<u64> {
     perry_runtime::messaging::worker_id(perry_runtime::value::js_nanbox_pointer(receiver))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_post_message(
     receiver: i64,
     value: f64,
@@ -80,7 +80,7 @@ pub extern "C" fn js_worker_threads_worker_post_message(
     worker_post_message_by_id(worker_id, value, transfer)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_on(receiver: i64, event: f64, callback: i64) -> f64 {
     let Some(worker_id) = worker_id_from_receiver(receiver) else {
         return js_undefined();
@@ -89,7 +89,7 @@ pub extern "C" fn js_worker_threads_worker_on(receiver: i64, event: f64, callbac
     worker_add_listener(worker_id, event, callback_value, false, false)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_once(receiver: i64, event: f64, callback: i64) -> f64 {
     let Some(worker_id) = worker_id_from_receiver(receiver) else {
         return js_undefined();
@@ -100,7 +100,7 @@ pub extern "C" fn js_worker_threads_worker_once(receiver: i64, event: f64, callb
 
 /// `worker.addEventListener(type, listener)` on the main-thread Worker handle.
 /// Web-style: the listener receives a `MessageEvent` for "message".
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_add_event_listener(
     receiver: i64,
     event: f64,
@@ -114,7 +114,7 @@ pub extern "C" fn js_worker_threads_worker_add_event_listener(
 }
 
 /// `worker.removeEventListener(type, listener)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_remove_event_listener(
     receiver: i64,
     event: f64,
@@ -126,7 +126,7 @@ pub extern "C" fn js_worker_threads_worker_remove_event_listener(
     worker_remove_listener(worker_id, event, f64::from_bits(callback as u64), true)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_off(receiver: i64, event: f64, callback: i64) -> f64 {
     let Some(worker_id) = worker_id_from_receiver(receiver) else {
         return js_undefined();
@@ -134,7 +134,7 @@ pub extern "C" fn js_worker_threads_worker_off(receiver: i64, event: f64, callba
     worker_remove_listener(worker_id, event, f64::from_bits(callback as u64), false)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_terminate(receiver: i64) -> f64 {
     let Some(worker_id) = worker_id_from_receiver(receiver) else {
         let promise = perry_runtime::js_promise_resolved(1.0);
@@ -143,7 +143,7 @@ pub extern "C" fn js_worker_threads_worker_terminate(receiver: i64) -> f64 {
     worker_terminate_by_id(worker_id)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_reload(receiver: i64) -> f64 {
     let Some(worker_id) = worker_id_from_receiver(receiver) else {
         return js_undefined();
@@ -151,7 +151,7 @@ pub extern "C" fn js_worker_threads_worker_reload(receiver: i64) -> f64 {
     worker_reload_by_id(worker_id)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_ref(receiver: i64) -> f64 {
     let Some(worker_id) = worker_id_from_receiver(receiver) else {
         return js_undefined();
@@ -159,7 +159,7 @@ pub extern "C" fn js_worker_threads_worker_ref(receiver: i64) -> f64 {
     worker_ref_by_id(worker_id)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_worker_threads_worker_unref(receiver: i64) -> f64 {
     let Some(worker_id) = worker_id_from_receiver(receiver) else {
         return js_undefined();
@@ -232,123 +232,87 @@ pub(super) fn worker_object(
             value.get_nanbox_f64(),
         );
     };
-    set(
-        "stdin",
-        if options.stdin {
-            worker_writable_stream_object()
-        } else {
-            js_null()
-        },
-    );
-    set("stdout", worker_readable_stream_object());
-    set("stderr", worker_readable_stream_object());
-    set("performance", object_value(worker_performance_object()));
-    set(
-        "getHeapStatistics",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_get_heap_statistics, 0; with_declared(0)),
-            worker_id,
-        ),
-    );
-    set(
-        "cpuUsage",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_cpu_usage, 1; with_declared(1)),
-            worker_id,
-        ),
-    );
-    set(
-        "getHeapSnapshot",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_get_heap_snapshot, 1; with_declared(1)),
-            worker_id,
-        ),
-    );
-    set(
-        "startCpuProfile",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_start_cpu_profile, 0; with_declared(0)),
-            worker_id,
-        ),
-    );
-    set(
-        "startHeapProfile",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_start_heap_profile, 0; with_declared(0)),
-            worker_id,
-        ),
-    );
-    set(
-        "postMessage",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(native_args worker_post_message, 1),
-            worker_id,
-        ),
-    );
-    set(
-        "terminate",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_terminate, 0; with_declared(0)),
-            worker_id,
-        ),
-    );
-    set(
-        "reload",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_reload, 0; with_declared(0)),
-            worker_id,
-        ),
-    );
-    set(
-        "ref",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_ref, 0; with_declared(0)),
-            worker_id,
-        ),
-    );
-    set(
-        "unref",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_unref, 0; with_declared(0)),
-            worker_id,
-        ),
-    );
     let on = scope.root_nanbox_f64(closure_value_with_worker_id(
         perry_runtime::fn_info!(worker_on, 2; with_declared(2)),
         worker_id,
     ));
-    set("on", on.get_nanbox_f64());
-    set("addListener", on.get_nanbox_f64());
-    set(
-        "once",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_once, 2; with_declared(2)),
-            worker_id,
-        ),
-    );
     let off = scope.root_nanbox_f64(closure_value_with_worker_id(
         perry_runtime::fn_info!(worker_off, 2; with_declared(2)),
         worker_id,
     ));
-    set("off", off.get_nanbox_f64());
-    set("removeListener", off.get_nanbox_f64());
-    set(
-        "addEventListener",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_add_event_listener, 2; with_declared(2)),
-            worker_id,
-        ),
-    );
-    set(
-        "removeEventListener",
-        closure_value_with_worker_id(
-            perry_runtime::fn_info!(worker_remove_event_listener, 2; with_declared(2)),
-            worker_id,
-        ),
-    );
-    set("onmessage", js_null());
-    set("onmessageerror", js_null());
-    set("onerror", js_null());
+    // The own keys are the runtime's declaration (perry-runtime-manifest
+    // `worker_shape`, generated into perry-runtime), which the compiler reads: a key set here is one it
+    // knows the Worker owns.
+    for &name in perry_runtime::messaging::WORKER_OWN_KEYS {
+        let value = match name {
+            "stdin" => {
+                if options.stdin {
+                    worker_writable_stream_object()
+                } else {
+                    js_null()
+                }
+            }
+            "stdout" | "stderr" => worker_readable_stream_object(),
+            "performance" => object_value(worker_performance_object()),
+            "getHeapStatistics" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_get_heap_statistics, 0; with_declared(0)),
+                worker_id,
+            ),
+            "cpuUsage" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_cpu_usage, 1; with_declared(1)),
+                worker_id,
+            ),
+            "getHeapSnapshot" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_get_heap_snapshot, 1; with_declared(1)),
+                worker_id,
+            ),
+            "startCpuProfile" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_start_cpu_profile, 0; with_declared(0)),
+                worker_id,
+            ),
+            "startHeapProfile" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_start_heap_profile, 0; with_declared(0)),
+                worker_id,
+            ),
+            "postMessage" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(native_args worker_post_message, 1),
+                worker_id,
+            ),
+            "terminate" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_terminate, 0; with_declared(0)),
+                worker_id,
+            ),
+            "reload" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_reload, 0; with_declared(0)),
+                worker_id,
+            ),
+            "ref" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_ref, 0; with_declared(0)),
+                worker_id,
+            ),
+            "unref" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_unref, 0; with_declared(0)),
+                worker_id,
+            ),
+            "once" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_once, 2; with_declared(2)),
+                worker_id,
+            ),
+            "addEventListener" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_add_event_listener, 2; with_declared(2)),
+                worker_id,
+            ),
+            "removeEventListener" => closure_value_with_worker_id(
+                perry_runtime::fn_info!(worker_remove_event_listener, 2; with_declared(2)),
+                worker_id,
+            ),
+            "on" | "addListener" => on.get_nanbox_f64(),
+            "off" | "removeListener" => off.get_nanbox_f64(),
+            "onmessage" | "onmessageerror" | "onerror" => js_null(),
+            _ => unreachable!("Worker own key {name} has no value"),
+        };
+        set(name, value);
+    }
     obj.get_raw_mut_ptr()
 }
 
@@ -366,13 +330,20 @@ pub(super) fn install_web_worker_globals() {
     if global().is_null() {
         return;
     }
+    // The members this installs on the Worker's global object, for the
+    // compiler's model of a module a Worker runs (perry-wpfacts gen_expr):
+    // `self` is the global itself, the handlers start null.
+    // Each native's `length` is its Web IDL one (WebIDL 3.7.6: the shortest
+    // overload's required arguments): postMessage(message, …) 1,
+    // addEventListener(type, callback, …) 2, removeEventListener 2, close 0.
+    perry_runtime::realm_decl! { "%WorkerGlobal%", kind = birth_site; "%WorkerGlobal%.self", attrs = 7, alias = "%Global%"; "%WorkerGlobal%.onmessage", value = null, attrs = 7; "%WorkerGlobal%.onmessageerror", value = null, attrs = 7; "%WorkerGlobal%.onerror", value = null, attrs = 7; }
     set_object_field(global(), "self", global_h.get_nanbox_f64());
     let post_message_h = scope.root_nanbox_f64(closure_value(
-        perry_runtime::fn_info!(web_worker_post_message, 2; with_declared(2)),
+        perry_runtime::fn_info!(#[realm("%WorkerGlobal%.postMessage", provider = closure_alloc)] export crate::worker_threads::worker_surface::web_worker_post_message, 2; with_declared(2), with_length(1)),
     ));
     set_object_field(global(), "postMessage", post_message_h.get_nanbox_f64());
     let add_event_listener_h = scope.root_nanbox_f64(closure_value(
-        perry_runtime::fn_info!(web_worker_add_event_listener, 3; with_declared(3)),
+        perry_runtime::fn_info!(#[realm("%WorkerGlobal%.addEventListener", provider = closure_alloc)] export crate::worker_threads::worker_surface::web_worker_add_event_listener, 3; with_declared(3), with_length(2)),
     ));
     set_object_field(
         global(),
@@ -380,7 +351,7 @@ pub(super) fn install_web_worker_globals() {
         add_event_listener_h.get_nanbox_f64(),
     );
     let remove_event_listener_h = scope.root_nanbox_f64(closure_value(
-        perry_runtime::fn_info!(web_worker_remove_event_listener, 2; with_declared(2)),
+        perry_runtime::fn_info!(#[realm("%WorkerGlobal%.removeEventListener", provider = closure_alloc)] export crate::worker_threads::worker_surface::web_worker_remove_event_listener, 2; with_declared(2), with_length(2)),
     ));
     set_object_field(
         global(),
@@ -388,7 +359,7 @@ pub(super) fn install_web_worker_globals() {
         remove_event_listener_h.get_nanbox_f64(),
     );
     let close_h = scope.root_nanbox_f64(closure_value(
-        perry_runtime::fn_info!(web_worker_close, 0; with_declared(0)),
+        perry_runtime::fn_info!(#[realm("%WorkerGlobal%.close", provider = closure_alloc)] export crate::worker_threads::worker_surface::web_worker_close, 0; with_declared(0), with_length(0)),
     ));
     set_object_field(global(), "close", close_h.get_nanbox_f64());
     set_object_field(global(), "onmessage", js_null());
@@ -396,9 +367,13 @@ pub(super) fn install_web_worker_globals() {
     set_object_field(global(), "onerror", js_null());
 }
 
+/// The worker global's `on<type>` handler: the runtime's by-name global read
+/// (realm table `RUNTIME_GLOBAL_READS`).
 pub(super) fn web_worker_global_handler(name: &str) -> Option<u64> {
-    let global_value = perry_runtime::object::js_get_global_this();
-    object_event_handler(global_value.to_bits(), name)
+    callback_bits_from_value(perry_runtime::object::js_get_global_this_builtin_value(
+        name.as_ptr(),
+        name.len(),
+    ))
 }
 
 extern "C" fn web_worker_post_message(

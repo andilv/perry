@@ -124,7 +124,7 @@ pub fn dump_text(pf: &ProgramFacts) -> String {
                 out.push_str(&format!("# indexed_owner module={mi} local={id} kind={} min_len={} exact_len={:?} allocations={:?}\n", o.kind, o.min_len, o.exact_len, o.allocations));
             }
             // DESIGN-p4l1 §5.6: each binding the facts give `Arr`;
-            // DESIGN-p4l4: each one they give `Record`.
+            // Value records: each one they give `Record`.
             if matches!(b.rep, crate::bindings::Rep::Arr(_)) {
                 out.push_str(&format!(
                     "# arr_rep module={mi} local={id} rep={}\n",
@@ -246,14 +246,14 @@ pub fn dump_text(pf: &ProgramFacts) -> String {
         "# indexed_metadata_pristine {}\n",
         pf.indexed_metadata_pristine()
     ));
-    // DESIGN-p4l4 §7: the value-record ledger (empty with the switch off).
+    // The value-record ledger (empty with the switch off).
     for l in crate::records::ledger_lines(&pf.templates, &pf.record_arrays) {
         out.push_str(&l);
         out.push('\n');
     }
     out.push_str(&format!(
-        "# interp_guard {}\n",
-        pf.interp_guard.clone().unwrap_or_else(|| "none".into())
+        "# interp {}\n",
+        pf.interp.clone().unwrap_or_else(|| "none".into())
     ));
     if let Some(a) = &pf.activation {
         out.push_str(&format!("# activation {a}\n"));
@@ -499,7 +499,7 @@ pub fn module_digests(pf: &ProgramFacts) -> Vec<u64> {
             h
         })
         .collect();
-    let global = pf.interp_guard.clone().unwrap_or_default();
+    let global = pf.interp.clone().unwrap_or_default();
     let sab = pf.sabotage.clone().unwrap_or_default();
     seen.into_iter()
         .map(|ids| {
@@ -508,6 +508,8 @@ pub fn module_digests(pf: &ProgramFacts) -> Vec<u64> {
             fnv(&mut h, &global);
             fnv(&mut h, &format!("{:?}", pf.dynamic_code_reach));
             fnv(&mut h, &sab);
+            fnv(&mut h, &format!("{:?}", pf.typed_metadata_written));
+            fnv(&mut h, &format!("{:?}", pf.array_methods_written));
             for i in ids {
                 fnv(&mut h, &format!("{:016x}", per_tmpl[i]));
             }

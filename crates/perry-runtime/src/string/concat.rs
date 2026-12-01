@@ -243,7 +243,7 @@ fn concat_string_part(
 /// PERFORMANCE claim that cannot change a program's output.
 ///
 /// [`js_dynamic_string_or_number_add`]: crate::value::js_dynamic_string_or_number_add
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_string_concat_box(l_value: f64, r_value: f64) -> f64 {
     // Two short ASCII strings whose join fits inline: built from the bits,
     // the same value the general path would build (see `short_pair`). The
@@ -706,18 +706,21 @@ fn concat_byte_parts(mut l: ConcatPart, mut r: ConcatPart) -> f64 {
     // Heap path — allocate a StringHeader and memcpy. Decode both
     // operands' byte slices via `str_bytes_ascii_from_jsvalue` (already done
     // above) and write directly into the new header's payload region.
+    // An over-long result throws before any storage is reserved.
+    super::check_string_length(l.units as usize + r.units as usize);
     let (ptr, data_ptr) = match string_storage_alloc_no_collect(total_blen) {
         Some(storage) => storage,
         None => {
             let scope = crate::gc::RuntimeHandleScope::new();
             let left = scope.root_string_ptr(l.owner);
             let right = scope.root_string_ptr(r.owner);
-            let storage = string_storage_alloc(total_blen);
+            let (storage, left_now) =
+                left.across_const::<StringHeader, _>(|| string_storage_alloc(total_blen));
             if !l.owner.is_null() {
-                l.data = string_data(left.get_raw_const_ptr::<StringHeader>());
+                l.data = string_data(left_now);
             }
             if !r.owner.is_null() {
-                r.data = string_data(right.get_raw_const_ptr::<StringHeader>());
+                r.data = right.with_const_ptr::<StringHeader, _>(|right| string_data(right));
             }
             storage
         }
@@ -753,7 +756,7 @@ fn concat_byte_parts(mut l: ConcatPart, mut r: ConcatPart) -> f64 {
 /// block. The compiler should CSE the calls but visible source-level
 /// duplication makes the codegen path harder to follow and adds a
 /// real per-call cost on hot paths (1M concats / 24 ms = 24 ns each).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_string_concat(
     a: *const StringHeader,
     b: *const StringHeader,
@@ -804,19 +807,16 @@ pub extern "C" fn js_string_concat(
         }
     }
 
+    super::check_string_length(u16len_a as usize + u16len_b as usize);
     let (ptr, data_ptr, a, b) = match string_storage_alloc_no_collect(total_blen) {
         Some((ptr, data)) => (ptr, data, a, b),
         None => {
             let scope = crate::gc::RuntimeHandleScope::new();
             let left = scope.root_string_ptr(a);
             let right = scope.root_string_ptr(b);
-            let (ptr, data) = string_storage_alloc(total_blen);
-            (
-                ptr,
-                data,
-                left.get_raw_const_ptr::<StringHeader>(),
-                right.get_raw_const_ptr::<StringHeader>(),
-            )
+            let ((ptr, data), a) =
+                left.across_const::<StringHeader, _>(|| string_storage_alloc(total_blen));
+            (ptr, data, a, right.with_const_ptr::<StringHeader, _>(|b| b))
         }
     };
 
@@ -857,7 +857,7 @@ pub extern "C" fn js_string_concat(
 ///
 /// The number formatting uses `itoa` for integers and a stack buffer for
 /// `format!`, eliminating the Rust heap allocation from `format!()`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_string_concat_value(
     prefix: *const StringHeader,
     value: f64,
@@ -902,7 +902,7 @@ pub extern "C" fn js_string_concat_value(
     let scope = crate::gc::RuntimeHandleScope::new();
     let prefix_handle = scope.root_string_ptr(prefix);
     let value_str = crate::value::js_jsvalue_to_string(value);
-    js_string_concat(prefix_handle.get_raw_const_ptr::<StringHeader>(), value_str)
+    prefix_handle.with_const_ptr::<StringHeader, _>(|prefix| js_string_concat(prefix, value_str))
 }
 
 /// Build the heap result from digits already formatted by the caller. The
@@ -980,18 +980,16 @@ fn concat_formatted_number(
         memo_admitted = concat_memo_admit(memo_slot, tag);
     }
 
+    super::check_string_length(prefix_u16 as usize + num_len);
     let (ptr, data_ptr, prefix) =
         match crate::string::string_storage_alloc_no_collect(total_blen as u32) {
             Some((ptr, data_ptr)) => (ptr, data_ptr, prefix),
             None => {
                 let scope = crate::gc::RuntimeHandleScope::new();
                 let prefix_handle = scope.root_string_ptr(prefix);
-                let (ptr, data_ptr) = string_storage_alloc(total_blen as u32);
-                (
-                    ptr,
-                    data_ptr,
-                    prefix_handle.get_raw_const_ptr::<StringHeader>(),
-                )
+                let ((ptr, data_ptr), prefix) = prefix_handle
+                    .across_const::<StringHeader, _>(|| string_storage_alloc(total_blen as u32));
+                (ptr, data_ptr, prefix)
             }
         };
 
@@ -1041,7 +1039,7 @@ fn concat_formatted_number(
 /// which is exactly what the stub-cache counters showed (600k inserts,
 /// 1.19M probes, 0 hits, 99% `way_key_neq`). ASCII-only for the same
 /// `utf16_len` soundness reason as `js_string_concat_box`'s SSO arm.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_string_concat_value_box(prefix: *const StringHeader, value: f64) -> f64 {
     // Ordered integer bounds reject NaN-boxed values and avoid validating a
     // prefix when the number cannot fit the formatter's SSO range.
@@ -1130,7 +1128,7 @@ const CONCAT_CHAIN_MAX_PARTS: usize = 32;
 ///
 /// Returns a fresh shared (refcount=0) StringHeader. Callers NaN-box
 /// with STRING_TAG via the standard `nanbox_string_inline` helper.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_string_concat_chain(parts: *const f64, n: i32) -> *mut StringHeader {
     if crate::hot_diag::enum_on() {
         crate::hot_diag::enum_with(|d| d.concat_chain_calls += 1);
@@ -1160,7 +1158,7 @@ pub extern "C" fn js_string_concat_chain(parts: *const f64, n: i32) -> *mut Stri
 /// of `s`. An all-heap-string chain can copy the suffix pieces straight into a
 /// unique accumulator, or allocate the complete result once when it cannot.
 /// Other value shapes retain the ordinary concat-chain semantics.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_string_append_chain(parts: *const f64, n: i32) -> *mut StringHeader {
     let n = (n as usize).min(CONCAT_CHAIN_MAX_PARTS);
     if n < 2 || parts.is_null() {
@@ -1205,6 +1203,10 @@ fn append_chain_all_heap_strings<const MAX_PARTS: usize>(
         piece_flags = combine_string_flags(piece_flags, unsafe { (*piece).flags });
     }
 
+    // The in-place arm below writes the header directly (no
+    // `init_string_header`); the saturating sums keep an over-long total
+    // over the limit.
+    super::check_string_length(total_u16 as usize);
     let dest = piece_ptrs[0] as *mut StringHeader;
     let dest_blen = piece_lens[0];
     let suffix_blen = total_blen.saturating_sub(dest_blen);
@@ -1365,6 +1367,7 @@ fn concat_chain_all_heap_strings_no_collect<const MAX_PARTS: usize>(
         }
     }
 
+    super::check_string_length(total_u16 as usize);
     let (ptr, mut cursor) = string_storage_alloc_no_collect(total_blen)?;
     note_no_collect_hit();
 
@@ -1453,6 +1456,9 @@ fn concat_chain_primitives<const MAX_PARTS: usize>(
     // Some proves that the borrowed payloads remain valid. A refusal has
     // moved nothing; root every heap operand before the collecting allocation
     // and reuse the numeric/inline bytes instead of converting them again.
+    // The saturating sums keep an over-long total over the limit; it throws
+    // before any storage is reserved (the rooted copy below included).
+    super::check_string_length(total_u16 as usize);
     let (ptr, mut cursor) = match string_storage_alloc_no_collect(total_blen) {
         Some(result) => {
             note_no_collect_hit();
@@ -1515,7 +1521,8 @@ fn concat_primitive_rooted_copy<const MAX_PARTS: usize>(
                 continue;
             }
             if let Some(handle) = handles[i] {
-                piece_ptrs[i] = string_data(handle.get_raw_const_ptr::<StringHeader>());
+                piece_ptrs[i] =
+                    handle.with_const_ptr::<StringHeader, _>(|piece| string_data(piece));
             }
             ptr::copy_nonoverlapping(piece_ptrs[i], cursor, len);
             cursor = cursor.add(len);
@@ -1636,7 +1643,9 @@ fn concat_chain_sized<const MAX_PARTS: usize>(parts: *const f64, n: usize) -> *m
         }
     }
 
-    // Single allocation for the entire result.
+    // Single allocation for the entire result, once its length is known to
+    // be valid.
+    super::check_string_length(total_u16 as usize);
     let (ptr, mut cursor) = string_storage_alloc(total_blen);
 
     unsafe {
@@ -1647,11 +1656,12 @@ fn concat_chain_sized<const MAX_PARTS: usize>(parts: *const f64, n: usize) -> *m
                 continue;
             }
             if let Some(handle) = piece_string_handles[i] {
-                let piece = handle.get_raw_const_ptr::<StringHeader>();
-                if is_valid_string_ptr(piece) {
-                    ptr::copy_nonoverlapping(string_data(piece), cursor, l);
-                    cursor = cursor.add(l);
-                }
+                handle.with_const_ptr::<StringHeader, _>(|piece| {
+                    if is_valid_string_ptr(piece) {
+                        ptr::copy_nonoverlapping(string_data(piece), cursor, l);
+                        cursor = cursor.add(l);
+                    }
+                });
             } else if !piece_ptrs[i].is_null() {
                 ptr::copy_nonoverlapping(piece_ptrs[i], cursor, l);
                 cursor = cursor.add(l);
@@ -1730,7 +1740,7 @@ pub(crate) fn format_number_into(value: f64, buf: &mut [u8; 32]) -> usize {
 
 /// Fused value + string concatenation (value on the LEFT, string on the RIGHT).
 /// Handles the `i + "_suffix"` pattern.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_value_concat_string(
     value: f64,
     suffix: *const StringHeader,
@@ -1759,9 +1769,10 @@ pub extern "C" fn js_value_concat_string(
         let num_len = format_number_into(value, &mut num_buf);
 
         let total_blen = num_len + suffix_blen as usize;
-        let (ptr, data_ptr) = string_storage_alloc(total_blen as u32);
-        // Re-read after the allocation: it can collect and evacuate (#6655).
-        let suffix = suffix_handle.get_raw_const_ptr::<StringHeader>();
+        super::check_string_length(num_len + suffix_u16 as usize);
+        // The allocation can collect and evacuate (#6655).
+        let ((ptr, data_ptr), suffix) = suffix_handle
+            .across_const::<StringHeader, _>(|| string_storage_alloc(total_blen as u32));
 
         unsafe {
             let flags = if is_valid_string_ptr(suffix) {
@@ -1793,7 +1804,7 @@ pub extern "C" fn js_value_concat_string(
 
     // Reload `suffix` after the user `toString` (#6655).
     let value_str = crate::value::js_jsvalue_to_string(value);
-    js_string_concat(value_str, suffix_handle.get_raw_const_ptr::<StringHeader>())
+    suffix_handle.with_const_ptr::<StringHeader, _>(|suffix| js_string_concat(value_str, suffix))
 }
 
 /// Resolve a value the caller has already established `is_any_string()` to a
@@ -1826,7 +1837,7 @@ fn string_handle_of(value: f64) -> *const StringHeader {
 ///   `const s: string = (42 as any); s + 7` must answer (`49`, not `"427"`).
 ///
 /// See [`js_value_add_string`] for the mirrored operand order.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_string_add_value(l_value: f64, r_value: f64) -> f64 {
     if crate::value::JSValue::from_bits(l_value.to_bits()).is_any_string() {
         let handle = string_handle_of(l_value);
@@ -1838,7 +1849,7 @@ pub unsafe extern "C" fn js_string_add_value(l_value: f64, r_value: f64) -> f64 
 
 /// `l + r` where the declared-only string operand is on the RIGHT — the mirror
 /// of [`js_string_add_value`], guarding `js_value_concat_string` the same way.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_value_add_string(l_value: f64, r_value: f64) -> f64 {
     if crate::value::JSValue::from_bits(r_value.to_bits()).is_any_string() {
         let handle = string_handle_of(r_value);

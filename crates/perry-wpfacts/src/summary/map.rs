@@ -16,8 +16,8 @@ pub(super) fn act_map(
             dst: n(dst),
             setter,
         },
-        ChainAct::Load(x) => ChainAct::Load(n(x)),
-        ChainAct::Store(x) => ChainAct::Store(n(x)),
+        ChainAct::Load(x, r) => ChainAct::Load(n(x), n(r)),
+        ChainAct::Store(x, r) => ChainAct::Store(n(x), n(r)),
         ChainAct::Call(c) => ChainAct::Call(k(c)),
     }
 }
@@ -34,26 +34,40 @@ pub fn map_cons(
         ProtoKey { key, dst } => ProtoKey { key, dst: n(dst) },
         OwnValues { dst } => OwnValues { dst: n(dst) },
         OwnKeys { dst } => OwnKeys { dst: n(dst) },
-        OwnDescValues { dst } => OwnDescValues { dst: n(dst) },
+        OwnNames { dst } => OwnNames { dst: n(dst) },
+        OwnDescValues { dst, key } => OwnDescValues {
+            dst: n(dst),
+            key: if key == NO_NODE { NO_NODE } else { n(key) },
+        },
         IndexHole => IndexHole,
         IndexHoleIn { key } => IndexHoleIn { key: n(key) },
         IndexKept => IndexKept,
         Identity { route } => Identity { route },
-        HasProp { key, idx } => HasProp {
+        Detached => Detached,
+        HasProp { key, idx, dst } => HasProp {
             key,
             idx: if idx == NO_NODE { NO_NODE } else { n(idx) },
+            dst: if dst == NO_NODE { NO_NODE } else { n(dst) },
         },
         OwnProp { key, idx } => OwnProp {
             key,
             idx: if idx == NO_NODE { NO_NODE } else { n(idx) },
         },
+        DeleteIdx { idx, reason } => DeleteIdx { idx: n(idx), reason },
+        Meta { op, reason } => Meta { op, reason },
         LenIndex { lo, hi } => LenIndex { lo, hi },
         LenPermuted { t } => LenPermuted { t },
         CjsPublish { dst } => CjsPublish { dst: n(dst) },
-        Store { key, src, site } => Store {
+        Store {
+            key,
+            src,
+            site,
+            region,
+        } => Store {
             key,
             src: n(src),
             site,
+            region: n(region),
         },
         Call { call } => Call { call: k(call) },
         CallThis { call, this } => CallThis {
@@ -82,7 +96,9 @@ pub fn map_cons(
             act: act_map(act, &mut n, &mut k),
         },
         TopSink { reason } => TopSink { reason },
+        InterpRuns { reason } => InterpRuns { reason },
         Raise { region } => Raise { region: n(region) },
+        HandRaise { region } => HandRaise { region: n(region) },
         RuntimeStore { reason, retained } => RuntimeStore { reason, retained },
         HandOver { reason, ctor, arg } => HandOver { reason, ctor, arg },
         OwnOnly { f, dst } => OwnOnly { f, dst: n(dst) },
@@ -138,11 +154,20 @@ pub fn map_cons(
         NotUndefined { dst } => NotUndefined { dst: n(dst) },
         NotNull { dst } => NotNull { dst: n(dst) },
         RecordEntry { dst } => RecordEntry { dst: n(dst) },
+        ArrayRecordEntry { dst } => ArrayRecordEntry { dst: n(dst) },
+        SpreadOther { dst } => SpreadOther { dst: n(dst) },
+        SpreadPosSrc { dst } => SpreadPosSrc { dst: n(dst) },
+        SpreadForeign { tm, dst } => SpreadForeign { tm, dst: n(dst) },
         TypeIs { mask, dst } => TypeIs { mask, dst: n(dst) },
         ProtoObjects { dst } => ProtoObjects { dst: n(dst) },
         NotRegExp { dst } => NotRegExp { dst: n(dst) },
         NotBuffer { shared, dst } => NotBuffer {
             shared,
+            dst: n(dst),
+        },
+        NotObjectProto { dst } => NotObjectProto { dst: n(dst) },
+        NotError { hook, dst } => NotError {
+            hook: n(hook),
             dst: n(dst),
         },
         Objects { dst } => Objects { dst: n(dst) },
@@ -152,6 +177,10 @@ pub fn map_cons(
             reason,
         },
         RequireSpec { call } => RequireSpec { call: k(call) },
+        ImportSpec { call, loaders } => ImportSpec {
+            call: k(call),
+            loaders,
+        },
         TopIfTop { dst, reason } => TopIfTop {
             dst: n(dst),
             reason,
@@ -185,7 +214,15 @@ pub fn map_cons(
             site,
             reason,
         },
-        Implicit { reason, proto } => Implicit { reason, proto },
+        Implicit {
+            reason,
+            proto,
+            region,
+        } => Implicit {
+            reason,
+            proto,
+            region: n(region),
+        },
         HasInstance { reason, arg } => HasInstance {
             reason,
             arg: n(arg),
@@ -210,11 +247,12 @@ pub fn map_cons(
             key,
             call: k(call),
         },
-        AnyAccessors { origin, act } => AnyAccessors {
+        AnyAccessors { origin, key, act } => AnyAccessors {
             origin,
+            key,
             act: act_map(act, &mut n, &mut k),
         },
-        UnnamedSet { target } => UnnamedSet { target },
+        UnnamedSet { target, site } => UnnamedSet { target, site },
         PlainKey { origin, act } => PlainKey {
             origin,
             act: act_map(act, &mut n, &mut k),
@@ -222,6 +260,47 @@ pub fn map_cons(
         StoreTopProto { origin, src } => StoreTopProto {
             origin,
             src: n(src),
+        },
+        ChainSet {
+            origin,
+            key,
+            src,
+            region,
+        } => ChainSet {
+            origin,
+            key,
+            src: n(src),
+            region: n(region),
+        },
+        ChainRecv { origin } => ChainRecv { origin },
+        FwdLoad {
+            key,
+            idx,
+            dst,
+            recv,
+        } => FwdLoad {
+            key,
+            idx: if idx == NO_NODE { NO_NODE } else { n(idx) },
+            dst: n(dst),
+            recv,
+        },
+        FwdStore {
+            key,
+            src,
+            site,
+            region,
+            recv,
+        } => FwdStore {
+            key,
+            src: n(src),
+            site,
+            region: n(region),
+            recv,
+        },
+        DefineOwn { key, value, region } => DefineOwn {
+            key,
+            value: n(value),
+            region: n(region),
         },
         Super { start, key, act } => Super {
             start,
@@ -247,7 +326,11 @@ pub fn map_cons(
             origin,
         },
         ThisFrom { recv } => ThisFrom { recv: n(recv) },
-        BirthField { key, src } => BirthField { key, src: n(src) },
+        BirthField { key, src, tm } => BirthField {
+            key,
+            src: n(src),
+            tm,
+        },
         Accessor {
             holder,
             key,
@@ -304,6 +387,7 @@ pub fn map_cons(
             kept,
         },
         EnumLoad { key, dst } => EnumLoad { key, dst: n(dst) },
+        MapEntryAt { value, dst } => MapEntryAt { value, dst: n(dst) },
         EnumChain { key, dst, of, from } => EnumChain {
             key,
             dst: n(dst),
@@ -326,11 +410,13 @@ pub fn map_cons(
         },
         IdxKey {
             obj,
+            origin,
             prim,
             dst,
             shape,
         } => IdxKey {
             obj,
+            origin,
             prim,
             dst: n(dst),
             shape,
@@ -386,11 +472,16 @@ pub fn map_cons(
             call: k(call),
             shape,
         },
-        ForInBody { obj, call } => ForInBody {
+        ForInBody { obj, call, list } => ForInBody {
             obj: n(obj),
             call: k(call),
+            list,
         },
-        ForInKeys { ft, call } => ForInKeys { ft, call: k(call) },
+        ForInKeys { ft, call, list } => ForInKeys {
+            ft,
+            call: k(call),
+            list,
+        },
         DefineKeyed {
             o,
             reason,
@@ -400,7 +491,25 @@ pub fn map_cons(
             reason,
             accessor,
         },
-        StoreKeyed { o, src, site, subj } => StoreKeyed {
+        DeleteKeyed {
+            o,
+            reason,
+            enum_subject,
+        } => DeleteKeyed {
+            o: n(o),
+            reason,
+            enum_subject,
+        },
+        DeleteEnum { reason } => DeleteEnum { reason },
+        DeleteEnumWhen { t, key, reason } => DeleteEnumWhen { t, key, reason },
+        StoreKeyed {
+            o,
+            src,
+            site,
+            subj,
+            region,
+        } => StoreKeyed {
+            region: n(region),
             o: n(o),
             src: n(src),
             site,
@@ -422,7 +531,9 @@ pub fn map_cons(
             src,
             site,
             shape,
+            region,
         } => StoreIndexed {
+            region: n(region),
             o: n(o),
             src: n(src),
             site,
@@ -442,6 +553,7 @@ pub fn map_cons(
             site,
             reason,
             accessor,
+            desc,
         } => DefineAnyKey {
             o: n(o),
             key: n(key),
@@ -451,6 +563,7 @@ pub fn map_cons(
             site,
             reason,
             accessor,
+            desc: if desc == NO_NODE { NO_NODE } else { n(desc) },
         },
         Arith { dst, other } => Arith {
             dst: n(dst),
@@ -480,9 +593,14 @@ pub fn map_cons(
         },
         ArrayLenArg { dst } => ArrayLenArg { dst: n(dst) },
         CaseMap { dst, upper } => CaseMap { dst: n(dst), upper },
-        ConsoleFormat { reason, agg } => ConsoleFormat {
+        ConsoleFormat {
+            reason,
+            agg,
+            region,
+        } => ConsoleFormat {
             reason,
             agg: n(agg),
+            region: n(region),
         },
         ShareBuffer { ta } => ShareBuffer { ta },
         Captures { rec, pat } => Captures { rec, pat },
@@ -540,6 +658,12 @@ pub fn map_cons(
             into: n(into),
             site,
         },
+        JsonCopy { dst, site, arr, at } => JsonCopy {
+            dst: n(dst),
+            site,
+            arr,
+            at,
+        },
         SpreadFrom { src, site, from } => SpreadFrom {
             src,
             site,
@@ -557,6 +681,7 @@ pub fn map_cons(
         ThisInst { call, ft } => ThisInst { call: k(call), ft },
         NativeThis { call, f } => NativeThis { call: k(call), f },
         BuiltinCallee => BuiltinCallee,
+        ProxyCallee { p } => ProxyCallee { p },
         HolderStep { key, pass, stop } => HolderStep {
             key,
             pass: n(pass),
@@ -578,6 +703,7 @@ pub fn map_cons(
 pub fn map_call(c: &CallSite, mut n: impl FnMut(NodeId) -> NodeId) -> CallSite {
     CallSite {
         first_arg_fixed: c.first_arg_fixed,
+        spread_pos: c.spread_pos.map(|sp| crate::model::SpreadPosArgs { src: n(sp.src), joined: n(sp.joined), ..sp }),
         this: match c.this {
             ThisArg::Node(x) => ThisArg::Node(n(x)),
             ThisArg::Tok(t) => ThisArg::Tok(t),
@@ -588,6 +714,7 @@ pub fn map_call(c: &CallSite, mut n: impl FnMut(NodeId) -> NodeId) -> CallSite {
         ret: n(c.ret),
         site: c.site,
         region: n(c.region),
+        fwd_of: None,
     }
 }
 
@@ -624,13 +751,16 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
     matches!(
         c,
         Identity { .. }
+            | HasProp { .. }
             | Load { .. }
             | ProtoKey { .. }
             | OwnValues { .. }
             | OwnKeys { .. }
+            | OwnNames { .. }
             | OwnDescValues { .. }
             | CjsPublish { .. }
             | Spread { .. }
+            | JsonCopy { .. }
             | Store { .. }
             | Call { .. }
             | New { .. }
@@ -648,6 +778,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | OverrideThis { .. }
             | TopIfAny { .. }
             | RequireSpec { .. }
+            | ImportSpec { .. }
             | TopIfTop { .. }
             | Guard { .. }
             | NotNullish { .. }
@@ -655,16 +786,29 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | Fulfil { .. }
             | Falsy { .. }
             | NotBuffer { .. }
+            | NotObjectProto { .. }
+            | NotError { .. }
             | NotRegExp { .. }
             | ProtoObjects { .. }
             | NotNull { .. }
             | RecordEntry { .. }
+            | ArrayRecordEntry { .. }
+            | SpreadOther { .. }
+            | SpreadPosSrc { .. }
+            | SpreadForeign { .. }
             | TypeIs { .. }
             | Objects { .. }
             | NotUndefined { .. }
             | Hard { .. }
             | Miss { .. }
             | DeleteKey { .. }
+            // Rule PXINV: what a Proxy receiver does under a computed key
+            // (`delete o[k]`, `Object.hasOwn(o, k)`) and the tests an
+            // invariant check runs are program rules too: a run's copy acts
+            // on the run's receiver and key.
+            | DeleteIdx { .. }
+            | OwnProp { .. }
+            | Meta { .. }
             | DefineKey { .. }
             | DefineAll { .. }
             | AddsKeys
@@ -673,6 +817,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | IdxLoad { .. }
             | EnumChain { .. }
             | EnumLoad { .. }
+            | MapEntryAt { .. }
             | ForInAcc { .. }
             | OwnDescAcc { .. }
             | ForInMeet { .. }
@@ -685,6 +830,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | IdxKeyCall { .. }
             | ForInBody { .. }
             | DefineKeyed { .. }
+            | DeleteKeyed { .. }
             | StoreKeyed { .. }
             | StoreIndexed { .. }
             | AccessorKeyed { .. }
@@ -698,6 +844,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | IterNext { .. }
             | ProtoOf { .. }
             | ThisFrom { .. }
+            | SuperFrom { .. }
             | BirthField { .. }
             | CreateProto { .. }
             | NewTargetHard { .. }
@@ -729,11 +876,13 @@ pub(super) fn read_dst(c: &Cons) -> Option<NodeId> {
         | ProtoKey { dst, .. }
         | OwnValues { dst }
         | OwnKeys { dst }
-        | OwnDescValues { dst }
+        | OwnNames { dst }
+        | OwnDescValues { dst, .. }
         | CjsPublish { dst }
         | IdxLoad { dst, .. }
         | EnumChain { dst, .. }
         | EnumLoad { dst, .. }
+        | MapEntryAt { dst, .. }
         | IdxKey { dst, .. }
         | ElemUndef { dst, .. }
         | IdxOwnLoad { dst, .. }

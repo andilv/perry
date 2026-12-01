@@ -125,8 +125,11 @@ impl LoweringContext {
                     _ => unreachable!(),
                 };
                 return Expr::Closure {
+                    type_params: Vec::new(),
+                    byte_offset: ident.span.lo.0,
                     func_id,
                     params: vec![Param {
+                        byte_offset: ident.span.lo.0,
                         id: param_id,
                         name: "__x".to_string(),
                         ty: Type::Any,
@@ -136,11 +139,12 @@ impl LoweringContext {
                         arguments_object: None,
                     }],
                     return_type: Type::Any,
-                    body: vec![Stmt::Return(Some(coerce_body))],
+                    body: vec![Stmt::Return(Some(coerce_body), ident.span.lo.0)],
                     captures: vec![],
                     mutable_captures: vec![],
                     captures_this: false,
                     captures_new_target: false,
+                    construct_only: false,
                     enclosing_class: None,
                     is_arrow: false,
                     is_async: false,
@@ -514,6 +518,49 @@ impl LoweringContext {
             .unwrap_or(false)
     }
 
+    /// The class whose lexical inner-name binding `name` resolves to: the
+    /// innermost class (current, then enclosing) whose own name is `name`,
+    /// unless a local declared inside that class scope shadows it.
+    pub(crate) fn resolve_class_inner_binding(&self, name: &str) -> Option<String> {
+        let current = (
+            self.current_class_inner_name.as_deref(),
+            self.current_class.as_deref(),
+            self.current_class_scope_depth,
+        );
+        let enclosing = self
+            .enclosing_class_inner_names
+            .iter()
+            .rev()
+            .map(|(inner, class, depth)| (Some(inner.as_str()), Some(class.as_str()), *depth));
+        let (_, class, class_depth) = std::iter::once(current)
+            .chain(enclosing)
+            .find(|(inner, _, _)| *inner == Some(name))?;
+        let shadowed_by_nearer_local = self
+            .local_decl_scope_depth(name)
+            .zip(class_depth)
+            .is_some_and(|(local_depth, class_depth)| local_depth > class_depth);
+        if shadowed_by_nearer_local {
+            return None;
+        }
+        class.map(str::to_string)
+    }
+
+    /// Enter a class scope: the class being lowered so far (if it has an inner
+    /// name) becomes an enclosing binding. Returns the stack length to restore.
+    pub(crate) fn push_enclosing_class_inner_name(
+        &mut self,
+        inner: Option<&String>,
+        class: Option<&String>,
+        depth: Option<usize>,
+    ) -> usize {
+        let len = self.enclosing_class_inner_names.len();
+        if let (Some(inner), Some(class)) = (inner, class) {
+            self.enclosing_class_inner_names
+                .push((inner.clone(), class.clone(), depth));
+        }
+        len
+    }
+
     /// The compiler-private self-binding local `name` resolves to while a
     /// per-evaluation class body is lowered (innermost first), unless a nearer
     /// local shadows it.
@@ -876,6 +923,7 @@ impl LoweringContext {
     pub(crate) fn synthesize_anon_shape_class(
         &mut self,
         field_shapes: &[(String, Type)],
+        byte_offset: u32,
     ) -> String {
         // Canonical shape key: each field as `name:tag` joined by ',' in source
         // order. Different declaration orders -> different classes (preserves
@@ -906,7 +954,7 @@ impl LoweringContext {
             shape_key.push_str(tag(ty));
             shape_key.push(',');
         }
-        self.mint_anon_shape_class(shape_key, field_shapes, 0)
+        self.mint_anon_shape_class(shape_key, field_shapes, 0, byte_offset)
     }
 
     /// #6812 (w16): mint a UNIQUE per-source-site 0-field anon-shape class
@@ -929,7 +977,7 @@ impl LoweringContext {
         width_hint: u32,
     ) -> String {
         let site_key = format!("@empty-site:{}:{}", self.baked_source_path(), byte_offset);
-        self.mint_anon_shape_class(site_key, &[], width_hint)
+        self.mint_anon_shape_class(site_key, &[], width_hint, byte_offset)
     }
 
     fn mint_anon_shape_class(
@@ -937,6 +985,9 @@ impl LoweringContext {
         shape_key: String,
         field_shapes: &[(String, Type)],
         alloc_width_hint: u32,
+        // Source offset of the construct that mints the class; its
+        // synthesized constructor stands there.
+        byte_offset: u32,
     ) -> String {
         // Field names in source order, so a call-site can recover a config
         // object's keys after the literal is lowered to `New { class_name }`.
@@ -978,6 +1029,7 @@ impl LoweringContext {
         let fields: Vec<ClassField> = field_shapes
             .iter()
             .map(|(name, ty)| ClassField {
+                byte_offset: byte_offset,
                 origin: crate::ClassFieldOrigin::Definition,
                 name: name.clone(),
                 key_expr: None,
@@ -1000,6 +1052,7 @@ impl LoweringContext {
         for (name, ty) in field_shapes {
             let param_id = self.fresh_local();
             ctor_params.push(Param {
+                byte_offset: byte_offset,
                 id: param_id,
                 name: name.clone(),
                 ty: ty.clone(),
@@ -1012,11 +1065,12 @@ impl LoweringContext {
                 object: Box::new(Expr::This),
                 property: name.clone(),
                 value: Box::new(Expr::LocalGet(param_id)),
-                byte_offset: 0,
+                byte_offset,
                 byte_end: 0,
             }));
         }
         let constructor = Function {
+            byte_offset: byte_offset,
             id: self.fresh_func(),
             name: "constructor".to_string(),
             type_params: Vec::new(),
@@ -1028,6 +1082,7 @@ impl LoweringContext {
             is_strict: true,
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
             is_exported: false,
             captures: Vec::new(),
             decorators: Vec::new(),
@@ -1085,6 +1140,7 @@ impl LoweringContext {
         &mut self,
         keys: &[String],
         null_proto: bool,
+        byte_offset: u32,
     ) -> String {
         let shape_key = format!("@declared-keys:{null_proto}:{}", keys.join("\u{0}"));
         if let Some(existing) = self.anon_shape_classes.get(&shape_key) {
@@ -1105,6 +1161,7 @@ impl LoweringContext {
         let fields: Vec<ClassField> = keys
             .iter()
             .map(|name| ClassField {
+                byte_offset: byte_offset,
                 origin: crate::ClassFieldOrigin::Declared,
                 name: name.clone(),
                 key_expr: None,
@@ -1896,6 +1953,7 @@ pub(crate) fn perry_ui_handle_widget(name: &str) -> bool {
             | "NavigationStack"
             | "Picker"
             | "WheelPicker"
+            | "RadioGroup"
             | "Table"
             | "TabBar"
     )

@@ -23,22 +23,26 @@ fn dark_mode_ir(target: Option<&str>) -> String {
         is_adopted_require: false,
     });
     module.functions.push(Function {
+        byte_offset: 0,
         id: 0,
         name: "darkModeResult".into(),
         type_params: vec![],
         params: vec![],
         return_type: Type::Any,
-        body: vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::ExternFuncRef {
-                name: "isDarkMode".into(),
-                param_types: vec![],
-                return_type: Type::Any,
+        body: vec![Stmt::Return(
+            Some(Expr::Call {
+                byte_end: 0,
+                callee: Box::new(Expr::ExternFuncRef {
+                    name: "isDarkMode".into(),
+                    param_types: vec![],
+                    return_type: Type::Any,
+                }),
+                args: vec![],
+                type_args: vec![],
+                byte_offset: 0,
             }),
-            args: vec![],
-            type_args: vec![],
-            byte_offset: 0,
-        }))],
+            0,
+        )],
         is_async: false,
         is_generator: false,
         is_strict: true,
@@ -47,6 +51,7 @@ fn dark_mode_ir(target: Option<&str>) -> String {
         decorators: vec![],
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     let options = CompileOptions {
         emit_ir_only: true,

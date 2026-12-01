@@ -107,20 +107,22 @@ fn wrap(ty: u32, handle: u32, rep: u32, owned: bool, lifetime: f64, parent: f64)
             ("dispose", crate::fn_info!(dispose, 0)),
         ] {
             let function = scope.root_raw_mut_ptr(crate::closure::js_closure_alloc(info, 1));
-            crate::closure::js_closure_set_capture_f64(
-                function.get_raw_mut_ptr(),
-                0,
-                wrapper.get_nanbox_f64(),
-            );
-            crate::object::set_builtin_closure_non_constructable(
-                function.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-            );
+            function.with_mut_ptr(|function_ptr| {
+                crate::closure::js_closure_set_capture_f64(
+                    function_ptr,
+                    0,
+                    wrapper.get_nanbox_f64(),
+                )
+            });
+            function.with_mut_ptr::<crate::closure::ClosureHeader, _>(|function_ptr| {
+                crate::object::set_builtin_closure_non_constructable(function_ptr as usize)
+            });
             set_field(
                 wrapper.get_nanbox_f64(),
                 name.as_bytes(),
-                crate::value::js_nanbox_pointer(
-                    function.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64,
-                ),
+                function.with_mut_ptr::<crate::closure::ClosureHeader, _>(|function_ptr| {
+                    crate::value::js_nanbox_pointer(function_ptr as i64)
+                }),
             );
         }
     }
@@ -300,7 +302,7 @@ pub(super) fn release_borrows(frame: &mut Frame) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn perry_component_frame_resource_lift(
     pointer: *mut c_void,
     ty: u32,
@@ -321,7 +323,7 @@ pub unsafe extern "C" fn perry_component_frame_resource_lift(
         frame.add(value)
     })
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn perry_component_frame_resource_lower(
     pointer: *mut c_void,
     slot: u32,
@@ -331,7 +333,7 @@ pub unsafe extern "C" fn perry_component_frame_resource_lower(
 ) -> u32 {
     super::frame::frame(pointer).guard(|frame| lower(frame, slot, ty, owned != 0, local != 0))
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn perry_component_frame_resource_commit(pointer: *mut c_void) {
     super::frame::frame(pointer).guard(commit);
 }

@@ -73,7 +73,6 @@ fn empty_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -158,6 +157,7 @@ fn module_with_classes_and_params(
     body: Vec<Stmt>,
 ) -> Module {
     Module {
+        byte_offset: 0,
         name: name.to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -167,6 +167,7 @@ fn module_with_classes_and_params(
         enums: Vec::new(),
         globals: Vec::new(),
         functions: vec![Function {
+            byte_offset: 0,
             id: 1,
             name: "probe".to_string(),
             type_params: Vec::new(),
@@ -181,6 +182,7 @@ fn module_with_classes_and_params(
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         }],
         init_is_strict: false,
         init: Vec::new(),
@@ -257,11 +259,15 @@ fn generic_strict_equality_does_not_read_unverified_pointer_headers() {
         Vec::new(),
         vec![param(1, "left", Type::Any), param(2, "right", Type::Any)],
         Type::Boolean,
-        vec![Stmt::Return(Some(Expr::Compare {
-            op: CompareOp::Eq,
-            left: Box::new(local(1)),
-            right: Box::new(local(2)),
-        }))],
+        vec![Stmt::Return(
+            Some(Expr::Compare {
+                byte_offset: 0,
+                op: CompareOp::Eq,
+                left: Box::new(local(1)),
+                right: Box::new(local(2)),
+            }),
+            0,
+        )],
     );
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
 
@@ -326,6 +332,7 @@ fn compile_artifact_json_for_module_with_opts_and_clone_rejections(
 
 fn param(id: u32, name: &str, ty: Type) -> Param {
     Param {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty,
@@ -338,6 +345,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
 
 fn class_field(name: &str, ty: Type) -> ClassField {
     ClassField {
+        byte_offset: 0,
         origin: perry_hir::ClassFieldOrigin::Definition,
         name: name.to_string(),
         key_expr: None,
@@ -384,12 +392,13 @@ fn class_with_computed_member(id: u32, name: &str, fields: Vec<ClassField>) -> C
     class.computed_members.push(ClassComputedMember {
         key_expr: Expr::String("dynamicKey".to_string()),
         function: Function {
+            byte_offset: 0,
             id: id + 10_000,
             name: "__computed_dummy".to_string(),
             type_params: Vec::new(),
             params: Vec::new(),
             return_type: Type::Number,
-            body: vec![Stmt::Return(Some(int(0)))],
+            body: vec![Stmt::Return(Some(int(0)), 0)],
             is_async: false,
             is_generator: false,
             is_strict: false,
@@ -398,10 +407,12 @@ fn class_with_computed_member(id: u32, name: &str, fields: Vec<ClassField>) -> C
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         },
         is_static: false,
         kind: ClassComputedMemberKind::Method,
         source_order: 0,
+        names_declaration: false,
     });
     class
 }
@@ -413,6 +424,7 @@ fn class_with_evaluated_accessor(id: u32, name: &str, fields: Vec<ClassField>) -
     let mut class = class_with_computed_member(id, name, fields);
     let member = &mut class.computed_members[0];
     member.key_expr = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(Expr::String("dyn".to_string())),
         right: Box::new(Expr::String("amicKey".to_string())),
@@ -496,6 +508,7 @@ fn manifest_pod_view_abi(
 
 fn pod_let(id: u32, name: &str, ty: Type, fields: Vec<(&str, Expr)>) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty,
@@ -511,6 +524,7 @@ fn pod_let(id: u32, name: &str, ty: Type, fields: Vec<(&str, Expr)>) -> Stmt {
 
 fn number_let(id: u32, name: &str, mutable: bool, init: Expr) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Number,
@@ -521,6 +535,7 @@ fn number_let(id: u32, name: &str, mutable: bool, init: Expr) -> Stmt {
 
 fn string_let(id: u32, name: &str, value: &str) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::String,
@@ -545,6 +560,7 @@ fn set_type(value: Type) -> Type {
 
 fn buffer_let(id: u32, name: &str, size: Expr) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Named("Buffer".to_string()),
@@ -557,9 +573,9 @@ fn buffer_let(id: u32, name: &str, size: Expr) -> Stmt {
     }
 }
 
-#[allow(dead_code)] // shared HIR-builder vocabulary retained for sibling regressions
 fn typed_array_let(id: u32, name: &str, class_name: &str, kind: u8, length: Expr) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Named(class_name.to_string()),
@@ -579,6 +595,7 @@ fn uint8array_computed_string_key_uses_complete_set_dispatch() {
         // canonical receiver-aware setter, and its assigned value remains
         // available to the enclosing expression.
         Stmt::Let {
+            byte_offset: 0,
             id: 3,
             name: "assigned".to_string(),
             ty: Type::Number,
@@ -586,6 +603,7 @@ fn uint8array_computed_string_key_uses_complete_set_dispatch() {
             init: Some(Expr::Uint8ArraySet {
                 array: Box::new(local(1)),
                 index: Box::new(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Add,
                     left: Box::new(Expr::String("p".to_string())),
                     right: Box::new(local(2)),
@@ -604,7 +622,7 @@ fn uint8array_computed_string_key_uses_complete_set_dispatch() {
             index: Box::new(Expr::String("0".to_string())),
             value: Box::new(int(12)),
         }),
-        Stmt::Return(Some(int(0))),
+        Stmt::Return(Some(int(0)), 0),
     ];
     let module = module_with_classes_and_params(
         "uint8array_computed_string_key.ts",
@@ -630,6 +648,7 @@ fn uint8array_computed_string_key_uses_complete_set_dispatch() {
 
 fn native_arena_owner_let(id: u32, name: &str, byte_length: Expr, mutable: bool) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Any,
@@ -647,6 +666,7 @@ fn native_pod_view_let(
     count: Expr,
 ) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty,
@@ -670,6 +690,7 @@ fn native_arena_view_let(
     length: Expr,
 ) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Named(class_name.to_string()),
@@ -685,6 +706,7 @@ fn native_arena_view_let(
 
 fn number_array_let(id: u32, name: &str, values: Vec<i64>) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Array(Box::new(Type::Number)),
@@ -695,6 +717,7 @@ fn number_array_let(id: u32, name: &str, values: Vec<i64>) -> Stmt {
 
 fn int32_array_let(id: u32, name: &str, values: Vec<i64>) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Array(Box::new(Type::Int32)),
@@ -705,6 +728,7 @@ fn int32_array_let(id: u32, name: &str, values: Vec<i64>) -> Stmt {
 
 fn u32_array_let(id: u32, name: &str, values: Vec<i64>) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Array(Box::new(Type::Named("PerryU32".to_string()))),
@@ -715,6 +739,7 @@ fn u32_array_let(id: u32, name: &str, values: Vec<i64>) -> Stmt {
 
 fn bit_or_zero(value: Expr) -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::BitOr,
         left: Box::new(value),
         right: Box::new(int(0)),
@@ -723,6 +748,7 @@ fn bit_or_zero(value: Expr) -> Expr {
 
 fn ushr_zero(value: Expr) -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::UShr,
         left: Box::new(value),
         right: Box::new(int(0)),
@@ -731,6 +757,7 @@ fn ushr_zero(value: Expr) -> Expr {
 
 fn div(left: Expr, right: Expr) -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Div,
         left: Box::new(left),
         right: Box::new(right),
@@ -739,6 +766,7 @@ fn div(left: Expr, right: Expr) -> Expr {
 
 fn add(left: Expr, right: Expr) -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(left),
         right: Box::new(right),
@@ -776,7 +804,7 @@ fn buffer_read(buffer_id: u32, method: &str, index: Expr) -> Expr {
 }
 
 fn index_get(object_id: u32, index: Expr) -> Expr {
-    Expr::synthetic_index_get(Box::new(local(object_id)), Box::new(index))
+    Expr::index_get_at(Box::new(local(object_id)), Box::new(index), 0)
 }
 
 fn call(callee: Expr, args: Vec<Expr>) -> Expr {
@@ -791,6 +819,7 @@ fn call(callee: Expr, args: Vec<Expr>) -> Expr {
 
 fn native_module_call(module: &str, method: &str, args: Vec<Expr>) -> Expr {
     Expr::NativeMethodCall {
+        byte_offset: 0,
         module: module.to_string(),
         class_name: None,
         object: None,
@@ -845,10 +874,11 @@ fn native_library_opts_typed(
 }
 
 fn array_set(array_id: u32, index: Expr, value: Expr) -> Stmt {
-    Stmt::Expr(Expr::synthetic_index_set(
+    Stmt::Expr(Expr::index_set_at(
         Box::new(local(array_id)),
         Box::new(index),
         Box::new(value),
+        0,
     ))
 }
 
@@ -889,6 +919,7 @@ fn for_loop_with_op_start_and_update(
     Stmt::For {
         init: Some(Box::new(number_let(counter_id, "i", true, start))),
         condition: Some(Expr::Compare {
+            byte_offset: 0,
             op,
             left: Box::new(local(counter_id)),
             right: Box::new(bound),
@@ -910,6 +941,7 @@ use native_proof_support::assert_buffer_store_uses_dynamic_fallback;
 
 fn truthiness_probe(condition: Expr) -> Stmt {
     Stmt::Expr(Expr::Conditional {
+        byte_offset: 0,
         condition: Box::new(condition),
         then_expr: Box::new(int(1)),
         else_expr: Box::new(int(0)),
@@ -922,6 +954,7 @@ fn local_type_hints_never_answer_truthiness() {
         // Erased declarations can lie at the initializer without any later
         // LocalSet for the reassignment collector to find.
         Stmt::Let {
+            byte_offset: 0,
             id: 1,
             name: "declared_number_holds_string".to_string(),
             ty: Type::Number,
@@ -930,6 +963,7 @@ fn local_type_hints_never_answer_truthiness() {
         },
         truthiness_probe(local(1)),
         Stmt::Let {
+            byte_offset: 0,
             id: 2,
             name: "declared_boolean_holds_number".to_string(),
             ty: Type::Boolean,
@@ -939,6 +973,7 @@ fn local_type_hints_never_answer_truthiness() {
         truthiness_probe(local(2)),
         // Initializer refinement is equally stale after a write.
         Stmt::Let {
+            byte_offset: 0,
             id: 3,
             name: "refined_number_reassigned".to_string(),
             ty: Type::Any,
@@ -950,7 +985,7 @@ fn local_type_hints_never_answer_truthiness() {
             Box::new(Expr::String("truthy after write".to_string())),
         )),
         truthiness_probe(local(3)),
-        Stmt::Return(Some(int(0))),
+        Stmt::Return(Some(int(0)), 0),
     ];
     let ir = compile_ir("local_binding_truthiness_7846.ts", body);
 
@@ -965,6 +1000,7 @@ fn local_type_hints_never_answer_truthiness() {
 fn array_isarray_reassigned_local_uses_runtime_predicate() {
     let body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 1,
             name: "number_to_array".to_string(),
             ty: Type::Any,
@@ -974,6 +1010,7 @@ fn array_isarray_reassigned_local_uses_runtime_predicate() {
         Stmt::Expr(Expr::LocalSet(1, Box::new(Expr::Array(vec![int(1)], None)))),
         Stmt::Expr(Expr::ArrayIsArray(Box::new(local(1)))),
         Stmt::Let {
+            byte_offset: 0,
             id: 2,
             name: "array_to_number".to_string(),
             ty: Type::Any,
@@ -983,6 +1020,7 @@ fn array_isarray_reassigned_local_uses_runtime_predicate() {
         Stmt::Expr(Expr::LocalSet(2, Box::new(int(0)))),
         Stmt::Expr(Expr::ArrayIsArray(Box::new(local(2)))),
         Stmt::Let {
+            byte_offset: 0,
             id: 3,
             name: "unchanged_array".to_string(),
             ty: Type::Any,
@@ -990,7 +1028,7 @@ fn array_isarray_reassigned_local_uses_runtime_predicate() {
             init: Some(Expr::Array(vec![int(1)], None)),
         },
         Stmt::Expr(Expr::ArrayIsArray(Box::new(local(3)))),
-        Stmt::Return(Some(int(0))),
+        Stmt::Return(Some(int(0)), 0),
     ];
     let ir = String::from_utf8(
         compile_module(
@@ -1015,7 +1053,7 @@ fn artifact_schema_v6_records_consumed_native_facts_for_buffer_region() {
         buffer_let(1, "src", int(8)),
         buffer_let(2, "dst", int(8)),
         for_loop(3, length(2), vec![buffer_set(2, local(3))]),
-        Stmt::Return(Some(int(0))),
+        Stmt::Return(Some(int(0)), 0),
     ];
 
     let artifact = compile_artifact_json("artifact_positive_buffer_region.ts", body);
@@ -1048,7 +1086,7 @@ fn artifact_schema_v6_records_rejected_facts_for_buffer_fallback() {
                 buffer_set(1, local(3)),
             ],
         ),
-        Stmt::Return(Some(int(0))),
+        Stmt::Return(Some(int(0)), 0),
     ];
 
     let artifact = compile_artifact_json("artifact_rejected_buffer_region.ts", body);
@@ -1093,12 +1131,15 @@ fn artifact_schema_v6_records_c_layout_pod_manifest() {
             byte_offset: 0,
             byte_end: 0,
         }),
-        Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            byte_offset: 0,
-            object: Box::new(local(1)),
-            property: "gain".to_string(),
-        })),
+        Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                byte_offset: 0,
+                object: Box::new(local(1)),
+                property: "gain".to_string(),
+            }),
+            0,
+        ),
     ];
 
     let artifact = compile_artifact_json("artifact_c_layout_pod_record.ts", body);
@@ -1167,7 +1208,7 @@ fn pod_layout_constant_opts() -> CompileOptions {
 
 fn compile_pod_layout_constant(expr: Expr) -> anyhow::Result<String> {
     compile_ir_for_module_with_opts(
-        module("pod_layout_constants.ts", vec![Stmt::Return(Some(expr))]),
+        module("pod_layout_constants.ts", vec![Stmt::Return(Some(expr), 0)]),
         pod_layout_constant_opts(),
     )
 }
@@ -1206,6 +1247,7 @@ fn pod_layout_metric_expr(ty: Type) -> Expr {
 fn pod_layout_specialization_module() -> Module {
     let mut module = Module::new("pod_layout_specialization.ts");
     module.functions.push(Function {
+        byte_offset: 0,
         id: 1,
         name: "layout".to_string(),
         type_params: vec![TypeParam {
@@ -1218,9 +1260,10 @@ fn pod_layout_specialization_module() -> Module {
         }],
         params: vec![],
         return_type: Type::Number,
-        body: vec![Stmt::Return(Some(pod_layout_metric_expr(Type::TypeVar(
-            "T".to_string(),
-        ))))],
+        body: vec![Stmt::Return(
+            Some(pod_layout_metric_expr(Type::TypeVar("T".to_string()))),
+            0,
+        )],
         is_async: false,
         is_generator: false,
         is_strict: false,
@@ -1229,6 +1272,7 @@ fn pod_layout_specialization_module() -> Module {
         decorators: vec![],
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     module.init.push(Stmt::Expr(Expr::Call {
         byte_end: 0,
@@ -1254,6 +1298,7 @@ fn native_pod_view_specialization_module() -> Module {
     };
     let mut module = Module::new("native_pod_view_specialization.ts");
     module.functions.push(Function {
+        byte_offset: 0,
         id: 1,
         name: "view".to_string(),
         type_params: vec![TypeParam {
@@ -1263,12 +1308,15 @@ fn native_pod_view_specialization_module() -> Module {
         }],
         params: vec![param(0, "arena", Type::Named("NativeArena".to_string()))],
         return_type: generic_view_ty.clone(),
-        body: vec![Stmt::Return(Some(Expr::NativePodView {
-            owner: Box::new(local(0)),
-            byte_offset: Box::new(int(0)),
-            count: Box::new(int(4)),
-            view_type: Some(generic_view_ty),
-        }))],
+        body: vec![Stmt::Return(
+            Some(Expr::NativePodView {
+                owner: Box::new(local(0)),
+                byte_offset: Box::new(int(0)),
+                count: Box::new(int(4)),
+                view_type: Some(generic_view_ty),
+            }),
+            0,
+        )],
         is_async: false,
         is_generator: false,
         is_strict: false,
@@ -1277,6 +1325,7 @@ fn native_pod_view_specialization_module() -> Module {
         decorators: vec![],
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     module.init.push(Stmt::Expr(Expr::Call {
         byte_end: 0,
@@ -1588,22 +1637,52 @@ fn births_heap_object(ir: &str) -> bool {
 }
 
 /// Whether `symbol`'s address is materialised (`ptrtoint`) anywhere that could
-/// register it as a callable entry. The function-name metadata (the
-/// `__perry_function_name_descriptors` table and the `<sym>$info` records that
-/// name `$generic` / `$spec_*` clones for `Error.stack`) takes clone addresses
-/// by design: it holds them as names to resolve a return address, never as
-/// entries a caller can reach, so those lines do not count. Matching is exact
-/// (`@sym to`), so `@sym$info` is not mistaken for `@sym`.
+/// register it as a callable entry. The function-name metadata (the `$info`
+/// constants that name `$generic` / `$spec_*` clones for `Error.stack`, and
+/// `symbol`'s own `$fnrec` record that lets the link keep it with its body)
+/// takes clone addresses by design: it holds them as names to resolve a return
+/// address, never as entries a caller can reach, so those lines do not count.
+/// Matching is exact (`@sym to`), so `@sym$info` is not mistaken for `@sym`.
 fn address_taken_outside_name_metadata(ir: &str, symbol: &str) -> bool {
     let tokens = [
         format!("ptrtoint (ptr @{symbol} to"),
         format!("ptrtoint ptr @{symbol} to"),
     ];
+    // The record's definition, ELF and Mach-O spellings; another body's record still counts.
+    let own_record = [
+        format!("@{symbol}$fnrec = "),
+        format!("@\"\\01l_{symbol}$fnrec\" = "),
+    ];
     ir.lines()
-        .filter(|line| {
-            !line.starts_with("@__perry_function_name_descriptors") && !line.contains("$info = ")
-        })
+        .filter(|line| !line.contains("$info = "))
+        .filter(|line| !own_record.iter().any(|r| line.starts_with(r.as_str())))
         .any(|line| tokens.iter().any(|t| line.contains(t.as_str())))
+}
+
+#[test]
+fn address_taken_outside_name_metadata_skips_only_the_bodys_own_record() {
+    let take =
+        |sym: &str| format!("i32 trunc (i64 sub (i64 ptrtoint (ptr @{sym} to i64), i64 0) to i32)");
+    for own in ["@f$generic$fnrec", "@\"\\01l_f$generic$fnrec\""] {
+        let ir = format!(
+            "{own} = internal constant {{ i32, i32 }} {{ {} }}\n",
+            take("f$generic")
+        );
+        assert!(
+            !address_taken_outside_name_metadata(&ir, "f$generic"),
+            "{ir}"
+        );
+    }
+    for other in [
+        "@g$fnrec = internal constant",
+        "@__perry_class_decl_members_C = constant",
+    ] {
+        let ir = format!("{other} {{ {} }}\n", take("f$generic"));
+        assert!(
+            address_taken_outside_name_metadata(&ir, "f$generic"),
+            "{ir}"
+        );
+    }
 }
 
 fn function_ir_section<'a>(ir: &'a str, symbol: &str) -> &'a str {
@@ -1896,7 +1975,7 @@ fn native_memory_fill_u32_zero_uses_memset_fast_path() {
             view: Box::new(local(2)),
             value: Box::new(int(0)),
         }),
-        Stmt::Return(Some(int(0))),
+        Stmt::Return(Some(int(0)), 0),
     ];
 
     let ir = compile_ir("native_memory_fill_u32_zero.ts", body.clone());
@@ -1948,7 +2027,7 @@ fn native_memory_copy_uses_memmove_fast_path() {
             dst: Box::new(local(3)),
             src: Box::new(local(2)),
         }),
-        Stmt::Return(Some(int(0))),
+        Stmt::Return(Some(int(0)), 0),
     ];
 
     let ir = compile_ir("native_memory_copy.ts", body.clone());
@@ -1997,12 +2076,15 @@ fn artifact_schema_v6_records_pod_dynamic_write_fallback() {
             byte_offset: 0,
             byte_end: 0,
         }),
-        Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            byte_offset: 0,
-            object: Box::new(local(1)),
-            property: "tag".to_string(),
-        })),
+        Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                byte_offset: 0,
+                object: Box::new(local(1)),
+                property: "tag".to_string(),
+            }),
+            0,
+        ),
     ];
 
     let artifact = compile_artifact_json("artifact_c_layout_pod_dynamic_write.ts", body);
@@ -2048,16 +2130,20 @@ fn pod_field_read_after_dynamic_materialization_uses_dynamic_numeric_sub() {
             byte_offset: 0,
             byte_end: 0,
         }),
-        Stmt::Return(Some(Expr::Binary {
-            op: BinaryOp::Sub,
-            left: Box::new(Expr::PropertyGet {
-                byte_end: 0,
+        Stmt::Return(
+            Some(Expr::Binary {
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "tag".to_string(),
+                op: BinaryOp::Sub,
+                left: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "tag".to_string(),
+                }),
+                right: Box::new(int(1)),
             }),
-            right: Box::new(int(1)),
-        })),
+            0,
+        ),
     ];
 
     let ir = compile_ir("pod_dynamic_materialized_read_coerce.ts", body);
@@ -2086,6 +2172,7 @@ fn number_coerce_of_proven_numeric_loop_expression_skips_runtime_call() {
         Stmt::For {
             init: Some(Box::new(number_let(2, "i", true, int(0)))),
             condition: Some(Expr::Compare {
+                byte_offset: 0,
                 op: CompareOp::Lt,
                 left: Box::new(local(2)),
                 right: Box::new(int(64)),
@@ -2099,12 +2186,12 @@ fn number_coerce_of_proven_numeric_loop_expression_skips_runtime_call() {
                 )),
             ))],
         },
-        Stmt::Return(Some(local(1))),
+        Stmt::Return(Some(local(1)), 0),
     ];
 
     let ir = compile_ir("number_coerce_numeric_loop_no_runtime_call.ts", body);
     assert!(
-        !ir.contains("call double @js_number_coerce"),
+        !ir.contains("call double @js_number_from_value"),
         "Number(i + 0.5) with a proven integer loop counter is already a primitive number:\n{ir}"
     );
 }
@@ -2116,14 +2203,19 @@ fn number_coerce_of_numeric_array_fallback_keeps_runtime_call() {
         Vec::new(),
         vec![param(1, "values", Type::Array(Box::new(Type::Number)))],
         Type::Number,
-        vec![Stmt::Return(Some(Expr::NumberCoerce(Box::new(
-            Expr::synthetic_index_get(Box::new(local(1)), Box::new(int(0))),
-        ))))],
+        vec![Stmt::Return(
+            Some(Expr::NumberCoerce(Box::new(Expr::index_get_at(
+                Box::new(local(1)),
+                Box::new(int(0)),
+                0,
+            )))),
+            0,
+        )],
     );
 
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
     assert!(
-        ir.contains("call double @js_number_coerce"),
+        ir.contains("call double @js_number_from_value"),
         "Number(values[0]) must still coerce boxed numeric-array fallback values:\n{ir}"
     );
 }
@@ -2146,12 +2238,13 @@ fn typed_array_f64_store_coerces_annotation_only_numeric_value() {
                 int(0),
                 int(8),
             ),
-            Stmt::Expr(Expr::synthetic_index_set(
+            Stmt::Expr(Expr::index_set_at(
                 Box::new(local(2)),
                 Box::new(int(0)),
                 Box::new(local(3)),
+                0,
             )),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
@@ -2182,6 +2275,7 @@ fn scalar_replaced_raw_f64_field_store_keeps_numeric_array_fallback_boxed() {
         Type::Number,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "packet".to_string(),
                 ty: packet_ty,
@@ -2195,19 +2289,19 @@ fn scalar_replaced_raw_f64_field_store_keeps_numeric_array_fallback_boxed() {
             Stmt::Expr(Expr::PropertySet {
                 object: Box::new(local(2)),
                 property: "gain".to_string(),
-                value: Box::new(Expr::synthetic_index_get(
-                    Box::new(local(3)),
-                    Box::new(int(0)),
-                )),
+                value: Box::new(Expr::index_get_at(Box::new(local(3)), Box::new(int(0)), 0)),
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(local(2)),
-                property: "gain".to_string(),
-            })),
+            Stmt::Return(
+                Some(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(2)),
+                    property: "gain".to_string(),
+                }),
+                0,
+            ),
         ],
     );
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
@@ -2239,12 +2333,15 @@ fn artifact_schema_v8_rejects_inexact_pod_initializer_values() {
                 ("count", Expr::String("x".to_string())),
             ],
         ),
-        Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            byte_offset: 0,
-            object: Box::new(local(1)),
-            property: "tag".to_string(),
-        })),
+        Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                byte_offset: 0,
+                object: Box::new(local(1)),
+                property: "tag".to_string(),
+            }),
+            0,
+        ),
     ];
 
     let artifact = compile_artifact_json("artifact_c_layout_pod_init_reject.ts", body);
@@ -2292,12 +2389,15 @@ fn artifact_schema_v6_records_pod_pointerful_field_rejection() {
             invalid_ty,
             vec![("tag", int(7)), ("name", Expr::String("x".to_string()))],
         ),
-        Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            byte_offset: 0,
-            object: Box::new(local(1)),
-            property: "tag".to_string(),
-        })),
+        Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                byte_offset: 0,
+                object: Box::new(local(1)),
+                property: "tag".to_string(),
+            }),
+            0,
+        ),
     ];
 
     let artifact = compile_artifact_json("artifact_c_layout_pod_reject.ts", body);
@@ -2325,7 +2425,10 @@ fn artifact_schema_v6_records_pod_pointerful_field_rejection() {
 
 #[test]
 fn artifact_records_buffer_length_as_buffer_len_and_unsigned_materialization() {
-    let body = vec![buffer_let(1, "buf", int(8)), Stmt::Return(Some(length(1)))];
+    let body = vec![
+        buffer_let(1, "buf", int(8)),
+        Stmt::Return(Some(length(1)), 0),
+    ];
 
     let artifact = compile_artifact_json("artifact_buffer_length.ts", body);
     let records = artifact["records"].as_array().unwrap();
@@ -2375,22 +2478,26 @@ fn artifact_records_buffer_length_as_buffer_len_and_unsigned_materialization() {
 #[test]
 fn representation_first_numeric_reassignment_keeps_a_by_construction_f64_proof() {
     let add_total = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(local(1)),
         right: Box::new(number(2.25)),
     };
     let scaled = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Mul,
         left: Box::new(local(1)),
         right: Box::new(number(3.0)),
     };
     let returned = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Sub,
         left: Box::new(local(2)),
         right: Box::new(number(0.75)),
     };
     let body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 1,
             name: "total".to_string(),
             ty: Type::Number,
@@ -2399,13 +2506,14 @@ fn representation_first_numeric_reassignment_keeps_a_by_construction_f64_proof()
         },
         Stmt::Expr(Expr::LocalSet(1, Box::new(add_total))),
         Stmt::Let {
+            byte_offset: 0,
             id: 2,
             name: "scaled".to_string(),
             ty: Type::Number,
             mutable: false,
             init: Some(scaled),
         },
-        Stmt::Return(Some(returned)),
+        Stmt::Return(Some(returned), 0),
     ];
 
     let artifact = compile_artifact_json("representation_first_numeric_locals.ts", body);
@@ -2467,11 +2575,13 @@ fn representation_first_boolean_reassignment_drops_local_i1_proof() {
         operand: Box::new(local(1)),
     };
     let numeric_cmp = Expr::Compare {
+        byte_offset: 0,
         op: CompareOp::Lt,
         left: Box::new(number(1.0)),
         right: Box::new(number(2.0)),
     };
     let bool_cmp = Expr::Compare {
+        byte_offset: 0,
         op: CompareOp::Eq,
         left: Box::new(local(1)),
         right: Box::new(Expr::Bool(false)),
@@ -2482,6 +2592,7 @@ fn representation_first_boolean_reassignment_drops_local_i1_proof() {
     };
     let body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 1,
             name: "flag".to_string(),
             ty: Type::Boolean,
@@ -2490,6 +2601,7 @@ fn representation_first_boolean_reassignment_drops_local_i1_proof() {
         },
         Stmt::Expr(Expr::LocalSet(1, Box::new(not_flag))),
         Stmt::Let {
+            byte_offset: 0,
             id: 2,
             name: "cmp".to_string(),
             ty: Type::Boolean,
@@ -2497,13 +2609,14 @@ fn representation_first_boolean_reassignment_drops_local_i1_proof() {
             init: Some(numeric_cmp),
         },
         Stmt::Let {
+            byte_offset: 0,
             id: 3,
             name: "same".to_string(),
             ty: Type::Boolean,
             mutable: false,
             init: Some(bool_cmp),
         },
-        Stmt::Return(Some(returned)),
+        Stmt::Return(Some(returned), 0),
     ];
 
     let artifact = compile_artifact_json_for_module(module_with_classes_and_params(
@@ -2585,6 +2698,7 @@ fn representation_first_boolean_reassignment_drops_local_i1_proof() {
 fn artifact_records_uint8array_buffer_alloc_length_as_native_buffer_len() {
     let body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 1,
             name: "bytes".to_string(),
             ty: Type::Named("Uint8Array".to_string()),
@@ -2595,7 +2709,7 @@ fn artifact_records_uint8array_buffer_alloc_length_as_native_buffer_len() {
                 encoding: None,
             }),
         },
-        Stmt::Return(Some(length(1))),
+        Stmt::Return(Some(length(1)), 0),
     ];
 
     let ir = compile_ir("artifact_uint8array_buffer_alloc_length.ts", body.clone());
@@ -2692,11 +2806,14 @@ fn record_has_note(record: &serde_json::Value, expected: &str) -> bool {
 fn artifact_records_native_module_handle_and_promise_boundary_boxing() {
     let body = vec![
         Stmt::Expr(native_module_call("net", "Socket", Vec::new())),
-        Stmt::Return(Some(native_module_call(
-            "perry/ads",
-            "js_ads_interstitial_show",
-            Vec::new(),
-        ))),
+        Stmt::Return(
+            Some(native_module_call(
+                "perry/ads",
+                "js_ads_interstitial_show",
+                Vec::new(),
+            )),
+            0,
+        ),
     ];
 
     let artifact = compile_artifact_json("artifact_native_module_abi_boundaries.ts", body);
@@ -2772,7 +2889,7 @@ fn named_import_native_fn_routes_to_runtime_dispatch() {
             "realpathSync",
             vec![Expr::String("/tmp".to_string())],
         )),
-        Stmt::Return(Some(int(0))),
+        Stmt::Return(Some(int(0)), 0),
     ];
     let ir = compile_ir("named_import_native_fn_dispatch.ts", body);
     // The value-form call must reach the runtime by-name dispatcher (the same
@@ -2792,9 +2909,10 @@ fn named_import_native_fn_routes_to_runtime_dispatch() {
 
 #[test]
 fn small_bigint_literal_stays_i128_until_js_boundary() {
-    let body = vec![Stmt::Return(Some(Expr::BigInt(
-        "0x7fff_ffff_ffff_ffffn".to_string(),
-    )))];
+    let body = vec![Stmt::Return(
+        Some(Expr::BigInt("0x7fff_ffff_ffff_ffffn".to_string())),
+        0,
+    )];
     let module = module_with_classes_and_params(
         "artifact_small_bigint_literal.ts",
         Vec::new(),
@@ -2845,11 +2963,13 @@ fn bigint_binary_result_live_across_collection_keeps_a_precise_root() {
         Type::BigInt,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 10,
                 name: "value".to_string(),
                 ty: Type::BigInt,
                 mutable: false,
                 init: Some(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Mul,
                     left: Box::new(Expr::BigInt("1n".to_string())),
                     right: Box::new(Expr::BigInt("2n".to_string())),
@@ -2860,7 +2980,7 @@ fn bigint_binary_result_live_across_collection_keeps_a_precise_root() {
                 "log",
                 vec![Expr::String("collection point".to_string())],
             )),
-            Stmt::Return(Some(local(10))),
+            Stmt::Return(Some(local(10)), 0),
         ],
     );
 
@@ -2890,7 +3010,7 @@ fn bigint_binary_result_live_across_collection_keeps_a_precise_root() {
 #[test]
 fn oversized_bigint_literal_records_small_bigint_rejection_and_falls_back() {
     let too_wide = format!("0x1{}n", "0".repeat(32));
-    let body = vec![Stmt::Return(Some(Expr::BigInt(too_wide)))];
+    let body = vec![Stmt::Return(Some(Expr::BigInt(too_wide)), 0)];
     let module = module_with_classes_and_params(
         "artifact_oversized_bigint_literal.ts",
         Vec::new(),
@@ -2940,7 +3060,7 @@ fn packed_f64_store_update_module() -> Module {
                     add(index_get(1, local(4)), local(2)),
                 )],
             ),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     )
 }
@@ -3080,6 +3200,7 @@ fn packed_f64_loop_store_update_versions_with_side_exit() {
 /// `store_not_fact_eligible`, so it cannot carry this regression.
 fn untyped_array_let(id: u32, name: &str, len: i64) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Generic {
@@ -3118,6 +3239,7 @@ fn untyped_array_let(id: u32, name: &str, len: i64) -> Stmt {
 /// guessed.
 fn compound_alias_body(array_id: u32, counter_id: u32, base_temp: u32, key_temp: u32) -> Vec<Stmt> {
     let alias = |id: u32, name: &str, init: Expr| Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Number,
@@ -3127,13 +3249,14 @@ fn compound_alias_body(array_id: u32, counter_id: u32, base_temp: u32, key_temp:
     vec![
         alias(base_temp, "__cmpd_base_5", local(array_id)),
         alias(key_temp, "__cmpd_key_6", local(counter_id)),
-        Stmt::Expr(Expr::synthetic_index_set(
+        Stmt::Expr(Expr::index_set_at(
             Box::new(local(base_temp)),
             Box::new(local(key_temp)),
             Box::new(add(
-                Expr::synthetic_index_get(Box::new(local(base_temp)), Box::new(local(key_temp))),
+                Expr::index_get_at(Box::new(local(base_temp)), Box::new(local(key_temp)), 0),
                 int(1),
             )),
+            0,
         )),
     ]
 }
@@ -3150,6 +3273,7 @@ fn compound_assign_alias_body_reaches_the_range_tier() {
             Stmt::For {
                 init: Some(Box::new(number_let(4, "i", true, int(0)))),
                 condition: Some(Expr::Compare {
+                    byte_offset: 0,
                     op: CompareOp::Lt,
                     left: Box::new(local(4)),
                     right: Box::new(int(400)),
@@ -3157,7 +3281,7 @@ fn compound_assign_alias_body_reaches_the_range_tier() {
                 update: Some(increment(4)),
                 body: compound_alias_body(1, 4, 5, 6),
             },
-            Stmt::Return(Some(index_get(1, int(0)))),
+            Stmt::Return(Some(index_get(1, int(0))), 0),
         ],
     );
 
@@ -3231,6 +3355,7 @@ fn a_mutable_leading_binding_is_not_folded() {
             Stmt::For {
                 init: Some(Box::new(number_let(4, "i", true, int(0)))),
                 condition: Some(Expr::Compare {
+                    byte_offset: 0,
                     op: CompareOp::Lt,
                     left: Box::new(local(4)),
                     right: Box::new(int(400)),
@@ -3238,7 +3363,7 @@ fn a_mutable_leading_binding_is_not_folded() {
                 update: Some(increment(4)),
                 body,
             },
-            Stmt::Return(Some(index_get(1, int(0)))),
+            Stmt::Return(Some(index_get(1, int(0))), 0),
         ],
     );
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
@@ -3257,6 +3382,7 @@ fn masked_window_dense_store_inlines_raw_store_without_calls() {
     // store is a bare in-window `store double` with NO per-store runtime
     // call, no value check, no barrier.
     let bitand = |left: Expr, right: Expr| Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::BitAnd,
         left: Box::new(left),
         right: Box::new(right),
@@ -3273,7 +3399,7 @@ fn masked_window_dense_store_inlines_raw_store_without_calls() {
                 int(64),
                 vec![array_set(1, bitand(local(4), int(7)), local(4))],
             ),
-            Stmt::Return(Some(index_get(1, int(0)))),
+            Stmt::Return(Some(index_get(1, int(0))), 0),
         ],
     );
 
@@ -3337,6 +3463,7 @@ fn masked_window_dense_store_admits_float_arithmetic_rhs() {
     // central claim — that admitted arithmetic never routes through a
     // boxed-result helper.
     let bitand = |left: Expr, right: Expr| Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::BitAnd,
         left: Box::new(left),
         right: Box::new(right),
@@ -3360,7 +3487,7 @@ fn masked_window_dense_store_admits_float_arithmetic_rhs() {
                     ),
                 )],
             ),
-            Stmt::Return(Some(index_get(1, int(0)))),
+            Stmt::Return(Some(index_get(1, int(0))), 0),
         ],
     );
 
@@ -3414,6 +3541,7 @@ fn masked_window_dense_store_rejects_unproven_rhs() {
     // masked-store record, no dense store admission); the store keeps a
     // guarded/generic lowering instead.
     let bitand = |left: Expr, right: Expr| Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::BitAnd,
         left: Box::new(left),
         right: Box::new(right),
@@ -3422,6 +3550,7 @@ fn masked_window_dense_store_rejects_unproven_rhs() {
         "masked_window_dense_store_reject.ts",
         Vec::new(),
         vec![Param {
+            byte_offset: 0,
             id: 9,
             name: "v".to_string(),
             ty: Type::Number,
@@ -3438,7 +3567,7 @@ fn masked_window_dense_store_rejects_unproven_rhs() {
                 int(64),
                 vec![array_set(1, bitand(local(4), int(7)), local(9))],
             ),
-            Stmt::Return(Some(index_get(1, int(0)))),
+            Stmt::Return(Some(index_get(1, int(0))), 0),
         ],
     );
 
@@ -3470,7 +3599,7 @@ fn packed_i32_loop_read_materializes_integer_native_load_with_fallback() {
                     Box::new(bit_or_zero(add(local(3), index_get(1, local(4))))),
                 ))],
             ),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
 
@@ -3544,7 +3673,7 @@ fn packed_u32_loop_read_materializes_unsigned_native_load_with_fallback() {
                     Box::new(ushr_zero(index_get(1, local(4)))),
                 ))],
             ),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
 
@@ -3619,7 +3748,7 @@ fn packed_i32_loop_store_update_versions_with_side_exit() {
                     bit_or_zero(add(index_get(1, local(4)), int(1))),
                 )],
             ),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -3734,7 +3863,7 @@ fn packed_i32_loop_store_rejects_fractional_number_rhs() {
                     add(index_get(1, local(4)), local(2)),
                 )],
             ),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     );
 
@@ -3793,7 +3922,7 @@ fn packed_u32_loop_store_routes_to_generic_full_value_store() {
                     ushr_zero(add(index_get(1, local(4)), int(1))),
                 )],
             ),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -3844,7 +3973,7 @@ fn packed_f64_unary_math_store_module() -> Module {
                     Expr::MathAbs(Box::new(index_get(1, local(4)))),
                 )],
             ),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     )
 }
@@ -3876,7 +4005,7 @@ fn packed_f64_loop_unary_math_store_versions_with_side_exit() {
         .unwrap_or(ir.len());
     let fast_body = &ir[fast_body_start..fast_body_end];
     assert!(
-        !fast_body.contains("js_math_to_number"),
+        !fast_body.contains("js_number_coerce"),
         "packed fast body must not route Math.abs(arr[i]) through JSValue ToNumber:\n{fast_body}\n\n{ir}"
     );
     // The fast clone stores through the inline range store (see the
@@ -3919,7 +4048,7 @@ fn packed_f64_loop_unary_math_store_versions_with_side_exit() {
         .find("for.packed_f64_slow")
         .expect("expected packed-f64 slow clone");
     assert!(
-        ir[slow_start..].contains("call double @js_math_to_number"),
+        ir[slow_start..].contains("call double @js_number_coerce"),
         "unary math packed store side exit must restart in the slow clone that preserves ToNumber semantics:\n{ir}"
     );
 
@@ -3982,7 +4111,7 @@ fn packed_f64_loop_rejects_coercive_unary_math_store_rhs() {
                     Expr::MathAbs(Box::new(Expr::String("2".to_string()))),
                 )],
             ),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -3996,7 +4125,7 @@ fn packed_f64_loop_rejects_coercive_unary_math_store_rhs() {
         "coercive unary math store body must stay out of the packed-f64 fast clone:\n{ir}"
     );
     assert!(
-        ir.contains("call double @js_math_to_number"),
+        ir.contains("call double @js_number_coerce"),
         "negative case must exercise the generic ToNumber-preserving math path:\n{ir}"
     );
 
@@ -4029,6 +4158,7 @@ fn map_string_number_set_has_use_string_key_specialization() {
             string_let(2, "key", "key"),
             number_let(3, "value", false, number(7.0)),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Number),
@@ -4045,11 +4175,14 @@ fn map_string_number_set_has_use_string_key_specialization() {
                     map: Box::new(local(1)),
                     key: Box::new(local(2)),
                 },
-                then_branch: vec![Stmt::Return(Some(Expr::MapGet {
-                    map: Box::new(local(1)),
-                    key: Box::new(local(2)),
-                }))],
-                else_branch: Some(vec![Stmt::Return(Some(Expr::Number(0.0)))]),
+                then_branch: vec![Stmt::Return(
+                    Some(Expr::MapGet {
+                        map: Box::new(local(1)),
+                        key: Box::new(local(2)),
+                    }),
+                    0,
+                )],
+                else_branch: Some(vec![Stmt::Return(Some(Expr::Number(0.0)), 0)]),
             },
         ],
     );
@@ -4106,6 +4239,7 @@ fn map_number_key_set_get_has_delete_use_guarded_number_key_specialization() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::Number, Type::Boolean),
@@ -4118,6 +4252,7 @@ fn map_number_key_set_get_has_delete_use_guarded_number_key_specialization() {
                 value: Box::new(local(3)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 4,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -4135,7 +4270,7 @@ fn map_number_key_set_get_has_delete_use_guarded_number_key_specialization() {
                 map: Box::new(local(1)),
                 key: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(4))),
+            Stmt::Return(Some(local(4)), 0),
         ],
     );
 
@@ -4191,6 +4326,7 @@ fn map_number_key_string_value_set_uses_string_ref_until_slot() {
         vec![
             string_let(3, "value", "value"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::Number, Type::String),
@@ -4202,10 +4338,13 @@ fn map_number_key_string_value_set_uses_string_ref_until_slot() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4283,6 +4422,7 @@ fn map_number_key_string_value_rejects_unproven_value() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::Number, Type::String),
@@ -4294,10 +4434,13 @@ fn map_number_key_string_value_rejects_unproven_value() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4346,6 +4489,7 @@ fn map_string_key_has_delete_specialize_independent_of_value_type() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Boolean),
@@ -4358,6 +4502,7 @@ fn map_string_key_has_delete_specialize_independent_of_value_type() {
                 value: Box::new(Expr::Bool(true)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 4,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -4371,7 +4516,7 @@ fn map_string_key_has_delete_specialize_independent_of_value_type() {
                 map: Box::new(local(1)),
                 key: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(4))),
+            Stmt::Return(Some(local(4)), 0),
         ],
     );
 
@@ -4420,6 +4565,7 @@ fn map_string_boolean_param_without_native_i1_proof_uses_generic_value_helper() 
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Boolean),
@@ -4431,10 +4577,13 @@ fn map_string_boolean_param_without_native_i1_proof_uses_generic_value_helper() 
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4464,6 +4613,7 @@ fn map_string_int32_set_uses_typed_i32_value_helper() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Int32),
@@ -4475,10 +4625,13 @@ fn map_string_int32_set_uses_typed_i32_value_helper() {
                 key: Box::new(local(2)),
                 value: Box::new(Expr::Integer(42)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4515,6 +4668,7 @@ fn map_string_int32_param_without_native_i32_proof_uses_f64_helper() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Int32),
@@ -4526,10 +4680,13 @@ fn map_string_int32_param_without_native_i32_proof_uses_f64_helper() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4581,6 +4738,7 @@ fn map_string_u32_set_uses_typed_u32_value_helper() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Named("PerryU32".to_string())),
@@ -4592,10 +4750,13 @@ fn map_string_u32_set_uses_typed_u32_value_helper() {
                 key: Box::new(local(2)),
                 value: Box::new(Expr::Integer(4_000_000_000)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4632,6 +4793,7 @@ fn map_string_u32_param_without_native_u32_proof_uses_generic_value_helper() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Named("PerryU32".to_string())),
@@ -4643,10 +4805,13 @@ fn map_string_u32_param_without_native_u32_proof_uses_generic_value_helper() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4672,6 +4837,7 @@ fn map_string_f32_set_uses_typed_f32_value_helper() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Named("PerryF32".to_string())),
@@ -4683,10 +4849,13 @@ fn map_string_f32_set_uses_typed_f32_value_helper() {
                 key: Box::new(local(2)),
                 value: Box::new(Expr::Number(1.5)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4723,6 +4892,7 @@ fn map_string_f32_param_without_native_f32_proof_uses_generic_value_helper() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Named("PerryF32".to_string())),
@@ -4734,10 +4904,13 @@ fn map_string_f32_param_without_native_f32_proof_uses_generic_value_helper() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4764,6 +4937,7 @@ fn map_string_string_set_uses_typed_string_value_helper() {
             string_let(2, "key", "key"),
             string_let(3, "value", "value"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::String),
@@ -4775,10 +4949,13 @@ fn map_string_string_set_uses_typed_string_value_helper() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4811,6 +4988,7 @@ fn map_string_any_set_uses_generic_value_string_key_helper() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Any),
@@ -4822,10 +5000,13 @@ fn map_string_any_set_uses_generic_value_string_key_helper() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -4857,6 +5038,7 @@ fn map_unproven_number_key_keeps_generic_fallback() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::Number, Type::Boolean),
@@ -4869,6 +5051,7 @@ fn map_unproven_number_key_keeps_generic_fallback() {
                 value: Box::new(local(3)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 4,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -4882,7 +5065,7 @@ fn map_unproven_number_key_keeps_generic_fallback() {
                 map: Box::new(local(1)),
                 key: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(4))),
+            Stmt::Return(Some(local(4)), 0),
         ],
     );
 
@@ -4939,6 +5122,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Boolean),
@@ -4951,6 +5135,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 value: Box::new(Expr::Bool(true)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 4,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -4964,7 +5149,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 map: Box::new(local(1)),
                 key: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(4))),
+            Stmt::Return(Some(local(4)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(selected_module);
@@ -5046,6 +5231,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Boolean),
@@ -5057,10 +5243,13 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
     let boolean_fallback_artifact = compile_artifact_json_for_module(boolean_fallback_module);
@@ -5101,6 +5290,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Int32),
@@ -5112,10 +5302,13 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 key: Box::new(local(2)),
                 value: Box::new(Expr::Integer(42)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
     let i32_value_artifact = compile_artifact_json_for_module(selected_i32_value_module);
@@ -5163,6 +5356,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Named("PerryU32".to_string())),
@@ -5174,10 +5368,13 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 key: Box::new(local(2)),
                 value: Box::new(Expr::Integer(4_000_000_000)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
     let u32_value_artifact = compile_artifact_json_for_module(selected_u32_value_module);
@@ -5225,6 +5422,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Named("PerryF32".to_string())),
@@ -5236,10 +5434,13 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 key: Box::new(local(2)),
                 value: Box::new(Expr::Number(1.5)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
     let f32_value_artifact = compile_artifact_json_for_module(selected_f32_value_module);
@@ -5288,6 +5489,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
             string_let(2, "key", "key"),
             string_let(3, "value", "value"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::String),
@@ -5299,10 +5501,13 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
     let string_value_artifact = compile_artifact_json_for_module(selected_string_value_module);
@@ -5350,6 +5555,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Any),
@@ -5361,10 +5567,13 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 key: Box::new(local(2)),
                 value: Box::new(local(3)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
     let generic_value_artifact = compile_artifact_json_for_module(generic_value_module);
@@ -5389,6 +5598,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
             string_let(2, "key", "key"),
             number_let(3, "value", false, number(7.0)),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::String, Type::Number),
@@ -5405,11 +5615,14 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                     map: Box::new(local(1)),
                     key: Box::new(local(2)),
                 },
-                then_branch: vec![Stmt::Return(Some(Expr::MapGet {
-                    map: Box::new(local(1)),
-                    key: Box::new(local(2)),
-                }))],
-                else_branch: Some(vec![Stmt::Return(Some(Expr::Number(0.0)))]),
+                then_branch: vec![Stmt::Return(
+                    Some(Expr::MapGet {
+                        map: Box::new(local(1)),
+                        key: Box::new(local(2)),
+                    }),
+                    0,
+                )],
+                else_branch: Some(vec![Stmt::Return(Some(Expr::Number(0.0)), 0)]),
             },
         ],
     );
@@ -5443,6 +5656,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::Boolean, Type::Boolean),
@@ -5455,6 +5669,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 value: Box::new(local(3)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 4,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -5468,7 +5683,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                 map: Box::new(local(1)),
                 key: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(4))),
+            Stmt::Return(Some(local(4)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(fallback_module);
@@ -5537,6 +5752,7 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
         Type::Number,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::Boolean, Type::Number),
@@ -5553,11 +5769,14 @@ fn artifact_records_map_string_key_helper_selection_and_rejection() {
                     map: Box::new(local(1)),
                     key: Box::new(local(2)),
                 },
-                then_branch: vec![Stmt::Return(Some(Expr::MapGet {
-                    map: Box::new(local(1)),
-                    key: Box::new(local(2)),
-                }))],
-                else_branch: Some(vec![Stmt::Return(Some(Expr::Number(0.0)))]),
+                then_branch: vec![Stmt::Return(
+                    Some(Expr::MapGet {
+                        map: Box::new(local(1)),
+                        key: Box::new(local(2)),
+                    }),
+                    0,
+                )],
+                else_branch: Some(vec![Stmt::Return(Some(Expr::Number(0.0)), 0)]),
             },
         ],
     );
@@ -5593,6 +5812,7 @@ fn artifact_records_map_number_key_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::Number, Type::Boolean),
@@ -5605,6 +5825,7 @@ fn artifact_records_map_number_key_helper_selection_and_rejection() {
                 value: Box::new(Expr::Bool(true)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 4,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -5618,7 +5839,7 @@ fn artifact_records_map_number_key_helper_selection_and_rejection() {
                 map: Box::new(local(1)),
                 key: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(4))),
+            Stmt::Return(Some(local(4)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(selected_module);
@@ -5702,6 +5923,7 @@ fn artifact_records_map_number_key_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "m".to_string(),
                 ty: map_type(Type::Number, Type::Boolean),
@@ -5713,10 +5935,13 @@ fn artifact_records_map_number_key_helper_selection_and_rejection() {
                 key: Box::new(local(2)),
                 value: Box::new(Expr::Bool(true)),
             }),
-            Stmt::Return(Some(Expr::MapHas {
-                map: Box::new(local(1)),
-                key: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::MapHas {
+                    map: Box::new(local(1)),
+                    key: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
     let rejected_artifact = compile_artifact_json_for_module(rejected_module);
@@ -5742,6 +5967,7 @@ fn set_string_add_has_delete_use_string_specialization() {
         vec![
             string_let(2, "value", "value"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::String),
@@ -5753,6 +5979,7 @@ fn set_string_add_has_delete_use_string_specialization() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -5766,7 +5993,7 @@ fn set_string_add_has_delete_use_string_specialization() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
 
@@ -5811,6 +6038,7 @@ fn set_number_add_has_delete_use_guarded_number_specialization() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Number),
@@ -5822,6 +6050,7 @@ fn set_number_add_has_delete_use_guarded_number_specialization() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -5835,7 +6064,7 @@ fn set_number_add_has_delete_use_guarded_number_specialization() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
 
@@ -5877,6 +6106,7 @@ fn set_number_specialization_rejects_unproven_value() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Number),
@@ -5887,10 +6117,13 @@ fn set_number_specialization_rejects_unproven_value() {
                 set_id: 1,
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(Expr::SetHas {
-                set: Box::new(local(1)),
-                value: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::SetHas {
+                    set: Box::new(local(1)),
+                    value: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -5921,6 +6154,7 @@ fn set_int32_add_has_delete_use_i32_specialization() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Int32),
@@ -5932,6 +6166,7 @@ fn set_int32_add_has_delete_use_i32_specialization() {
                 value: Box::new(Expr::Integer(42)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -5945,7 +6180,7 @@ fn set_int32_add_has_delete_use_i32_specialization() {
                 set: Box::new(local(1)),
                 value: Box::new(Expr::Integer(42)),
             }),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     );
 
@@ -5986,6 +6221,7 @@ fn set_int32_param_without_native_i32_proof_uses_generic_helpers() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Int32),
@@ -5997,6 +6233,7 @@ fn set_int32_param_without_native_i32_proof_uses_generic_helpers() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6010,7 +6247,7 @@ fn set_int32_param_without_native_i32_proof_uses_generic_helpers() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
 
@@ -6079,6 +6316,7 @@ fn set_u32_add_has_delete_use_u32_specialization() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Named("PerryU32".to_string())),
@@ -6090,6 +6328,7 @@ fn set_u32_add_has_delete_use_u32_specialization() {
                 value: Box::new(Expr::Integer(4_000_000_000)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6103,7 +6342,7 @@ fn set_u32_add_has_delete_use_u32_specialization() {
                 set: Box::new(local(1)),
                 value: Box::new(Expr::Integer(4_000_000_000)),
             }),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     );
 
@@ -6144,6 +6383,7 @@ fn set_u32_param_without_native_u32_proof_uses_generic_helpers() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Named("PerryU32".to_string())),
@@ -6155,6 +6395,7 @@ fn set_u32_param_without_native_u32_proof_uses_generic_helpers() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6168,7 +6409,7 @@ fn set_u32_param_without_native_u32_proof_uses_generic_helpers() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
 
@@ -6209,6 +6450,7 @@ fn set_f32_add_has_delete_use_f32_specialization() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Named("PerryF32".to_string())),
@@ -6220,6 +6462,7 @@ fn set_f32_add_has_delete_use_f32_specialization() {
                 value: Box::new(Expr::Number(1.5)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6233,7 +6476,7 @@ fn set_f32_add_has_delete_use_f32_specialization() {
                 set: Box::new(local(1)),
                 value: Box::new(Expr::Number(1.5)),
             }),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     );
 
@@ -6274,6 +6517,7 @@ fn set_f32_param_without_native_f32_proof_uses_generic_helpers() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Named("PerryF32".to_string())),
@@ -6285,6 +6529,7 @@ fn set_f32_param_without_native_f32_proof_uses_generic_helpers() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6298,7 +6543,7 @@ fn set_f32_param_without_native_f32_proof_uses_generic_helpers() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
 
@@ -6339,6 +6584,7 @@ fn set_boolean_add_has_delete_use_bool_specialization() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Boolean),
@@ -6350,6 +6596,7 @@ fn set_boolean_add_has_delete_use_bool_specialization() {
                 value: Box::new(Expr::Bool(true)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6363,7 +6610,7 @@ fn set_boolean_add_has_delete_use_bool_specialization() {
                 set: Box::new(local(1)),
                 value: Box::new(Expr::Bool(true)),
             }),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     );
 
@@ -6404,6 +6651,7 @@ fn set_boolean_param_without_native_i1_proof_uses_generic_helpers() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Boolean),
@@ -6415,6 +6663,7 @@ fn set_boolean_param_without_native_i1_proof_uses_generic_helpers() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6428,7 +6677,7 @@ fn set_boolean_param_without_native_i1_proof_uses_generic_helpers() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
 
@@ -6470,6 +6719,7 @@ fn artifact_records_set_string_key_helper_selection_and_rejection() {
         vec![
             string_let(2, "value", "value"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::String),
@@ -6481,6 +6731,7 @@ fn artifact_records_set_string_key_helper_selection_and_rejection() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6494,7 +6745,7 @@ fn artifact_records_set_string_key_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(selected_module);
@@ -6578,6 +6829,7 @@ fn artifact_records_set_string_key_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Any),
@@ -6589,6 +6841,7 @@ fn artifact_records_set_string_key_helper_selection_and_rejection() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6602,7 +6855,7 @@ fn artifact_records_set_string_key_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(fallback_module);
@@ -6652,6 +6905,7 @@ fn artifact_records_set_number_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Number),
@@ -6663,6 +6917,7 @@ fn artifact_records_set_number_value_helper_selection_and_rejection() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6676,7 +6931,7 @@ fn artifact_records_set_number_value_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(selected_module);
@@ -6763,6 +7018,7 @@ fn artifact_records_set_number_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Number),
@@ -6773,10 +7029,13 @@ fn artifact_records_set_number_value_helper_selection_and_rejection() {
                 set_id: 1,
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(Expr::SetHas {
-                set: Box::new(local(1)),
-                value: Box::new(local(2)),
-            })),
+            Stmt::Return(
+                Some(Expr::SetHas {
+                    set: Box::new(local(1)),
+                    value: Box::new(local(2)),
+                }),
+                0,
+            ),
         ],
     );
     let rejected_artifact = compile_artifact_json_for_module(rejected_module);
@@ -6808,6 +7067,7 @@ fn artifact_records_set_int32_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Int32),
@@ -6819,6 +7079,7 @@ fn artifact_records_set_int32_value_helper_selection_and_rejection() {
                 value: Box::new(Expr::Integer(7)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6832,7 +7093,7 @@ fn artifact_records_set_int32_value_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(Expr::Integer(7)),
             }),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(selected_module);
@@ -6881,6 +7142,7 @@ fn artifact_records_set_int32_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Int32),
@@ -6892,6 +7154,7 @@ fn artifact_records_set_int32_value_helper_selection_and_rejection() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6905,7 +7168,7 @@ fn artifact_records_set_int32_value_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
     let fallback_artifact = compile_artifact_json_for_module(fallback_module);
@@ -6959,6 +7222,7 @@ fn artifact_records_set_u32_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Named("PerryU32".to_string())),
@@ -6970,6 +7234,7 @@ fn artifact_records_set_u32_value_helper_selection_and_rejection() {
                 value: Box::new(Expr::Integer(4_000_000_000)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -6983,7 +7248,7 @@ fn artifact_records_set_u32_value_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(Expr::Integer(4_000_000_000)),
             }),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(selected_module);
@@ -7032,6 +7297,7 @@ fn artifact_records_set_u32_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Named("PerryU32".to_string())),
@@ -7043,6 +7309,7 @@ fn artifact_records_set_u32_value_helper_selection_and_rejection() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -7056,7 +7323,7 @@ fn artifact_records_set_u32_value_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
     let fallback_artifact = compile_artifact_json_for_module(fallback_module);
@@ -7110,6 +7377,7 @@ fn artifact_records_set_f32_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Named("PerryF32".to_string())),
@@ -7121,6 +7389,7 @@ fn artifact_records_set_f32_value_helper_selection_and_rejection() {
                 value: Box::new(Expr::Number(1.5)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -7134,7 +7403,7 @@ fn artifact_records_set_f32_value_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(Expr::Number(1.5)),
             }),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(selected_module);
@@ -7183,6 +7452,7 @@ fn artifact_records_set_f32_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Named("PerryF32".to_string())),
@@ -7194,6 +7464,7 @@ fn artifact_records_set_f32_value_helper_selection_and_rejection() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -7207,7 +7478,7 @@ fn artifact_records_set_f32_value_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
     let fallback_artifact = compile_artifact_json_for_module(fallback_module);
@@ -7261,6 +7532,7 @@ fn artifact_records_set_boolean_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Boolean),
@@ -7272,6 +7544,7 @@ fn artifact_records_set_boolean_value_helper_selection_and_rejection() {
                 value: Box::new(Expr::Bool(true)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -7285,7 +7558,7 @@ fn artifact_records_set_boolean_value_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(Expr::Bool(true)),
             }),
-            Stmt::Return(Some(local(2))),
+            Stmt::Return(Some(local(2)), 0),
         ],
     );
     let artifact = compile_artifact_json_for_module(selected_module);
@@ -7334,6 +7607,7 @@ fn artifact_records_set_boolean_value_helper_selection_and_rejection() {
         Type::Boolean,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: set_type(Type::Boolean),
@@ -7345,6 +7619,7 @@ fn artifact_records_set_boolean_value_helper_selection_and_rejection() {
                 value: Box::new(local(2)),
             }),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "present".to_string(),
                 ty: Type::Boolean,
@@ -7358,7 +7633,7 @@ fn artifact_records_set_boolean_value_helper_selection_and_rejection() {
                 set: Box::new(local(1)),
                 value: Box::new(local(2)),
             }),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
     let fallback_artifact = compile_artifact_json_for_module(fallback_module);
@@ -7417,7 +7692,7 @@ fn packed_f64_loop_rejects_nonnumeric_store_then_later_read() {
                     Stmt::Expr(index_get(1, local(4))),
                 ],
             ),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -7489,7 +7764,7 @@ fn packed_f64_loop_rejects_store_then_read_invalidation_shape() {
                     )),
                 ],
             ),
-            Stmt::Return(Some(local(3))),
+            Stmt::Return(Some(local(3)), 0),
         ],
     );
 
@@ -7566,7 +7841,7 @@ fn artifact_records_array_push_value_bits_before_slot_store() {
                 value: Box::new(local(2)),
                 field_writeback: None,
             }),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -7621,7 +7896,7 @@ fn artifact_records_dynamic_property_set_value_bits_before_helper() {
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -7664,7 +7939,7 @@ fn artifact_records_sloppy_dynamic_property_set_value_bits_before_helper() {
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -7696,12 +7971,13 @@ fn artifact_records_dynamic_index_set_value_bits_before_helper() {
         ],
         Type::Number,
         vec![
-            Stmt::Expr(Expr::synthetic_index_set(
+            Stmt::Expr(Expr::index_set_at(
                 Box::new(local(1)),
                 Box::new(local(2)),
                 Box::new(local(3)),
+                0,
             )),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -7733,12 +8009,13 @@ fn artifact_records_array_runtime_key_index_set_value_bits_before_helper() {
         Type::Number,
         vec![
             number_let(2, "key", false, number(1.5)),
-            Stmt::Expr(Expr::synthetic_index_set(
+            Stmt::Expr(Expr::index_set_at(
                 Box::new(local(1)),
                 Box::new(local(2)),
                 Box::new(local(3)),
+                0,
             )),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -7767,12 +8044,13 @@ fn artifact_records_direct_f64_to_js_value_bits_for_write_barrier() {
         vec![
             string_let(2, "key", "key"),
             number_let(3, "value", false, number(1.5)),
-            Stmt::Expr(Expr::synthetic_index_set(
+            Stmt::Expr(Expr::index_set_at(
                 Box::new(local(1)),
                 Box::new(local(2)),
                 Box::new(local(3)),
+                0,
             )),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -7809,18 +8087,20 @@ fn artifact_records_direct_i1_to_js_value_bits_for_write_barrier() {
         vec![
             string_let(2, "key", "key"),
             Stmt::Let {
+                byte_offset: 0,
                 id: 3,
                 name: "value".to_string(),
                 ty: Type::Boolean,
                 mutable: false,
                 init: Some(Expr::Bool(true)),
             },
-            Stmt::Expr(Expr::synthetic_index_set(
+            Stmt::Expr(Expr::index_set_at(
                 Box::new(local(1)),
                 Box::new(local(2)),
                 Box::new(local(3)),
+                0,
             )),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -7856,12 +8136,13 @@ fn artifact_records_static_write_barrier_elision_for_primitive_array_store() {
         Type::Number,
         vec![
             string_let(2, "key", "key"),
-            Stmt::Expr(Expr::synthetic_index_set(
+            Stmt::Expr(Expr::index_set_at(
                 Box::new(local(1)),
                 Box::new(local(2)),
                 Box::new(Expr::Bool(true)),
+                0,
             )),
-            Stmt::Return(Some(int(0))),
+            Stmt::Return(Some(int(0)), 0),
         ],
     );
 
@@ -7901,6 +8182,7 @@ fn boxed_local_capture_module(name: &str) -> Module {
         name,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 10,
                 name: "cell".to_string(),
                 ty: Type::Any,
@@ -7908,22 +8190,26 @@ fn boxed_local_capture_module(name: &str) -> Module {
                 init: Some(Expr::Array(Vec::new(), None)),
             },
             Stmt::Let {
+                byte_offset: 0,
                 id: 11,
                 name: "writer".to_string(),
                 ty: Type::Any,
                 mutable: false,
                 init: Some(Expr::Closure {
+                    type_params: Vec::new(),
+                    byte_offset: 0,
                     func_id: 30,
                     params: Vec::new(),
                     return_type: Type::Any,
                     body: vec![
                         Stmt::Expr(Expr::LocalSet(10, Box::new(Expr::Array(Vec::new(), None)))),
-                        Stmt::Return(Some(local(10))),
+                        Stmt::Return(Some(local(10)), 0),
                     ],
                     captures: vec![10],
                     mutable_captures: vec![10],
                     captures_this: false,
                     captures_new_target: false,
+                    construct_only: false,
                     enclosing_class: None,
                     is_arrow: false,
                     is_async: false,
@@ -7931,7 +8217,7 @@ fn boxed_local_capture_module(name: &str) -> Module {
                     is_strict: false,
                 }),
             },
-            Stmt::Return(Some(local(11))),
+            Stmt::Return(Some(local(11)), 0),
         ],
     )
 }
@@ -7941,6 +8227,7 @@ fn boxed_local_storage_module(name: &str, init: Expr, replacement: Expr) -> Modu
         name,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 10,
                 name: "cell".to_string(),
                 ty: Type::Any,
@@ -7948,22 +8235,26 @@ fn boxed_local_storage_module(name: &str, init: Expr, replacement: Expr) -> Modu
                 init: Some(init),
             },
             Stmt::Let {
+                byte_offset: 0,
                 id: 11,
                 name: "writer".to_string(),
                 ty: Type::Any,
                 mutable: false,
                 init: Some(Expr::Closure {
+                    type_params: Vec::new(),
+                    byte_offset: 0,
                     func_id: 30,
                     params: Vec::new(),
                     return_type: Type::Any,
                     body: vec![
                         Stmt::Expr(Expr::LocalSet(10, Box::new(replacement))),
-                        Stmt::Return(Some(local(10))),
+                        Stmt::Return(Some(local(10)), 0),
                     ],
                     captures: vec![10],
                     mutable_captures: vec![10],
                     captures_this: false,
                     captures_new_target: false,
+                    construct_only: false,
                     enclosing_class: None,
                     is_arrow: false,
                     is_async: false,
@@ -7971,7 +8262,7 @@ fn boxed_local_storage_module(name: &str, init: Expr, replacement: Expr) -> Modu
                     is_strict: false,
                 }),
             },
-            Stmt::Return(Some(local(11))),
+            Stmt::Return(Some(local(11)), 0),
         ],
     )
 }
@@ -7987,6 +8278,7 @@ fn abrupt_derived_classes() -> Vec<Class> {
     let mut derived = class(91, "AbruptDerived", Vec::new());
     derived.extends_name = Some("Map".to_string());
     derived.constructor = Some(Function {
+        byte_offset: 0,
         id: 92,
         name: "AbruptDerived_constructor".to_string(),
         type_params: Vec::new(),
@@ -8001,6 +8293,7 @@ fn abrupt_derived_classes() -> Vec<Class> {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     vec![derived]
 }
@@ -8109,6 +8402,7 @@ fn abrupt_constructor_argument_stops_anonymous_object_construction() {
         ],
     );
     record.constructor = Some(Function {
+        byte_offset: 0,
         id: 81,
         name: "__AnonShape_abrupt_constructor_arg_constructor".to_string(),
         type_params: Vec::new(),
@@ -8141,6 +8435,7 @@ fn abrupt_constructor_argument_stops_anonymous_object_construction() {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     let module = module_with_classes_and_params(
         "abrupt_anonymous_object_constructor_arg.ts",
@@ -8151,14 +8446,17 @@ fn abrupt_constructor_argument_stops_anonymous_object_construction() {
         },
         vec![param(99, "filename", Type::Any)],
         Type::Any,
-        vec![Stmt::Return(Some(Expr::New {
-            byte_end: 0,
-            class_name: "__AnonShape_abrupt_constructor_arg".to_string(),
-            args: vec![abrupt_operand(), Expr::Array(Vec::new(), None)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-            cap_args_appended: 0,
-        }))],
+        vec![Stmt::Return(
+            Some(Expr::New {
+                byte_end: 0,
+                class_name: "__AnonShape_abrupt_constructor_arg".to_string(),
+                args: vec![abrupt_operand(), Expr::Array(Vec::new(), None)],
+                type_args: Vec::new(),
+                byte_offset: 0,
+                cap_args_appended: 0,
+            }),
+            0,
+        )],
     );
     let ir = String::from_utf8(compile_module(&module, empty_opts()).unwrap()).unwrap();
     let body = probe_body(&ir);
@@ -8187,6 +8485,7 @@ fn boxed_param_capture_module(name: &str) -> Module {
         vec![
             param(20, "cell", Type::Any),
             Param {
+                byte_offset: 0,
                 id: 22,
                 name: "arguments".to_string(),
                 ty: Type::Any,
@@ -8202,7 +8501,7 @@ fn boxed_param_capture_module(name: &str) -> Module {
             },
         ],
         Type::Any,
-        vec![Stmt::Return(Some(local(22)))],
+        vec![Stmt::Return(Some(local(22)), 0)],
     )
 }
 
@@ -8216,7 +8515,7 @@ fn boxed_param_capture_module(name: &str) -> Module {
 fn boxed_local_read_loads_the_cell_inline_and_keeps_the_accessor_cold() {
     // The declaring function reads `cell` after the closure that writes it.
     let mut module = boxed_local_capture_module("boxed_local_inline_read_ir.ts");
-    *module.functions[0].body.last_mut().unwrap() = Stmt::Return(Some(local(10)));
+    *module.functions[0].body.last_mut().unwrap() = Stmt::Return(Some(local(10)), 0);
     let ir = String::from_utf8(compile_module(&module, empty_opts()).unwrap()).unwrap();
     let block = |label: &str| -> String {
         let start = ir
@@ -8353,6 +8652,7 @@ fn tdz_numeric_const_read_is_not_constant_folded() {
         Stmt::PreallocateTdzBoxes(vec![9]),
         Stmt::Expr(Expr::LocalGet(9)),
         Stmt::Let {
+            byte_offset: 0,
             id: 9,
             name: "value".to_string(),
             ty: Type::Number,
@@ -8391,12 +8691,16 @@ fn tdz_numeric_const_read_is_not_constant_folded() {
 /// pass the check and see 42.
 #[test]
 fn module_tdz_check_reads_the_sentinel_seeded_global_not_the_folded_constant() {
-    let body = vec![Stmt::Return(Some(Expr::Sequence(vec![
-        perry_hir::tdz_check::check(9, "value"),
-        Expr::LocalGet(9),
-    ])))];
+    let body = vec![Stmt::Return(
+        Some(Expr::Sequence(vec![
+            perry_hir::tdz_check::check(9, "value", 0),
+            Expr::LocalGet(9),
+        ])),
+        0,
+    )];
     let mut fixture = module("module_tdz_check.ts", body);
     fixture.init = vec![Stmt::Let {
+        byte_offset: 0,
         id: 9,
         name: "value".to_string(),
         ty: Type::Number,
@@ -8478,6 +8782,7 @@ fn boxed_param_home_preserves_jsvalue_before_cell_pointer() {
 #[test]
 fn boxed_jsvalue_storage_uses_bits_helpers_for_strings_objects_and_tags() {
     let short_string_expr = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(Expr::String("a".to_string())),
         right: Box::new(Expr::String("b".to_string())),
@@ -8585,6 +8890,7 @@ fn compiler_private_async_control_body() -> Vec<Stmt> {
     vec![
         Stmt::PreallocateBoxes(vec![10, 11, 12]),
         Stmt::Let {
+            byte_offset: 0,
             id: 10,
             name: "__gen_state".to_string(),
             ty: Type::Number,
@@ -8592,6 +8898,7 @@ fn compiler_private_async_control_body() -> Vec<Stmt> {
             init: Some(Expr::Number(0.0)),
         },
         Stmt::Let {
+            byte_offset: 0,
             id: 11,
             name: "__gen_done".to_string(),
             ty: Type::Boolean,
@@ -8599,6 +8906,7 @@ fn compiler_private_async_control_body() -> Vec<Stmt> {
             init: Some(Expr::Bool(false)),
         },
         Stmt::Let {
+            byte_offset: 0,
             id: 12,
             name: "__gen_executing".to_string(),
             ty: Type::Boolean,
@@ -8607,6 +8915,7 @@ fn compiler_private_async_control_body() -> Vec<Stmt> {
         },
         Stmt::If {
             condition: Expr::Compare {
+                byte_offset: 0,
                 op: CompareOp::Eq,
                 left: Box::new(Expr::LocalGet(10)),
                 right: Box::new(Expr::Number(0.0)),
@@ -8622,7 +8931,7 @@ fn compiler_private_async_control_body() -> Vec<Stmt> {
             then_branch: vec![Stmt::Expr(Expr::LocalSet(12, Box::new(Expr::Bool(true))))],
             else_branch: None,
         },
-        Stmt::Return(Some(Expr::Number(0.0))),
+        Stmt::Return(Some(Expr::Number(0.0)), 0),
     ]
 }
 
@@ -8630,13 +8939,14 @@ fn compiler_private_async_iter_result_f64_body() -> Vec<Stmt> {
     vec![
         Stmt::Expr(Expr::IterResultSet(Box::new(Expr::Number(41.5)), false)),
         Stmt::Let {
+            byte_offset: 0,
             id: 20,
             name: "__step_value".to_string(),
             ty: Type::Number,
             mutable: false,
             init: Some(Expr::IterResultGetValue),
         },
-        Stmt::Return(Some(Expr::LocalGet(20))),
+        Stmt::Return(Some(Expr::LocalGet(20)), 0),
     ]
 }
 
@@ -8644,13 +8954,14 @@ fn compiler_private_async_iter_result_i1_body() -> Vec<Stmt> {
     vec![
         Stmt::Expr(Expr::IterResultSet(Box::new(Expr::Bool(true)), false)),
         Stmt::Let {
+            byte_offset: 0,
             id: 21,
             name: "__step_bool".to_string(),
             ty: Type::Boolean,
             mutable: false,
             init: Some(Expr::BooleanCoerce(Box::new(Expr::IterResultGetValue))),
         },
-        Stmt::Return(Some(Expr::LocalGet(21))),
+        Stmt::Return(Some(Expr::LocalGet(21)), 0),
     ]
 }
 
@@ -8658,17 +8969,22 @@ fn compiler_private_async_iter_result_i32_body() -> Vec<Stmt> {
     vec![
         Stmt::Expr(Expr::IterResultSet(
             Box::new(Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::BitOr,
                 left: Box::new(Expr::Integer(17)),
                 right: Box::new(Expr::Integer(0)),
             }),
             false,
         )),
-        Stmt::Return(Some(Expr::Binary {
-            op: BinaryOp::BitOr,
-            left: Box::new(Expr::IterResultGetValue),
-            right: Box::new(Expr::Integer(0)),
-        })),
+        Stmt::Return(
+            Some(Expr::Binary {
+                byte_offset: 0,
+                op: BinaryOp::BitOr,
+                left: Box::new(Expr::IterResultGetValue),
+                right: Box::new(Expr::Integer(0)),
+            }),
+            0,
+        ),
     ]
 }
 
@@ -8678,28 +8994,28 @@ fn compiler_private_async_iter_result_generic_body() -> Vec<Stmt> {
             Box::new(Expr::String("generic".to_string())),
             false,
         )),
-        Stmt::Return(Some(Expr::IterResultGetValue)),
+        Stmt::Return(Some(Expr::IterResultGetValue), 0),
     ]
 }
 
 fn compiler_private_async_iter_result_annotated_numeric_param_body() -> Vec<Stmt> {
     vec![
         Stmt::Expr(Expr::IterResultSet(Box::new(Expr::LocalGet(30)), false)),
-        Stmt::Return(Some(Expr::IterResultGetValue)),
+        Stmt::Return(Some(Expr::IterResultGetValue), 0),
     ]
 }
 
 fn compiler_private_async_iter_result_annotated_boolean_param_body() -> Vec<Stmt> {
     vec![
         Stmt::Expr(Expr::IterResultSet(Box::new(Expr::LocalGet(31)), false)),
-        Stmt::Return(Some(Expr::IterResultGetValue)),
+        Stmt::Return(Some(Expr::IterResultGetValue), 0),
     ]
 }
 
 fn compiler_private_async_iter_result_annotated_i32_param_body() -> Vec<Stmt> {
     vec![
         Stmt::Expr(Expr::IterResultSet(Box::new(Expr::LocalGet(32)), false)),
-        Stmt::Return(Some(Expr::IterResultGetValue)),
+        Stmt::Return(Some(Expr::IterResultGetValue), 0),
     ]
 }
 
@@ -9105,6 +9421,7 @@ fn typed_f64_clone_test_module(use_any_param: bool) -> Module {
         Type::Number
     };
     Module {
+        byte_offset: 0,
         name: "typed_f64_function_abi.ts".to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -9115,6 +9432,7 @@ fn typed_f64_clone_test_module(use_any_param: bool) -> Module {
         globals: Vec::new(),
         functions: vec![
             Function {
+                byte_offset: 0,
                 id: 1,
                 name: "add".to_string(),
                 type_params: Vec::new(),
@@ -9125,21 +9443,27 @@ fn typed_f64_clone_test_module(use_any_param: bool) -> Module {
                 return_type: Type::Number,
                 body: vec![
                     Stmt::Let {
+                        byte_offset: 0,
                         id: 5,
                         name: "denom".to_string(),
                         ty: Type::Number,
                         mutable: false,
                         init: Some(Expr::Binary {
+                            byte_offset: 0,
                             op: BinaryOp::Add,
                             left: Box::new(local(2)),
                             right: Box::new(number(0.5)),
                         }),
                     },
-                    Stmt::Return(Some(Expr::Binary {
-                        op: BinaryOp::Div,
-                        left: Box::new(local(1)),
-                        right: Box::new(local(5)),
-                    })),
+                    Stmt::Return(
+                        Some(Expr::Binary {
+                            byte_offset: 0,
+                            op: BinaryOp::Div,
+                            left: Box::new(local(1)),
+                            right: Box::new(local(5)),
+                        }),
+                        0,
+                    ),
                 ],
                 is_async: false,
                 is_generator: false,
@@ -9149,20 +9473,25 @@ fn typed_f64_clone_test_module(use_any_param: bool) -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
             Function {
+                byte_offset: 0,
                 id: 2,
                 name: "caller".to_string(),
                 type_params: Vec::new(),
                 params: vec![param(3, "x", Type::Number), param(4, "y", Type::Number)],
                 return_type: Type::Number,
-                body: vec![Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::FuncRef(1)),
-                    args: vec![local(3), local(4)],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                }))],
+                body: vec![Stmt::Return(
+                    Some(Expr::Call {
+                        byte_end: 0,
+                        callee: Box::new(Expr::FuncRef(1)),
+                        args: vec![local(3), local(4)],
+                        type_args: Vec::new(),
+                        byte_offset: 0,
+                    }),
+                    0,
+                )],
                 is_async: false,
                 is_generator: false,
                 is_strict: false,
@@ -9171,6 +9500,7 @@ fn typed_f64_clone_test_module(use_any_param: bool) -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
         ],
         init_is_strict: false,
@@ -9210,11 +9540,15 @@ fn typed_f64_clone_test_module(use_any_param: bool) -> Module {
 /// simplest shape the removed i64 specializer claimed (#7238).
 fn number_add_module() -> Module {
     let mut module = typed_f64_clone_test_module(false);
-    module.functions[0].body = vec![Stmt::Return(Some(Expr::Binary {
-        op: BinaryOp::Add,
-        left: Box::new(local(1)),
-        right: Box::new(local(2)),
-    }))];
+    module.functions[0].body = vec![Stmt::Return(
+        Some(Expr::Binary {
+            byte_offset: 0,
+            op: BinaryOp::Add,
+            left: Box::new(local(1)),
+            right: Box::new(local(2)),
+        }),
+        0,
+    )];
     module
 }
 
@@ -9236,23 +9570,30 @@ fn typed_f64_mixed_clone_test_module() -> Module {
         param(2, "b", Type::Int32),
         param(6, "flag", Type::Boolean),
     ];
-    module.functions[0].body = vec![Stmt::Return(Some(Expr::Binary {
-        op: BinaryOp::Add,
-        left: Box::new(local(1)),
-        right: Box::new(local(2)),
-    }))];
+    module.functions[0].body = vec![Stmt::Return(
+        Some(Expr::Binary {
+            byte_offset: 0,
+            op: BinaryOp::Add,
+            left: Box::new(local(1)),
+            right: Box::new(local(2)),
+        }),
+        0,
+    )];
     module.functions[1].params = vec![
         param(3, "x", Type::Number),
         param(4, "y", Type::Int32),
         param(7, "flag", Type::Boolean),
     ];
-    module.functions[1].body = vec![Stmt::Return(Some(Expr::Call {
-        byte_end: 0,
-        callee: Box::new(Expr::FuncRef(1)),
-        args: vec![local(3), local(4), local(7)],
-        type_args: Vec::new(),
-        byte_offset: 0,
-    }))];
+    module.functions[1].body = vec![Stmt::Return(
+        Some(Expr::Call {
+            byte_end: 0,
+            callee: Box::new(Expr::FuncRef(1)),
+            args: vec![local(3), local(4), local(7)],
+            type_args: Vec::new(),
+            byte_offset: 0,
+        }),
+        0,
+    )];
     module
 }
 
@@ -9262,30 +9603,39 @@ fn typed_f64_i32_local_clone_test_module() -> Module {
     module.functions[0].params = vec![param(1, "a", Type::Number), param(2, "b", Type::Int32)];
     module.functions[0].body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 5,
             name: "mask".to_string(),
             ty: Type::Int32,
             mutable: false,
             init: Some(Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::BitOr,
                 left: Box::new(local(2)),
                 right: Box::new(int(1)),
             }),
         },
-        Stmt::Return(Some(Expr::Binary {
-            op: BinaryOp::Add,
-            left: Box::new(local(1)),
-            right: Box::new(local(5)),
-        })),
+        Stmt::Return(
+            Some(Expr::Binary {
+                byte_offset: 0,
+                op: BinaryOp::Add,
+                left: Box::new(local(1)),
+                right: Box::new(local(5)),
+            }),
+            0,
+        ),
     ];
     module.functions[1].params = vec![param(3, "x", Type::Number), param(4, "y", Type::Int32)];
-    module.functions[1].body = vec![Stmt::Return(Some(Expr::Call {
-        byte_end: 0,
-        callee: Box::new(Expr::FuncRef(1)),
-        args: vec![local(3), local(4)],
-        type_args: Vec::new(),
-        byte_offset: 0,
-    }))];
+    module.functions[1].body = vec![Stmt::Return(
+        Some(Expr::Call {
+            byte_end: 0,
+            callee: Box::new(Expr::FuncRef(1)),
+            args: vec![local(3), local(4)],
+            type_args: Vec::new(),
+            byte_offset: 0,
+        }),
+        0,
+    )];
     module
 }
 
@@ -9295,6 +9645,7 @@ fn typed_i1_clone_test_module() -> Module {
 
 fn typed_i1_clone_test_module_named(name: &str) -> Module {
     Module {
+        byte_offset: 0,
         name: name.to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -9305,6 +9656,7 @@ fn typed_i1_clone_test_module_named(name: &str) -> Module {
         globals: Vec::new(),
         functions: vec![
             Function {
+                byte_offset: 0,
                 id: 1,
                 name: "both".to_string(),
                 type_params: Vec::new(),
@@ -9312,6 +9664,7 @@ fn typed_i1_clone_test_module_named(name: &str) -> Module {
                 return_type: Type::Boolean,
                 body: vec![
                     Stmt::Let {
+                        byte_offset: 0,
                         id: 5,
                         name: "not_b".to_string(),
                         ty: Type::Boolean,
@@ -9321,11 +9674,15 @@ fn typed_i1_clone_test_module_named(name: &str) -> Module {
                             operand: Box::new(local(2)),
                         }),
                     },
-                    Stmt::Return(Some(Expr::Logical {
-                        op: LogicalOp::And,
-                        left: Box::new(local(1)),
-                        right: Box::new(local(5)),
-                    })),
+                    Stmt::Return(
+                        Some(Expr::Logical {
+                            byte_offset: 0,
+                            op: LogicalOp::And,
+                            left: Box::new(local(1)),
+                            right: Box::new(local(5)),
+                        }),
+                        0,
+                    ),
                 ],
                 is_async: false,
                 is_generator: false,
@@ -9335,20 +9692,25 @@ fn typed_i1_clone_test_module_named(name: &str) -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
             Function {
+                byte_offset: 0,
                 id: 2,
                 name: "caller".to_string(),
                 type_params: Vec::new(),
                 params: vec![param(3, "x", Type::Boolean), param(4, "y", Type::Boolean)],
                 return_type: Type::Boolean,
-                body: vec![Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::FuncRef(1)),
-                    args: vec![local(3), local(4)],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                }))],
+                body: vec![Stmt::Return(
+                    Some(Expr::Call {
+                        byte_end: 0,
+                        callee: Box::new(Expr::FuncRef(1)),
+                        args: vec![local(3), local(4)],
+                        type_args: Vec::new(),
+                        byte_offset: 0,
+                    }),
+                    0,
+                )],
                 is_async: false,
                 is_generator: false,
                 is_strict: false,
@@ -9357,6 +9719,7 @@ fn typed_i1_clone_test_module_named(name: &str) -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
         ],
         init_is_strict: false,
@@ -9404,6 +9767,7 @@ fn typed_i1_rejected_signature_module(case: &str) -> Module {
 
 fn typed_string_clone_test_module(case: &str) -> Module {
     let mut module = Module {
+        byte_offset: 0,
         name: "typed_string_function_abi.ts".to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -9414,6 +9778,7 @@ fn typed_string_clone_test_module(case: &str) -> Module {
         globals: Vec::new(),
         functions: vec![
             Function {
+                byte_offset: 0,
                 id: 1,
                 name: "id".to_string(),
                 type_params: Vec::new(),
@@ -9421,13 +9786,14 @@ fn typed_string_clone_test_module(case: &str) -> Module {
                 return_type: Type::String,
                 body: vec![
                     Stmt::Let {
+                        byte_offset: 0,
                         id: 5,
                         name: "copy".to_string(),
                         ty: Type::String,
                         mutable: false,
                         init: Some(local(1)),
                     },
-                    Stmt::Return(Some(local(5))),
+                    Stmt::Return(Some(local(5)), 0),
                 ],
                 is_async: false,
                 is_generator: false,
@@ -9437,20 +9803,25 @@ fn typed_string_clone_test_module(case: &str) -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
             Function {
+                byte_offset: 0,
                 id: 2,
                 name: "caller".to_string(),
                 type_params: Vec::new(),
                 params: vec![param(2, "x", Type::String)],
                 return_type: Type::String,
-                body: vec![Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::FuncRef(1)),
-                    args: vec![local(2)],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                }))],
+                body: vec![Stmt::Return(
+                    Some(Expr::Call {
+                        byte_end: 0,
+                        callee: Box::new(Expr::FuncRef(1)),
+                        args: vec![local(2)],
+                        type_args: Vec::new(),
+                        byte_offset: 0,
+                    }),
+                    0,
+                )],
                 is_async: false,
                 is_generator: false,
                 is_strict: false,
@@ -9459,6 +9830,7 @@ fn typed_string_clone_test_module(case: &str) -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
         ],
         init_is_strict: false,
@@ -9501,11 +9873,15 @@ fn typed_string_clone_test_module(case: &str) -> Module {
         }
         "rest_param" => module.functions[0].params[0].is_rest = true,
         "concat_body" => {
-            module.functions[0].body = vec![Stmt::Return(Some(Expr::Binary {
-                op: BinaryOp::Add,
-                left: Box::new(local(1)),
-                right: Box::new(local(1)),
-            }))];
+            module.functions[0].body = vec![Stmt::Return(
+                Some(Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::Add,
+                    left: Box::new(local(1)),
+                    right: Box::new(local(1)),
+                }),
+                0,
+            )];
         }
         other => panic!("unknown typed-string fixture case: {other}"),
     }
@@ -9520,6 +9896,7 @@ fn typed_i1_mixed_callsite_module() -> Module {
 
 fn typed_i1_numeric_predicate_module() -> Module {
     Module {
+        byte_offset: 0,
         name: "typed_i1_numeric_predicate.ts".to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -9530,6 +9907,7 @@ fn typed_i1_numeric_predicate_module() -> Module {
         globals: Vec::new(),
         functions: vec![
             Function {
+                byte_offset: 0,
                 id: 1,
                 name: "above".to_string(),
                 type_params: Vec::new(),
@@ -9537,21 +9915,27 @@ fn typed_i1_numeric_predicate_module() -> Module {
                 return_type: Type::Boolean,
                 body: vec![
                     Stmt::Let {
+                        byte_offset: 0,
                         id: 5,
                         name: "delta".to_string(),
                         ty: Type::Number,
                         mutable: false,
                         init: Some(Expr::Binary {
+                            byte_offset: 0,
                             op: BinaryOp::Sub,
                             left: Box::new(local(1)),
                             right: Box::new(local(2)),
                         }),
                     },
-                    Stmt::Return(Some(Expr::Compare {
-                        op: CompareOp::Gt,
-                        left: Box::new(local(5)),
-                        right: Box::new(number(0.0)),
-                    })),
+                    Stmt::Return(
+                        Some(Expr::Compare {
+                            byte_offset: 0,
+                            op: CompareOp::Gt,
+                            left: Box::new(local(5)),
+                            right: Box::new(number(0.0)),
+                        }),
+                        0,
+                    ),
                 ],
                 is_async: false,
                 is_generator: false,
@@ -9561,20 +9945,25 @@ fn typed_i1_numeric_predicate_module() -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
             Function {
+                byte_offset: 0,
                 id: 2,
                 name: "caller".to_string(),
                 type_params: Vec::new(),
                 params: vec![param(3, "x", Type::Number), param(4, "y", Type::Number)],
                 return_type: Type::Boolean,
-                body: vec![Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::FuncRef(1)),
-                    args: vec![local(3), local(4)],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                }))],
+                body: vec![Stmt::Return(
+                    Some(Expr::Call {
+                        byte_end: 0,
+                        callee: Box::new(Expr::FuncRef(1)),
+                        args: vec![local(3), local(4)],
+                        type_args: Vec::new(),
+                        byte_offset: 0,
+                    }),
+                    0,
+                )],
                 is_async: false,
                 is_generator: false,
                 is_strict: false,
@@ -9583,6 +9972,7 @@ fn typed_i1_numeric_predicate_module() -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
         ],
         init_is_strict: false,
@@ -9620,6 +10010,7 @@ fn typed_i1_numeric_predicate_module() -> Module {
 
 fn typed_i1_i32_predicate_module() -> Module {
     Module {
+        byte_offset: 0,
         name: "typed_i1_i32_predicate.ts".to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -9630,16 +10021,21 @@ fn typed_i1_i32_predicate_module() -> Module {
         globals: Vec::new(),
         functions: vec![
             Function {
+                byte_offset: 0,
                 id: 1,
                 name: "above_i32".to_string(),
                 type_params: Vec::new(),
                 params: vec![param(1, "a", Type::Int32), param(2, "b", Type::Int32)],
                 return_type: Type::Boolean,
-                body: vec![Stmt::Return(Some(Expr::Compare {
-                    op: CompareOp::Gt,
-                    left: Box::new(local(1)),
-                    right: Box::new(local(2)),
-                }))],
+                body: vec![Stmt::Return(
+                    Some(Expr::Compare {
+                        byte_offset: 0,
+                        op: CompareOp::Gt,
+                        left: Box::new(local(1)),
+                        right: Box::new(local(2)),
+                    }),
+                    0,
+                )],
                 is_async: false,
                 is_generator: false,
                 is_strict: false,
@@ -9648,20 +10044,25 @@ fn typed_i1_i32_predicate_module() -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
             Function {
+                byte_offset: 0,
                 id: 2,
                 name: "caller".to_string(),
                 type_params: Vec::new(),
                 params: vec![param(3, "x", Type::Int32), param(4, "y", Type::Int32)],
                 return_type: Type::Boolean,
-                body: vec![Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::FuncRef(1)),
-                    args: vec![local(3), local(4)],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                }))],
+                body: vec![Stmt::Return(
+                    Some(Expr::Call {
+                        byte_end: 0,
+                        callee: Box::new(Expr::FuncRef(1)),
+                        args: vec![local(3), local(4)],
+                        type_args: Vec::new(),
+                        byte_offset: 0,
+                    }),
+                    0,
+                )],
                 is_async: false,
                 is_generator: false,
                 is_strict: false,
@@ -9670,6 +10071,7 @@ fn typed_i1_i32_predicate_module() -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
         ],
         init_is_strict: false,
@@ -9712,54 +10114,73 @@ fn typed_i32_return_module(case: &str) -> Module {
             Type::Int32,
             vec![
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 5,
                     name: "mixed".to_string(),
                     ty: Type::Int32,
                     mutable: false,
                     init: Some(Expr::Binary {
+                        byte_offset: 0,
                         op: BinaryOp::BitXor,
                         left: Box::new(local(1)),
                         right: Box::new(local(2)),
                     }),
                 },
-                Stmt::Return(Some(Expr::Binary {
-                    op: BinaryOp::BitOr,
-                    left: Box::new(local(5)),
-                    right: Box::new(Expr::Integer(7)),
-                })),
+                Stmt::Return(
+                    Some(Expr::Binary {
+                        byte_offset: 0,
+                        op: BinaryOp::BitOr,
+                        left: Box::new(local(5)),
+                        right: Box::new(Expr::Integer(7)),
+                    }),
+                    0,
+                ),
             ],
         ),
         "number_param" => (
             vec![param(1, "a", Type::Number), param(2, "b", Type::Int32)],
             Type::Int32,
-            vec![Stmt::Return(Some(Expr::Binary {
-                op: BinaryOp::BitXor,
-                left: Box::new(local(1)),
-                right: Box::new(local(2)),
-            }))],
+            vec![Stmt::Return(
+                Some(Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::BitXor,
+                    left: Box::new(local(1)),
+                    right: Box::new(local(2)),
+                }),
+                0,
+            )],
         ),
         "number_return" => (
             vec![param(1, "a", Type::Int32), param(2, "b", Type::Int32)],
             Type::Number,
-            vec![Stmt::Return(Some(Expr::Binary {
-                op: BinaryOp::BitXor,
-                left: Box::new(local(1)),
-                right: Box::new(local(2)),
-            }))],
+            vec![Stmt::Return(
+                Some(Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::BitXor,
+                    left: Box::new(local(1)),
+                    right: Box::new(local(2)),
+                }),
+                0,
+            )],
         ),
         "unsafe_add" => (
             vec![param(1, "a", Type::Int32), param(2, "b", Type::Int32)],
             Type::Int32,
-            vec![Stmt::Return(Some(Expr::Binary {
-                op: BinaryOp::Add,
-                left: Box::new(local(1)),
-                right: Box::new(local(2)),
-            }))],
+            vec![Stmt::Return(
+                Some(Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::Add,
+                    left: Box::new(local(1)),
+                    right: Box::new(local(2)),
+                }),
+                0,
+            )],
         ),
         other => panic!("unknown typed-i32 return fixture: {other}"),
     };
 
     Module {
+        byte_offset: 0,
         name: format!("typed_i32_return_{case}.ts"),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -9770,6 +10191,7 @@ fn typed_i32_return_module(case: &str) -> Module {
         globals: Vec::new(),
         functions: vec![
             Function {
+                byte_offset: 0,
                 id: 1,
                 name: "mix_i32".to_string(),
                 type_params: Vec::new(),
@@ -9784,20 +10206,25 @@ fn typed_i32_return_module(case: &str) -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
             Function {
+                byte_offset: 0,
                 id: 2,
                 name: "caller".to_string(),
                 type_params: Vec::new(),
                 params: vec![param(3, "x", Type::Int32), param(4, "y", Type::Int32)],
                 return_type: Type::Int32,
-                body: vec![Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::FuncRef(1)),
-                    args: vec![local(3), local(4)],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                }))],
+                body: vec![Stmt::Return(
+                    Some(Expr::Call {
+                        byte_end: 0,
+                        callee: Box::new(Expr::FuncRef(1)),
+                        args: vec![local(3), local(4)],
+                        type_args: Vec::new(),
+                        byte_offset: 0,
+                    }),
+                    0,
+                )],
                 is_async: false,
                 is_generator: false,
                 is_strict: false,
@@ -9806,6 +10233,7 @@ fn typed_i32_return_module(case: &str) -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             },
         ],
         init_is_strict: false,
@@ -9874,11 +10302,14 @@ fn typed_parse_spec_clone_rodata_module() -> Module {
         Vec::new(),
         vec![param(1, "n", Type::Number)],
         return_type.clone(),
-        vec![Stmt::Return(Some(Expr::JsonParseTyped {
-            text: Box::new(Expr::String("[{\"a\":\"x\",\"b\":\"y\"}]".to_string())),
-            ty: return_type,
-            ordered_keys: Some(vec!["a".to_string(), "b".to_string()]),
-        }))],
+        vec![Stmt::Return(
+            Some(Expr::JsonParseTyped {
+                text: Box::new(Expr::String("[{\"a\":\"x\",\"b\":\"y\"}]".to_string())),
+                ty: return_type,
+                ordered_keys: Some(vec!["a".to_string(), "b".to_string()]),
+            }),
+            0,
+        )],
     );
     module.functions[0].name = "parse_records".to_string();
     // The integer argument selects a full-body `$spec_i32` entry while the
@@ -9896,6 +10327,7 @@ fn typed_parse_spec_clone_rodata_module() -> Module {
 fn typed_f64_method_clone_module() -> Module {
     let mut calc = class(201, "Calc", Vec::new());
     calc.methods.push(Function {
+        byte_offset: 0,
         id: 200,
         name: "mix".to_string(),
         type_params: Vec::new(),
@@ -9903,21 +10335,27 @@ fn typed_f64_method_clone_module() -> Module {
         return_type: Type::Number,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 25,
                 name: "denom".to_string(),
                 ty: Type::Number,
                 mutable: false,
                 init: Some(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Add,
                     left: Box::new(local(22)),
                     right: Box::new(number(0.5)),
                 }),
             },
-            Stmt::Return(Some(Expr::Binary {
-                op: BinaryOp::Div,
-                left: Box::new(local(21)),
-                right: Box::new(local(25)),
-            })),
+            Stmt::Return(
+                Some(Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::Div,
+                    left: Box::new(local(21)),
+                    right: Box::new(local(25)),
+                }),
+                0,
+            ),
         ],
         is_async: false,
         is_generator: false,
@@ -9927,6 +10365,7 @@ fn typed_f64_method_clone_module() -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     module_with_classes_and_params(
@@ -9938,24 +10377,28 @@ fn typed_f64_method_clone_module() -> Module {
             param(3, "y", Type::Number),
         ],
         Type::Number,
-        vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        vec![Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "mix".to_string(),
+                }),
+                args: vec![local(2), local(3)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "mix".to_string(),
             }),
-            args: vec![local(2), local(3)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+            0,
+        )],
     )
 }
 
 fn typed_f64_i32_local_method_clone_module() -> Module {
     let mut calc = class(203, "Calc", Vec::new());
     calc.methods.push(Function {
+        byte_offset: 0,
         id: 204,
         name: "mix".to_string(),
         type_params: Vec::new(),
@@ -9963,21 +10406,27 @@ fn typed_f64_i32_local_method_clone_module() -> Module {
         return_type: Type::Number,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 25,
                 name: "mask".to_string(),
                 ty: Type::Int32,
                 mutable: false,
                 init: Some(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::BitOr,
                     left: Box::new(local(22)),
                     right: Box::new(int(1)),
                 }),
             },
-            Stmt::Return(Some(Expr::Binary {
-                op: BinaryOp::Add,
-                left: Box::new(local(21)),
-                right: Box::new(local(25)),
-            })),
+            Stmt::Return(
+                Some(Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::Add,
+                    left: Box::new(local(21)),
+                    right: Box::new(local(25)),
+                }),
+                0,
+            ),
         ],
         is_async: false,
         is_generator: false,
@@ -9987,6 +10436,7 @@ fn typed_f64_i32_local_method_clone_module() -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     module_with_classes_and_params(
@@ -9998,32 +10448,39 @@ fn typed_f64_i32_local_method_clone_module() -> Module {
             param(3, "y", Type::Int32),
         ],
         Type::Number,
-        vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        vec![Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "mix".to_string(),
+                }),
+                args: vec![local(2), local(3)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "mix".to_string(),
             }),
-            args: vec![local(2), local(3)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+            0,
+        )],
     )
 }
 
 fn typed_f64_method_negative_module(case: &str) -> Module {
     let mut calc = class(202, "Calc", vec![class_field("x", Type::Number)]);
     let mut params = vec![param(21, "a", Type::Number), param(22, "b", Type::Number)];
-    let mut body = vec![Stmt::Return(Some(Expr::Binary {
-        op: BinaryOp::Add,
-        left: Box::new(local(21)),
-        right: Box::new(local(22)),
-    }))];
+    let mut body = vec![Stmt::Return(
+        Some(Expr::Binary {
+            byte_offset: 0,
+            op: BinaryOp::Add,
+            left: Box::new(local(21)),
+            right: Box::new(local(22)),
+        }),
+        0,
+    )];
     match case {
         "this" => {
-            body = vec![Stmt::Return(Some(Expr::This))];
+            body = vec![Stmt::Return(Some(Expr::This), 0)];
         }
         "default" => {
             params[0].default = Some(number(1.0));
@@ -10037,6 +10494,7 @@ fn typed_f64_method_negative_module(case: &str) -> Module {
         other => panic!("unknown negative typed-f64 method fixture: {other}"),
     }
     calc.methods.push(Function {
+        byte_offset: 0,
         id: 201,
         name: "mix".to_string(),
         type_params: Vec::new(),
@@ -10051,6 +10509,7 @@ fn typed_f64_method_negative_module(case: &str) -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     module_with_classes_and_params(
@@ -10062,18 +10521,21 @@ fn typed_f64_method_negative_module(case: &str) -> Module {
             param(3, "y", Type::Number),
         ],
         Type::Number,
-        vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        vec![Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "mix".to_string(),
+                }),
+                args: vec![local(2), local(3)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "mix".to_string(),
             }),
-            args: vec![local(2), local(3)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+            0,
+        )],
     )
 }
 
@@ -10088,6 +10550,7 @@ fn this_field(name: &str) -> Expr {
 
 fn typed_f64_receiver_method_function(id: u32, body: Vec<Stmt>) -> Function {
     Function {
+        byte_offset: 0,
         id,
         name: "score".to_string(),
         type_params: Vec::new(),
@@ -10102,6 +10565,7 @@ fn typed_f64_receiver_method_function(id: u32, body: Vec<Stmt>) -> Function {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }
 }
 
@@ -10126,21 +10590,27 @@ fn typed_f64_receiver_method_positive_module() -> Module {
         2110,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 25,
                 name: "sum".to_string(),
                 ty: Type::Number,
                 mutable: false,
                 init: Some(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Add,
                     left: Box::new(this_field("x")),
                     right: Box::new(this_field("y")),
                 }),
             },
-            Stmt::Return(Some(Expr::Binary {
-                op: BinaryOp::Mul,
-                left: Box::new(local(25)),
-                right: Box::new(local(21)),
-            })),
+            Stmt::Return(
+                Some(Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::Mul,
+                    left: Box::new(local(25)),
+                    right: Box::new(local(21)),
+                }),
+                0,
+            ),
         ],
     ));
 
@@ -10152,18 +10622,21 @@ fn typed_f64_receiver_method_positive_module() -> Module {
             param(2, "scale", Type::Number),
         ],
         Type::Number,
-        vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        vec![Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "score".to_string(),
+                }),
+                args: vec![local(2)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "score".to_string(),
             }),
-            args: vec![local(2)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+            0,
+        )],
     )
 }
 
@@ -10181,11 +10654,11 @@ fn typed_f64_receiver_method_negative_module(case: &str) -> Module {
         )],
     );
     let mut receiver_ty = Type::Named("Point".to_string());
-    let mut method_body = vec![Stmt::Return(Some(this_field("x")))];
+    let mut method_body = vec![Stmt::Return(Some(this_field("x")), 0)];
 
     match case {
         "this_escape" => {
-            method_body = vec![Stmt::Return(Some(Expr::This))];
+            method_body = vec![Stmt::Return(Some(Expr::This), 0)];
         }
         "field_mutation" => {
             method_body = vec![
@@ -10196,22 +10669,25 @@ fn typed_f64_receiver_method_negative_module(case: &str) -> Module {
                     byte_offset: 0,
                     byte_end: 0,
                 }),
-                Stmt::Return(Some(this_field("x"))),
+                Stmt::Return(Some(this_field("x")), 0),
             ];
         }
         "nested_call" => {
-            method_body = vec![Stmt::Return(Some(Expr::Call {
-                byte_end: 0,
-                callee: Box::new(Expr::PropertyGet {
+            method_body = vec![Stmt::Return(
+                Some(Expr::Call {
                     byte_end: 0,
+                    callee: Box::new(Expr::PropertyGet {
+                        byte_end: 0,
+                        byte_offset: 0,
+                        object: Box::new(Expr::This),
+                        property: "other".to_string(),
+                    }),
+                    args: Vec::new(),
+                    type_args: Vec::new(),
                     byte_offset: 0,
-                    object: Box::new(Expr::This),
-                    property: "other".to_string(),
                 }),
-                args: Vec::new(),
-                type_args: Vec::new(),
-                byte_offset: 0,
-            }))];
+                0,
+            )];
         }
         "computed_member" => {
             point = class_with_computed_member(212, "Point", vec![class_field("x", Type::Number)]);
@@ -10220,12 +10696,13 @@ fn typed_f64_receiver_method_negative_module(case: &str) -> Module {
             point.getters.push((
                 "x".to_string(),
                 Function {
+                    byte_offset: 0,
                     id: 2121,
                     name: "__get_x".to_string(),
                     type_params: Vec::new(),
                     params: Vec::new(),
                     return_type: Type::Number,
-                    body: vec![Stmt::Return(Some(number(1.0)))],
+                    body: vec![Stmt::Return(Some(number(1.0)), 0)],
                     is_async: false,
                     is_generator: false,
                     is_strict: false,
@@ -10234,6 +10711,7 @@ fn typed_f64_receiver_method_negative_module(case: &str) -> Module {
                     decorators: Vec::new(),
                     was_plain_async: false,
                     was_unrolled: false,
+                    construct_only: false,
                 },
             ));
         }
@@ -10254,18 +10732,21 @@ fn typed_f64_receiver_method_negative_module(case: &str) -> Module {
                     param(2, "scale", Type::Number),
                 ],
                 Type::Number,
-                vec![Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::PropertyGet {
+                vec![Stmt::Return(
+                    Some(Expr::Call {
                         byte_end: 0,
+                        callee: Box::new(Expr::PropertyGet {
+                            byte_end: 0,
+                            byte_offset: 0,
+                            object: Box::new(local(1)),
+                            property: "score".to_string(),
+                        }),
+                        args: vec![local(2)],
+                        type_args: Vec::new(),
                         byte_offset: 0,
-                        object: Box::new(local(1)),
-                        property: "score".to_string(),
                     }),
-                    args: vec![local(2)],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                }))],
+                    0,
+                )],
             );
         }
         "non_numeric_field" => {}
@@ -10283,18 +10764,21 @@ fn typed_f64_receiver_method_negative_module(case: &str) -> Module {
             param(2, "scale", Type::Number),
         ],
         Type::Number,
-        vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        vec![Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "score".to_string(),
+                }),
+                args: vec![local(2)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "score".to_string(),
             }),
-            args: vec![local(2)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+            0,
+        )],
     )
 }
 
@@ -10304,6 +10788,7 @@ fn typed_f64_closure_clone_module(case: &str) -> Module {
     let mut captures = Vec::new();
     let mut mutable_captures = Vec::new();
     let mut body_expr = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(local(31)),
         right: Box::new(local(32)),
@@ -10315,6 +10800,7 @@ fn typed_f64_closure_clone_module(case: &str) -> Module {
         }
         "capture" => {
             prefix.push(Stmt::Let {
+                byte_offset: 0,
                 id: 30,
                 name: "scale".to_string(),
                 ty: Type::Number,
@@ -10323,6 +10809,7 @@ fn typed_f64_closure_clone_module(case: &str) -> Module {
             });
             captures.push(30);
             body_expr = Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::Add,
                 left: Box::new(body_expr),
                 right: Box::new(local(30)),
@@ -10330,6 +10817,7 @@ fn typed_f64_closure_clone_module(case: &str) -> Module {
         }
         "mutable_capture" => {
             prefix.push(Stmt::Let {
+                byte_offset: 0,
                 id: 30,
                 name: "scale".to_string(),
                 ty: Type::Number,
@@ -10339,6 +10827,7 @@ fn typed_f64_closure_clone_module(case: &str) -> Module {
             captures.push(30);
             mutable_captures.push(30);
             body_expr = Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::Add,
                 left: Box::new(body_expr),
                 right: Box::new(local(30)),
@@ -10350,6 +10839,7 @@ fn typed_f64_closure_clone_module(case: &str) -> Module {
     let mut body = prefix;
     body.extend([
         Stmt::Let {
+            byte_offset: 0,
             id: 10,
             name: "adder".to_string(),
             ty: Type::Function(perry_hir::types::FunctionType {
@@ -10363,27 +10853,35 @@ fn typed_f64_closure_clone_module(case: &str) -> Module {
             }),
             mutable: false,
             init: Some(Expr::Closure {
+                type_params: Vec::new(),
+                byte_offset: 0,
                 func_id: 300,
                 params,
                 return_type: Type::Number,
                 body: vec![
                     Stmt::Let {
+                        byte_offset: 0,
                         id: 33,
                         name: "sum".to_string(),
                         ty: Type::Number,
                         mutable: false,
                         init: Some(body_expr),
                     },
-                    Stmt::Return(Some(Expr::Binary {
-                        op: BinaryOp::Mul,
-                        left: Box::new(local(33)),
-                        right: Box::new(number(2.0)),
-                    })),
+                    Stmt::Return(
+                        Some(Expr::Binary {
+                            byte_offset: 0,
+                            op: BinaryOp::Mul,
+                            left: Box::new(local(33)),
+                            right: Box::new(number(2.0)),
+                        }),
+                        0,
+                    ),
                 ],
                 captures,
                 mutable_captures,
                 captures_this: false,
                 captures_new_target: false,
+                construct_only: false,
                 enclosing_class: None,
                 is_arrow: true,
                 is_async: false,
@@ -10391,13 +10889,16 @@ fn typed_f64_closure_clone_module(case: &str) -> Module {
                 is_strict: false,
             }),
         },
-        Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(local(10)),
-            args: vec![number(2.0), number(3.0)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        })),
+        Stmt::Return(
+            Some(Expr::Call {
+                byte_end: 0,
+                callee: Box::new(local(10)),
+                args: vec![number(2.0), number(3.0)],
+                type_args: Vec::new(),
+                byte_offset: 0,
+            }),
+            0,
+        ),
     ]);
 
     module("typed_f64_closure_abi.ts", body)
@@ -10420,11 +10921,13 @@ fn typed_i32_closure_clone_module(case: &str) -> Module {
     let mut return_type = Type::Int32;
     let mut first_let_ty = Type::Int32;
     let mut body_expr = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::BitXor,
         left: Box::new(local(31)),
         right: Box::new(local(32)),
     };
     let mut return_expr = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::BitOr,
         left: Box::new(local(33)),
         right: Box::new(int(7)),
@@ -10433,6 +10936,7 @@ fn typed_i32_closure_clone_module(case: &str) -> Module {
         "eligible" => {}
         "capture" => {
             prefix.push(Stmt::Let {
+                byte_offset: 0,
                 id: 30,
                 name: "mask".to_string(),
                 ty: Type::Int32,
@@ -10441,6 +10945,7 @@ fn typed_i32_closure_clone_module(case: &str) -> Module {
             });
             captures.push(30);
             return_expr = Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::BitAnd,
                 left: Box::new(return_expr),
                 right: Box::new(local(30)),
@@ -10473,6 +10978,7 @@ fn typed_i32_closure_clone_module(case: &str) -> Module {
         "unsafe_add" => {
             first_let_ty = Type::Int32;
             body_expr = Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::Add,
                 left: Box::new(local(31)),
                 right: Box::new(local(32)),
@@ -10480,6 +10986,7 @@ fn typed_i32_closure_clone_module(case: &str) -> Module {
         }
         "mutable_capture" => {
             prefix.push(Stmt::Let {
+                byte_offset: 0,
                 id: 30,
                 name: "mask".to_string(),
                 ty: Type::Int32,
@@ -10489,6 +10996,7 @@ fn typed_i32_closure_clone_module(case: &str) -> Module {
             captures.push(30);
             mutable_captures.push(30);
             return_expr = Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::BitAnd,
                 left: Box::new(return_expr),
                 right: Box::new(local(30)),
@@ -10503,28 +11011,33 @@ fn typed_i32_closure_clone_module(case: &str) -> Module {
     let mut body = prefix;
     body.extend([
         Stmt::Let {
+            byte_offset: 0,
             id: 10,
             name: "mix_i32".to_string(),
             ty: local_ty,
             mutable: false,
             init: Some(Expr::Closure {
+                type_params: Vec::new(),
+                byte_offset: 0,
                 func_id: 303,
                 params,
                 return_type: return_type.clone(),
                 body: vec![
                     Stmt::Let {
+                        byte_offset: 0,
                         id: 33,
                         name: "mixed".to_string(),
                         ty: first_let_ty,
                         mutable: false,
                         init: Some(body_expr),
                     },
-                    Stmt::Return(Some(return_expr)),
+                    Stmt::Return(Some(return_expr), 0),
                 ],
                 captures,
                 mutable_captures,
                 captures_this: false,
                 captures_new_target: false,
+                construct_only: false,
                 enclosing_class: None,
                 is_arrow: true,
                 is_async: false,
@@ -10532,13 +11045,16 @@ fn typed_i32_closure_clone_module(case: &str) -> Module {
                 is_strict: false,
             }),
         },
-        Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(local(10)),
-            args: vec![int(11), int(5)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        })),
+        Stmt::Return(
+            Some(Expr::Call {
+                byte_end: 0,
+                callee: Box::new(local(10)),
+                args: vec![int(11), int(5)],
+                type_args: Vec::new(),
+                byte_offset: 0,
+            }),
+            0,
+        ),
     ]);
 
     module_with_classes_and_params(
@@ -10568,6 +11084,7 @@ fn typed_i1_method_clone_module(case: &str) -> Module {
         other => panic!("unknown typed-i1 method fixture: {other}"),
     }
     switch.methods.push(Function {
+        byte_offset: 0,
         id: 210,
         name: "check".to_string(),
         type_params: Vec::new(),
@@ -10575,6 +11092,7 @@ fn typed_i1_method_clone_module(case: &str) -> Module {
         return_type: Type::Boolean,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 25,
                 name: "not_b".to_string(),
                 ty: Type::Boolean,
@@ -10584,11 +11102,15 @@ fn typed_i1_method_clone_module(case: &str) -> Module {
                     operand: Box::new(local(22)),
                 }),
             },
-            Stmt::Return(Some(Expr::Logical {
-                op: LogicalOp::Or,
-                left: Box::new(local(21)),
-                right: Box::new(local(25)),
-            })),
+            Stmt::Return(
+                Some(Expr::Logical {
+                    byte_offset: 0,
+                    op: LogicalOp::Or,
+                    left: Box::new(local(21)),
+                    right: Box::new(local(25)),
+                }),
+                0,
+            ),
         ],
         is_async: false,
         is_generator: false,
@@ -10598,6 +11120,7 @@ fn typed_i1_method_clone_module(case: &str) -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     module_with_classes_and_params(
@@ -10609,18 +11132,21 @@ fn typed_i1_method_clone_module(case: &str) -> Module {
             param(3, "y", Type::Boolean),
         ],
         Type::Boolean,
-        vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        vec![Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "check".to_string(),
+                }),
+                args: vec![local(2), local(3)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "check".to_string(),
             }),
-            args: vec![local(2), local(3)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+            0,
+        )],
     )
 }
 
@@ -10630,11 +11156,13 @@ fn typed_i32_method_clone_module(case: &str) -> Module {
     let mut return_type = Type::Int32;
     let mut first_let_ty = Type::Int32;
     let mut first_expr = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::BitXor,
         left: Box::new(local(21)),
         right: Box::new(local(22)),
     };
     let mut return_expr = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::BitOr,
         left: Box::new(local(25)),
         right: Box::new(int(7)),
@@ -10648,6 +11176,7 @@ fn typed_i32_method_clone_module(case: &str) -> Module {
             return_type = Type::Number;
             first_let_ty = Type::Number;
             first_expr = Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::Add,
                 left: Box::new(local(21)),
                 right: Box::new(local(22)),
@@ -10656,6 +11185,7 @@ fn typed_i32_method_clone_module(case: &str) -> Module {
         }
         "unsafe_add" => {
             first_expr = Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::Add,
                 left: Box::new(local(21)),
                 right: Box::new(local(22)),
@@ -10664,6 +11194,7 @@ fn typed_i32_method_clone_module(case: &str) -> Module {
         other => panic!("unknown typed-i32 method fixture: {other}"),
     }
     bits.methods.push(Function {
+        byte_offset: 0,
         id: 230,
         name: "mix_i32".to_string(),
         type_params: Vec::new(),
@@ -10671,13 +11202,14 @@ fn typed_i32_method_clone_module(case: &str) -> Module {
         return_type,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 25,
                 name: "mixed".to_string(),
                 ty: first_let_ty,
                 mutable: false,
                 init: Some(first_expr),
             },
-            Stmt::Return(Some(return_expr)),
+            Stmt::Return(Some(return_expr), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -10687,6 +11219,7 @@ fn typed_i32_method_clone_module(case: &str) -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     let (arg2_ty, arg3_ty) = if case == "number_param" || case == "number_return" {
@@ -10707,18 +11240,21 @@ fn typed_i32_method_clone_module(case: &str) -> Module {
         } else {
             Type::Int32
         },
-        vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        vec![Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "mix_i32".to_string(),
+                }),
+                args: vec![local(2), local(3)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "mix_i32".to_string(),
             }),
-            args: vec![local(2), local(3)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+            0,
+        )],
     )
 }
 
@@ -10728,13 +11264,14 @@ fn typed_string_method_clone_module(case: &str) -> Module {
     let mut return_type = Type::String;
     let mut body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 25,
             name: "copy".to_string(),
             ty: Type::String,
             mutable: false,
             init: Some(local(21)),
         },
-        Stmt::Return(Some(local(25))),
+        Stmt::Return(Some(local(25)), 0),
     ];
     let mut receiver_ty = Type::Named("Labeler".to_string());
     match case {
@@ -10745,7 +11282,7 @@ fn typed_string_method_clone_module(case: &str) -> Module {
         "number_param" => {
             params[0].ty = Type::Number;
             return_type = Type::Number;
-            body = vec![Stmt::Return(Some(number(1.0)))];
+            body = vec![Stmt::Return(Some(number(1.0)), 0)];
         }
         "default_param" => {
             params[0].default = Some(Expr::String("fallback".to_string()));
@@ -10754,11 +11291,15 @@ fn typed_string_method_clone_module(case: &str) -> Module {
             params[0].is_rest = true;
         }
         "concat_body" => {
-            body = vec![Stmt::Return(Some(Expr::Binary {
-                op: BinaryOp::Add,
-                left: Box::new(local(21)),
-                right: Box::new(local(21)),
-            }))];
+            body = vec![Stmt::Return(
+                Some(Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::Add,
+                    left: Box::new(local(21)),
+                    right: Box::new(local(21)),
+                }),
+                0,
+            )];
         }
         "dynamic_receiver" => {
             receiver_ty = Type::Any;
@@ -10766,6 +11307,7 @@ fn typed_string_method_clone_module(case: &str) -> Module {
         other => panic!("unknown typed-string method fixture: {other}"),
     }
     labeler.methods.push(Function {
+        byte_offset: 0,
         id: 240,
         name: "pick".to_string(),
         type_params: Vec::new(),
@@ -10780,6 +11322,7 @@ fn typed_string_method_clone_module(case: &str) -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     module_with_classes_and_params(
@@ -10790,24 +11333,28 @@ fn typed_string_method_clone_module(case: &str) -> Module {
             param(2, "x", Type::String),
         ],
         Type::String,
-        vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        vec![Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "pick".to_string(),
+                }),
+                args: vec![local(2)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "pick".to_string(),
             }),
-            args: vec![local(2)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+            0,
+        )],
     )
 }
 
 fn typed_i1_numeric_predicate_method_module() -> Module {
     let mut meter = class(204, "Meter", Vec::new());
     meter.methods.push(Function {
+        byte_offset: 0,
         id: 220,
         name: "above".to_string(),
         type_params: Vec::new(),
@@ -10815,21 +11362,27 @@ fn typed_i1_numeric_predicate_method_module() -> Module {
         return_type: Type::Boolean,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 25,
                 name: "delta".to_string(),
                 ty: Type::Number,
                 mutable: false,
                 init: Some(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Sub,
                     left: Box::new(local(21)),
                     right: Box::new(local(22)),
                 }),
             },
-            Stmt::Return(Some(Expr::Compare {
-                op: CompareOp::Gt,
-                left: Box::new(local(25)),
-                right: Box::new(number(0.0)),
-            })),
+            Stmt::Return(
+                Some(Expr::Compare {
+                    byte_offset: 0,
+                    op: CompareOp::Gt,
+                    left: Box::new(local(25)),
+                    right: Box::new(number(0.0)),
+                }),
+                0,
+            ),
         ],
         is_async: false,
         is_generator: false,
@@ -10839,6 +11392,7 @@ fn typed_i1_numeric_predicate_method_module() -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     module_with_classes_and_params(
@@ -10850,18 +11404,21 @@ fn typed_i1_numeric_predicate_method_module() -> Module {
             param(3, "y", Type::Number),
         ],
         Type::Boolean,
-        vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        vec![Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "above".to_string(),
+                }),
+                args: vec![local(2), local(3)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "above".to_string(),
             }),
-            args: vec![local(2), local(3)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+            0,
+        )],
     )
 }
 
@@ -10881,6 +11438,7 @@ fn typed_i1_closure_clone_module(case: &str) -> Module {
         is_generator: false,
     });
     let mut body_expr = Expr::Logical {
+        byte_offset: 0,
         op: LogicalOp::And,
         left: Box::new(local(31)),
         right: Box::new(Expr::Unary {
@@ -10908,8 +11466,10 @@ fn typed_i1_closure_clone_module(case: &str) -> Module {
                 is_generator: false,
             });
             body_expr = Expr::Compare {
+                byte_offset: 0,
                 op: CompareOp::Gt,
                 left: Box::new(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Sub,
                     left: Box::new(local(31)),
                     right: Box::new(local(32)),
@@ -10920,6 +11480,7 @@ fn typed_i1_closure_clone_module(case: &str) -> Module {
         }
         "capture" => {
             prefix.push(Stmt::Let {
+                byte_offset: 0,
                 id: 30,
                 name: "enabled".to_string(),
                 ty: Type::Boolean,
@@ -10928,6 +11489,7 @@ fn typed_i1_closure_clone_module(case: &str) -> Module {
             });
             captures.push(30);
             body_expr = Expr::Logical {
+                byte_offset: 0,
                 op: LogicalOp::And,
                 left: Box::new(body_expr),
                 right: Box::new(local(30)),
@@ -10935,6 +11497,7 @@ fn typed_i1_closure_clone_module(case: &str) -> Module {
         }
         "mutable_capture" => {
             prefix.push(Stmt::Let {
+                byte_offset: 0,
                 id: 30,
                 name: "enabled".to_string(),
                 ty: Type::Boolean,
@@ -10944,6 +11507,7 @@ fn typed_i1_closure_clone_module(case: &str) -> Module {
             captures.push(30);
             mutable_captures.push(30);
             body_expr = Expr::Logical {
+                byte_offset: 0,
                 op: LogicalOp::And,
                 left: Box::new(body_expr),
                 right: Box::new(local(30)),
@@ -10958,28 +11522,33 @@ fn typed_i1_closure_clone_module(case: &str) -> Module {
     let mut body = prefix;
     body.extend([
         Stmt::Let {
+            byte_offset: 0,
             id: 10,
             name: "pred".to_string(),
             ty: local_ty,
             mutable: false,
             init: Some(Expr::Closure {
+                type_params: Vec::new(),
+                byte_offset: 0,
                 func_id: 301,
                 params,
                 return_type: Type::Boolean,
                 body: vec![
                     Stmt::Let {
+                        byte_offset: 0,
                         id: 33,
                         name: "pred_base".to_string(),
                         ty: Type::Boolean,
                         mutable: false,
                         init: Some(body_expr),
                     },
-                    Stmt::Return(Some(local(33))),
+                    Stmt::Return(Some(local(33)), 0),
                 ],
                 captures,
                 mutable_captures,
                 captures_this: false,
                 captures_new_target: false,
+                construct_only: false,
                 enclosing_class: None,
                 is_arrow: true,
                 is_async: false,
@@ -10987,13 +11556,16 @@ fn typed_i1_closure_clone_module(case: &str) -> Module {
                 is_strict: false,
             }),
         },
-        Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(local(10)),
-            args: call_args,
-            type_args: Vec::new(),
-            byte_offset: 0,
-        })),
+        Stmt::Return(
+            Some(Expr::Call {
+                byte_end: 0,
+                callee: Box::new(local(10)),
+                args: call_args,
+                type_args: Vec::new(),
+                byte_offset: 0,
+            }),
+            0,
+        ),
     ]);
 
     module_with_classes_and_params(
@@ -11024,6 +11596,7 @@ fn typed_string_closure_clone_module(case: &str) -> Module {
         }
         "capture" => {
             prefix.push(Stmt::Let {
+                byte_offset: 0,
                 id: 30,
                 name: "captured".to_string(),
                 ty: Type::String,
@@ -11035,6 +11608,7 @@ fn typed_string_closure_clone_module(case: &str) -> Module {
         }
         "mutable_capture" => {
             prefix.push(Stmt::Let {
+                byte_offset: 0,
                 id: 30,
                 name: "captured".to_string(),
                 ty: Type::String,
@@ -11054,28 +11628,33 @@ fn typed_string_closure_clone_module(case: &str) -> Module {
     let mut body = prefix;
     body.extend([
         Stmt::Let {
+            byte_offset: 0,
             id: 10,
             name: "id".to_string(),
             ty: local_ty,
             mutable: false,
             init: Some(Expr::Closure {
+                type_params: Vec::new(),
+                byte_offset: 0,
                 func_id: 302,
                 params,
                 return_type: Type::String,
                 body: vec![
                     Stmt::Let {
+                        byte_offset: 0,
                         id: 33,
                         name: "copy".to_string(),
                         ty: Type::String,
                         mutable: false,
                         init: Some(body_expr),
                     },
-                    Stmt::Return(Some(local(33))),
+                    Stmt::Return(Some(local(33)), 0),
                 ],
                 captures,
                 mutable_captures,
                 captures_this: false,
                 captures_new_target: false,
+                construct_only: false,
                 enclosing_class: None,
                 is_arrow: true,
                 is_async: false,
@@ -11083,13 +11662,16 @@ fn typed_string_closure_clone_module(case: &str) -> Module {
                 is_strict: false,
             }),
         },
-        Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(local(10)),
-            args: vec![Expr::String("input".to_string())],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        })),
+        Stmt::Return(
+            Some(Expr::Call {
+                byte_end: 0,
+                callee: Box::new(local(10)),
+                args: vec![Expr::String("input".to_string())],
+                type_args: Vec::new(),
+                byte_offset: 0,
+            }),
+            0,
+        ),
     ]);
 
     module_with_classes_and_params(
@@ -11111,6 +11693,7 @@ fn scalar_method_summary_module() -> Module {
         ],
     );
     point.constructor = Some(Function {
+        byte_offset: 0,
         id: 100,
         name: "Point_constructor".to_string(),
         type_params: Vec::new(),
@@ -11140,28 +11723,34 @@ fn scalar_method_summary_module() -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     point.methods.push(Function {
+        byte_offset: 0,
         id: 101,
         name: "sum".to_string(),
         type_params: Vec::new(),
         params: Vec::new(),
         return_type: Type::Number,
-        body: vec![Stmt::Return(Some(Expr::Binary {
-            op: BinaryOp::Add,
-            left: Box::new(Expr::PropertyGet {
-                byte_end: 0,
+        body: vec![Stmt::Return(
+            Some(Expr::Binary {
                 byte_offset: 0,
-                object: Box::new(Expr::This),
-                property: "x".to_string(),
+                op: BinaryOp::Add,
+                left: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(Expr::This),
+                    property: "x".to_string(),
+                }),
+                right: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(Expr::This),
+                    property: "y".to_string(),
+                }),
             }),
-            right: Box::new(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(Expr::This),
-                property: "y".to_string(),
-            }),
-        }))],
+            0,
+        )],
         is_async: false,
         is_generator: false,
         is_strict: false,
@@ -11170,6 +11759,7 @@ fn scalar_method_summary_module() -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     module_with_classes_and_params(
@@ -11179,6 +11769,7 @@ fn scalar_method_summary_module() -> Module {
         Type::Number,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 20,
                 name: "p".to_string(),
                 ty: Type::Named("Point".to_string()),
@@ -11192,18 +11783,21 @@ fn scalar_method_summary_module() -> Module {
                     cap_args_appended: 0,
                 }),
             },
-            Stmt::Return(Some(Expr::Call {
-                byte_end: 0,
-                callee: Box::new(Expr::PropertyGet {
+            Stmt::Return(
+                Some(Expr::Call {
                     byte_end: 0,
+                    callee: Box::new(Expr::PropertyGet {
+                        byte_end: 0,
+                        byte_offset: 0,
+                        object: Box::new(local(20)),
+                        property: "sum".to_string(),
+                    }),
+                    args: Vec::new(),
+                    type_args: Vec::new(),
                     byte_offset: 0,
-                    object: Box::new(local(20)),
-                    property: "sum".to_string(),
                 }),
-                args: Vec::new(),
-                type_args: Vec::new(),
-                byte_offset: 0,
-            })),
+                0,
+            ),
         ],
     )
 }
@@ -11220,6 +11814,7 @@ fn scalar_field_initializer_module() -> Module {
         Type::Number,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 20,
                 name: "holder".to_string(),
                 ty: Type::Named("Holder".to_string()),
@@ -11233,12 +11828,15 @@ fn scalar_field_initializer_module() -> Module {
                     cap_args_appended: 0,
                 }),
             },
-            Stmt::Return(Some(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(local(20)),
-                property: "value".to_string(),
-            })),
+            Stmt::Return(
+                Some(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(20)),
+                    property: "value".to_string(),
+                }),
+                0,
+            ),
         ],
     )
 }
@@ -11246,6 +11844,7 @@ fn scalar_field_initializer_module() -> Module {
 fn scalar_method_field_write_module() -> Module {
     let mut counter = class(111, "Counter", vec![class_field("value", Type::Number)]);
     counter.constructor = Some(Function {
+        byte_offset: 0,
         id: 110,
         name: "Counter_constructor".to_string(),
         type_params: Vec::new(),
@@ -11266,8 +11865,10 @@ fn scalar_method_field_write_module() -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     counter.methods.push(Function {
+        byte_offset: 0,
         id: 111,
         name: "bump".to_string(),
         type_params: Vec::new(),
@@ -11278,6 +11879,7 @@ fn scalar_method_field_write_module() -> Module {
                 object: Box::new(Expr::This),
                 property: "value".to_string(),
                 value: Box::new(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Add,
                     left: Box::new(Expr::PropertyGet {
                         byte_end: 0,
@@ -11290,12 +11892,15 @@ fn scalar_method_field_write_module() -> Module {
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(Expr::This),
-                property: "value".to_string(),
-            })),
+            Stmt::Return(
+                Some(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(Expr::This),
+                    property: "value".to_string(),
+                }),
+                0,
+            ),
         ],
         is_async: false,
         is_generator: false,
@@ -11305,6 +11910,7 @@ fn scalar_method_field_write_module() -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     let bump = || Expr::Call {
@@ -11326,6 +11932,7 @@ fn scalar_method_field_write_module() -> Module {
         Type::Number,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 20,
                 name: "counter".to_string(),
                 ty: Type::Named("Counter".to_string()),
@@ -11340,7 +11947,7 @@ fn scalar_method_field_write_module() -> Module {
                 }),
             },
             Stmt::Expr(bump()),
-            Stmt::Return(Some(bump())),
+            Stmt::Return(Some(bump()), 0),
         ],
     )
 }
@@ -11359,9 +11966,8 @@ fn scalar_method_parameterized_field_write_module() -> Module {
     **right = local(12);
     for stmt in &mut module.functions[0].body {
         let call = match stmt {
-            Stmt::Expr(Expr::Call { args, .. }) | Stmt::Return(Some(Expr::Call { args, .. })) => {
-                args
-            }
+            Stmt::Expr(Expr::Call { args, .. })
+            | Stmt::Return(Some(Expr::Call { args, .. }), _) => args,
             _ => continue,
         };
         call.push(number(1.0));
@@ -11383,6 +11989,7 @@ fn scalar_method_numeric_local_temp_module(case: &str, mutable_temp: bool) -> Mo
     module.name = format!("scalar_method_numeric_local_temp_{case}.ts");
     module.classes[0].methods.clear();
     module.classes[0].methods.push(Function {
+        byte_offset: 0,
         id: 103,
         name: "weighted".to_string(),
         type_params: Vec::new(),
@@ -11390,11 +11997,13 @@ fn scalar_method_numeric_local_temp_module(case: &str, mutable_temp: bool) -> Mo
         return_type: Type::Number,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 130,
                 name: "shifted".to_string(),
                 ty: Type::Number,
                 mutable: mutable_temp,
                 init: Some(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Add,
                     left: Box::new(Expr::PropertyGet {
                         byte_end: 0,
@@ -11406,11 +12015,13 @@ fn scalar_method_numeric_local_temp_module(case: &str, mutable_temp: bool) -> Mo
                 }),
             },
             Stmt::Let {
+                byte_offset: 0,
                 id: 131,
                 name: "scaled".to_string(),
                 ty: Type::Number,
                 mutable: false,
                 init: Some(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Mul,
                     left: Box::new(local(130)),
                     right: Box::new(Expr::PropertyGet {
@@ -11421,7 +12032,7 @@ fn scalar_method_numeric_local_temp_module(case: &str, mutable_temp: bool) -> Mo
                     }),
                 }),
             },
-            Stmt::Return(Some(local(131))),
+            Stmt::Return(Some(local(131)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -11431,9 +12042,11 @@ fn scalar_method_numeric_local_temp_module(case: &str, mutable_temp: bool) -> Mo
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     module.functions[0].body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 20,
             name: "p".to_string(),
             ty: Type::Named("Point".to_string()),
@@ -11447,24 +12060,28 @@ fn scalar_method_numeric_local_temp_module(case: &str, mutable_temp: bool) -> Mo
                 cap_args_appended: 0,
             }),
         },
-        Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(20)),
+                    property: "weighted".to_string(),
+                }),
+                args: vec![number(3.0)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(20)),
-                property: "weighted".to_string(),
             }),
-            args: vec![number(3.0)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        })),
+            0,
+        ),
     ];
     module
 }
 
 fn scalar_predicate_method_body(field: &str) -> Expr {
     Expr::Compare {
+        byte_offset: 0,
         op: CompareOp::Gt,
         left: Box::new(Expr::PropertyGet {
             byte_end: 0,
@@ -11482,6 +12099,7 @@ fn scalar_method_boolean_predicate_module() -> Module {
     module.functions[0].return_type = Type::Boolean;
     module.functions[0].body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 20,
             name: "p".to_string(),
             ty: Type::Named("Point".to_string()),
@@ -11495,27 +12113,31 @@ fn scalar_method_boolean_predicate_module() -> Module {
                 cap_args_appended: 0,
             }),
         },
-        Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(20)),
+                    property: "isAbove".to_string(),
+                }),
+                args: vec![number(3.0)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(20)),
-                property: "isAbove".to_string(),
             }),
-            args: vec![number(3.0)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        })),
+            0,
+        ),
     ];
     module.classes[0].methods.clear();
     module.classes[0].methods.push(Function {
+        byte_offset: 0,
         id: 102,
         name: "isAbove".to_string(),
         type_params: Vec::new(),
         params: vec![param(12, "limit", Type::Number)],
         return_type: Type::Boolean,
-        body: vec![Stmt::Return(Some(scalar_predicate_method_body("x")))],
+        body: vec![Stmt::Return(Some(scalar_predicate_method_body("x")), 0)],
         is_async: false,
         is_generator: false,
         is_strict: false,
@@ -11524,6 +12146,7 @@ fn scalar_method_boolean_predicate_module() -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     module
 }
@@ -11534,6 +12157,7 @@ fn scalar_method_boolean_public_numeric_arg_module(case: &str, arg_ty: Type) -> 
     module.functions[0].params = vec![param(70, "limit", arg_ty)];
     module.functions[0].body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 20,
             name: "p".to_string(),
             ty: Type::Named("Point".to_string()),
@@ -11547,18 +12171,21 @@ fn scalar_method_boolean_public_numeric_arg_module(case: &str, arg_ty: Type) -> 
                 cap_args_appended: 0,
             }),
         },
-        Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(20)),
+                    property: "isAbove".to_string(),
+                }),
+                args: vec![local(70)],
+                type_args: Vec::new(),
                 byte_offset: 0,
-                object: Box::new(local(20)),
-                property: "isAbove".to_string(),
             }),
-            args: vec![local(70)],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        })),
+            0,
+        ),
     ];
     module
 }
@@ -11572,6 +12199,7 @@ fn scalar_method_boolean_public_numeric_expr_arg_module() -> Module {
     ];
     module.functions[0].body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 20,
             name: "p".to_string(),
             ty: Type::Named("Point".to_string()),
@@ -11585,26 +12213,31 @@ fn scalar_method_boolean_public_numeric_expr_arg_module() -> Module {
                 cap_args_appended: 0,
             }),
         },
-        Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
+        Stmt::Return(
+            Some(Expr::Call {
                 byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(local(20)),
-                property: "isAbove".to_string(),
-            }),
-            args: vec![Expr::Binary {
-                op: BinaryOp::Add,
-                left: Box::new(local(70)),
-                right: Box::new(Expr::Binary {
-                    op: BinaryOp::Mul,
-                    left: Box::new(local(71)),
-                    right: Box::new(int(2)),
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(20)),
+                    property: "isAbove".to_string(),
                 }),
-            }],
-            type_args: Vec::new(),
-            byte_offset: 0,
-        })),
+                args: vec![Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::Add,
+                    left: Box::new(local(70)),
+                    right: Box::new(Expr::Binary {
+                        byte_offset: 0,
+                        op: BinaryOp::Mul,
+                        left: Box::new(local(71)),
+                        right: Box::new(int(2)),
+                    }),
+                }],
+                type_args: Vec::new(),
+                byte_offset: 0,
+            }),
+            0,
+        ),
     ];
     module
 }
@@ -11619,6 +12252,7 @@ fn scalar_method_int32_bitwise_module(case: &str, field_ty: Type, arg_ty: Type) 
         ],
     );
     flags.constructor = Some(Function {
+        byte_offset: 0,
         id: 110,
         name: "Flags_constructor".to_string(),
         type_params: Vec::new(),
@@ -11651,36 +12285,44 @@ fn scalar_method_int32_bitwise_module(case: &str, field_ty: Type, arg_ty: Type) 
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     flags.methods.push(Function {
+        byte_offset: 0,
         id: 111,
         name: "mix".to_string(),
         type_params: Vec::new(),
         params: vec![param(12, "extra", arg_ty.clone())],
         return_type: Type::Int32,
-        body: vec![Stmt::Return(Some(Expr::Binary {
-            op: BinaryOp::BitAnd,
-            left: Box::new(Expr::Binary {
-                op: BinaryOp::BitOr,
+        body: vec![Stmt::Return(
+            Some(Expr::Binary {
+                byte_offset: 0,
+                op: BinaryOp::BitAnd,
                 left: Box::new(Expr::Binary {
-                    op: BinaryOp::BitXor,
-                    left: Box::new(Expr::PropertyGet {
+                    byte_offset: 0,
+                    op: BinaryOp::BitOr,
+                    left: Box::new(Expr::Binary {
+                        byte_offset: 0,
+                        op: BinaryOp::BitXor,
+                        left: Box::new(Expr::PropertyGet {
+                            byte_end: 0,
+                            byte_offset: 0,
+                            object: Box::new(Expr::This),
+                            property: "mask".to_string(),
+                        }),
+                        right: Box::new(local(12)),
+                    }),
+                    right: Box::new(Expr::PropertyGet {
                         byte_end: 0,
                         byte_offset: 0,
                         object: Box::new(Expr::This),
-                        property: "mask".to_string(),
+                        property: "salt".to_string(),
                     }),
-                    right: Box::new(local(12)),
                 }),
-                right: Box::new(Expr::PropertyGet {
-                    byte_end: 0,
-                    byte_offset: 0,
-                    object: Box::new(Expr::This),
-                    property: "salt".to_string(),
-                }),
+                right: Box::new(int(255)),
             }),
-            right: Box::new(int(255)),
-        }))],
+            0,
+        )],
         is_async: false,
         is_generator: false,
         is_strict: false,
@@ -11689,6 +12331,7 @@ fn scalar_method_int32_bitwise_module(case: &str, field_ty: Type, arg_ty: Type) 
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     let arg_is_any = matches!(&arg_ty, Type::Any);
@@ -11705,6 +12348,7 @@ fn scalar_method_int32_bitwise_module(case: &str, field_ty: Type, arg_ty: Type) 
         Type::Int32,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 20,
                 name: "flags".to_string(),
                 ty: Type::Named("Flags".to_string()),
@@ -11718,18 +12362,21 @@ fn scalar_method_int32_bitwise_module(case: &str, field_ty: Type, arg_ty: Type) 
                     cap_args_appended: 0,
                 }),
             },
-            Stmt::Return(Some(Expr::Call {
-                byte_end: 0,
-                callee: Box::new(Expr::PropertyGet {
+            Stmt::Return(
+                Some(Expr::Call {
                     byte_end: 0,
+                    callee: Box::new(Expr::PropertyGet {
+                        byte_end: 0,
+                        byte_offset: 0,
+                        object: Box::new(local(20)),
+                        property: "mix".to_string(),
+                    }),
+                    args: vec![call_arg],
+                    type_args: Vec::new(),
                     byte_offset: 0,
-                    object: Box::new(local(20)),
-                    property: "mix".to_string(),
                 }),
-                args: vec![call_arg],
-                type_args: Vec::new(),
-                byte_offset: 0,
-            })),
+                0,
+            ),
         ],
     )
 }
@@ -11737,7 +12384,7 @@ fn scalar_method_int32_bitwise_module(case: &str, field_ty: Type, arg_ty: Type) 
 fn scalar_method_int32_bitwise_public_arg_module() -> Module {
     let mut module = scalar_method_int32_bitwise_module("guarded_arg", Type::Int32, Type::Int32);
     module.functions[0].params = vec![param(70, "extra", Type::Int32)];
-    if let Stmt::Return(Some(Expr::Call { args, .. })) = &mut module.functions[0].body[1] {
+    if let Stmt::Return(Some(Expr::Call { args, .. }), _) = &mut module.functions[0].body[1] {
         args[0] = local(70);
     } else {
         panic!("unexpected int32 bitwise scalar method fixture body");
@@ -11747,16 +12394,20 @@ fn scalar_method_int32_bitwise_public_arg_module() -> Module {
 
 fn scalar_method_int32_unsigned_shift_module() -> Module {
     let mut module = scalar_method_int32_bitwise_module("unsigned_shift", Type::Int32, Type::Int32);
-    module.classes[0].methods[0].body = vec![Stmt::Return(Some(Expr::Binary {
-        op: BinaryOp::UShr,
-        left: Box::new(Expr::PropertyGet {
-            byte_end: 0,
+    module.classes[0].methods[0].body = vec![Stmt::Return(
+        Some(Expr::Binary {
             byte_offset: 0,
-            object: Box::new(Expr::This),
-            property: "mask".to_string(),
+            op: BinaryOp::UShr,
+            left: Box::new(Expr::PropertyGet {
+                byte_end: 0,
+                byte_offset: 0,
+                object: Box::new(Expr::This),
+                property: "mask".to_string(),
+            }),
+            right: Box::new(int(0)),
         }),
-        right: Box::new(int(0)),
-    }))];
+        0,
+    )];
     module
 }
 
@@ -11764,11 +12415,13 @@ fn scalar_method_int32_bitwise_local_temp_module() -> Module {
     let mut module = scalar_method_int32_bitwise_module("local_temp", Type::Int32, Type::Int32);
     module.classes[0].methods[0].body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 130,
             name: "mixed".to_string(),
             ty: Type::Int32,
             mutable: false,
             init: Some(Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::BitXor,
                 left: Box::new(Expr::PropertyGet {
                     byte_end: 0,
@@ -11780,26 +12433,32 @@ fn scalar_method_int32_bitwise_local_temp_module() -> Module {
             }),
         },
         Stmt::Let {
+            byte_offset: 0,
             id: 131,
             name: "shifted".to_string(),
             ty: Type::Int32,
             mutable: false,
             init: Some(Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::Shl,
                 left: Box::new(local(130)),
                 right: Box::new(int(1)),
             }),
         },
-        Stmt::Return(Some(Expr::Binary {
-            op: BinaryOp::BitOr,
-            left: Box::new(local(131)),
-            right: Box::new(Expr::PropertyGet {
-                byte_end: 0,
+        Stmt::Return(
+            Some(Expr::Binary {
                 byte_offset: 0,
-                object: Box::new(Expr::This),
-                property: "salt".to_string(),
+                op: BinaryOp::BitOr,
+                left: Box::new(local(131)),
+                right: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(Expr::This),
+                    property: "salt".to_string(),
+                }),
             }),
-        })),
+            0,
+        ),
     ];
     module
 }
@@ -11822,22 +12481,26 @@ fn scalar_method_boolean_negative_module(case: &str) -> Module {
                     byte_offset: 0,
                     byte_end: 0,
                 }),
-                Stmt::Return(Some(scalar_predicate_method_body("x"))),
+                Stmt::Return(Some(scalar_predicate_method_body("x")), 0),
             ];
         }
         "unknown_call" => {
             module.classes[0].methods.push(Function {
+                byte_offset: 0,
                 id: 103,
                 name: "readX".to_string(),
                 type_params: Vec::new(),
                 params: Vec::new(),
                 return_type: Type::Number,
-                body: vec![Stmt::Return(Some(Expr::PropertyGet {
-                    byte_end: 0,
-                    byte_offset: 0,
-                    object: Box::new(Expr::This),
-                    property: "x".to_string(),
-                }))],
+                body: vec![Stmt::Return(
+                    Some(Expr::PropertyGet {
+                        byte_end: 0,
+                        byte_offset: 0,
+                        object: Box::new(Expr::This),
+                        property: "x".to_string(),
+                    }),
+                    0,
+                )],
                 is_async: false,
                 is_generator: false,
                 is_strict: false,
@@ -11846,39 +12509,48 @@ fn scalar_method_boolean_negative_module(case: &str) -> Module {
                 decorators: Vec::new(),
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             });
-            module.classes[0].methods[method_idx].body = vec![Stmt::Return(Some(Expr::Compare {
-                op: CompareOp::Gt,
-                left: Box::new(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::PropertyGet {
-                        byte_end: 0,
-                        byte_offset: 0,
-                        object: Box::new(Expr::This),
-                        property: "readX".to_string(),
-                    }),
-                    args: Vec::new(),
-                    type_args: Vec::new(),
+            module.classes[0].methods[method_idx].body = vec![Stmt::Return(
+                Some(Expr::Compare {
                     byte_offset: 0,
+                    op: CompareOp::Gt,
+                    left: Box::new(Expr::Call {
+                        byte_end: 0,
+                        callee: Box::new(Expr::PropertyGet {
+                            byte_end: 0,
+                            byte_offset: 0,
+                            object: Box::new(Expr::This),
+                            property: "readX".to_string(),
+                        }),
+                        args: Vec::new(),
+                        type_args: Vec::new(),
+                        byte_offset: 0,
+                    }),
+                    right: Box::new(local(12)),
                 }),
-                right: Box::new(local(12)),
-            }))];
+                0,
+            )];
         }
         "accessor" => {
             module.classes[0].getters.push((
                 "score".to_string(),
                 Function {
+                    byte_offset: 0,
                     id: 104,
                     name: "get_score".to_string(),
                     type_params: Vec::new(),
                     params: Vec::new(),
                     return_type: Type::Number,
-                    body: vec![Stmt::Return(Some(Expr::PropertyGet {
-                        byte_end: 0,
-                        byte_offset: 0,
-                        object: Box::new(Expr::This),
-                        property: "x".to_string(),
-                    }))],
+                    body: vec![Stmt::Return(
+                        Some(Expr::PropertyGet {
+                            byte_end: 0,
+                            byte_offset: 0,
+                            object: Box::new(Expr::This),
+                            property: "x".to_string(),
+                        }),
+                        0,
+                    )],
                     is_async: false,
                     is_generator: false,
                     is_strict: false,
@@ -11887,20 +12559,26 @@ fn scalar_method_boolean_negative_module(case: &str) -> Module {
                     decorators: Vec::new(),
                     was_plain_async: false,
                     was_unrolled: false,
+                    construct_only: false,
                 },
             ));
             module.classes[0].methods[method_idx].body =
-                vec![Stmt::Return(Some(scalar_predicate_method_body("score")))];
+                vec![Stmt::Return(Some(scalar_predicate_method_body("score")), 0)];
         }
         "dynamic_property" => {
-            module.classes[0].methods[method_idx].body = vec![Stmt::Return(Some(Expr::Compare {
-                op: CompareOp::Gt,
-                left: Box::new(Expr::synthetic_index_get(
-                    Box::new(Expr::This),
-                    Box::new(Expr::String("x".to_string())),
-                )),
-                right: Box::new(local(12)),
-            }))];
+            module.classes[0].methods[method_idx].body = vec![Stmt::Return(
+                Some(Expr::Compare {
+                    byte_offset: 0,
+                    op: CompareOp::Gt,
+                    left: Box::new(Expr::index_get_at(
+                        Box::new(Expr::This),
+                        Box::new(Expr::String("x".to_string())),
+                        0,
+                    )),
+                    right: Box::new(local(12)),
+                }),
+                0,
+            )];
         }
         "computed_member_collision" => {
             module.classes[0]
@@ -11908,12 +12586,13 @@ fn scalar_method_boolean_negative_module(case: &str) -> Module {
                 .push(ClassComputedMember {
                     key_expr: Expr::String("isAbove".to_string()),
                     function: Function {
+                        byte_offset: 0,
                         id: 105,
                         name: "__computed_isAbove".to_string(),
                         type_params: Vec::new(),
                         params: Vec::new(),
                         return_type: Type::Number,
-                        body: vec![Stmt::Return(Some(number(1.0)))],
+                        body: vec![Stmt::Return(Some(number(1.0)), 0)],
                         is_async: false,
                         is_generator: false,
                         is_strict: false,
@@ -11922,10 +12601,12 @@ fn scalar_method_boolean_negative_module(case: &str) -> Module {
                         decorators: Vec::new(),
                         was_plain_async: false,
                         was_unrolled: false,
+                        construct_only: false,
                     },
                     is_static: false,
                     kind: ClassComputedMemberKind::Method,
                     source_order: 0,
+                    names_declaration: false,
                 });
         }
         "inherited_field_shadow" => {
@@ -11937,6 +12618,7 @@ fn scalar_method_boolean_negative_module(case: &str) -> Module {
             module.functions[0].params = vec![param(70, "limit", Type::Any)];
             module.functions[0].body = vec![
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 20,
                     name: "p".to_string(),
                     ty: Type::Named("Point".to_string()),
@@ -11950,24 +12632,28 @@ fn scalar_method_boolean_negative_module(case: &str) -> Module {
                         cap_args_appended: 0,
                     }),
                 },
-                Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::PropertyGet {
+                Stmt::Return(
+                    Some(Expr::Call {
                         byte_end: 0,
+                        callee: Box::new(Expr::PropertyGet {
+                            byte_end: 0,
+                            byte_offset: 0,
+                            object: Box::new(local(20)),
+                            property: "isAbove".to_string(),
+                        }),
+                        args: vec![local(70)],
+                        type_args: Vec::new(),
                         byte_offset: 0,
-                        object: Box::new(local(20)),
-                        property: "isAbove".to_string(),
                     }),
-                    args: vec![local(70)],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                })),
+                    0,
+                ),
             ];
         }
         "any_arg_expr" => {
             module.functions[0].params = vec![param(70, "limit", Type::Any)];
             module.functions[0].body = vec![
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 20,
                     name: "p".to_string(),
                     ty: Type::Named("Point".to_string()),
@@ -11981,22 +12667,26 @@ fn scalar_method_boolean_negative_module(case: &str) -> Module {
                         cap_args_appended: 0,
                     }),
                 },
-                Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::PropertyGet {
+                Stmt::Return(
+                    Some(Expr::Call {
                         byte_end: 0,
+                        callee: Box::new(Expr::PropertyGet {
+                            byte_end: 0,
+                            byte_offset: 0,
+                            object: Box::new(local(20)),
+                            property: "isAbove".to_string(),
+                        }),
+                        args: vec![Expr::Binary {
+                            byte_offset: 0,
+                            op: BinaryOp::Add,
+                            left: Box::new(local(70)),
+                            right: Box::new(int(1)),
+                        }],
+                        type_args: Vec::new(),
                         byte_offset: 0,
-                        object: Box::new(local(20)),
-                        property: "isAbove".to_string(),
                     }),
-                    args: vec![Expr::Binary {
-                        op: BinaryOp::Add,
-                        left: Box::new(local(70)),
-                        right: Box::new(int(1)),
-                    }],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                })),
+                    0,
+                ),
             ];
         }
         other => panic!("unknown scalar method predicate negative fixture: {other}"),
@@ -15631,12 +16321,15 @@ fn static_property_access_on_computed_class_uses_property_id_wrappers() {
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "score".to_string(),
-            })),
+            Stmt::Return(
+                Some(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "score".to_string(),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -15678,12 +16371,15 @@ fn sloppy_static_property_store_on_computed_class_avoids_property_id_setter() {
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "score".to_string(),
-            })),
+            Stmt::Return(
+                Some(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "score".to_string(),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -15718,15 +16414,18 @@ fn static_name_method_fallback_uses_rodata_method_id_wrapper() {
         Vec::new(),
         vec![param(1, "obj", Type::Any), param(2, "arg", Type::Number)],
         Type::Number,
-        vec![Stmt::Return(Some(call(
-            Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "score".to_string(),
-            },
-            vec![local(2)],
-        )))],
+        vec![Stmt::Return(
+            Some(call(
+                Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "score".to_string(),
+                },
+                vec![local(2)],
+            )),
+            0,
+        )],
     );
 
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
@@ -15761,18 +16460,21 @@ fn static_name_spread_method_fallback_uses_method_id_wrapper() {
             param(2, "args", Type::Array(Box::new(Type::Any))),
         ],
         Type::Number,
-        vec![Stmt::Return(Some(Expr::CallSpread {
-            byte_offset: 0,
-            byte_end: 0,
-            callee: Box::new(Expr::PropertyGet {
-                byte_end: 0,
+        vec![Stmt::Return(
+            Some(Expr::CallSpread {
                 byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "score".to_string(),
+                byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "score".to_string(),
+                }),
+                args: vec![CallArg::Spread(local(2))],
+                type_args: Vec::new(),
             }),
-            args: vec![CallArg::Spread(local(2))],
-            type_args: Vec::new(),
-        }))],
+            0,
+        )],
     );
 
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
@@ -15810,17 +16512,21 @@ fn ir_function_body<'a>(ir: &'a str, marker: &str) -> &'a str {
 fn this_method_value_is_the_canonical_method_not_a_receiver_snapshot() {
     let mut snapshot = class(8955, "Snapshot", Vec::new());
     snapshot.methods.push(Function {
+        byte_offset: 0,
         id: 89550,
         name: "capture".to_string(),
         type_params: Vec::new(),
         params: Vec::new(),
         return_type: Type::Any,
-        body: vec![Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            byte_offset: 0,
-            object: Box::new(Expr::This),
-            property: "method".to_string(),
-        }))],
+        body: vec![Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                byte_offset: 0,
+                object: Box::new(Expr::This),
+                property: "method".to_string(),
+            }),
+            0,
+        )],
         is_async: false,
         is_generator: false,
         is_strict: false,
@@ -15829,14 +16535,16 @@ fn this_method_value_is_the_canonical_method_not_a_receiver_snapshot() {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     snapshot.methods.push(Function {
+        byte_offset: 0,
         id: 89551,
         name: "method".to_string(),
         type_params: Vec::new(),
         params: Vec::new(),
         return_type: Type::Number,
-        body: vec![Stmt::Return(Some(number(1.0)))],
+        body: vec![Stmt::Return(Some(number(1.0)), 0)],
         is_async: false,
         is_generator: false,
         is_strict: false,
@@ -15845,13 +16553,14 @@ fn this_method_value_is_the_canonical_method_not_a_receiver_snapshot() {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     let module = module_with_classes_and_params(
         "issue_8955_this_method_snapshot.ts",
         vec![snapshot],
         Vec::new(),
         Type::Any,
-        vec![Stmt::Return(Some(Expr::Undefined))],
+        vec![Stmt::Return(Some(Expr::Undefined), 0)],
     );
 
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
@@ -15874,12 +16583,13 @@ fn this_method_value_is_the_canonical_method_not_a_receiver_snapshot() {
 fn annotated_class_method_value_uses_generic_lookup() {
     let mut calc = class(209, "Calc", Vec::new());
     calc.methods.push(Function {
+        byte_offset: 0,
         id: 2090,
         name: "score".to_string(),
         type_params: Vec::new(),
         params: Vec::new(),
         return_type: Type::Number,
-        body: vec![Stmt::Return(Some(number(1.0)))],
+        body: vec![Stmt::Return(Some(number(1.0)), 0)],
         is_async: false,
         is_generator: false,
         is_strict: false,
@@ -15888,18 +16598,22 @@ fn annotated_class_method_value_uses_generic_lookup() {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     let module = module_with_classes_and_params(
         "method_id_class_method_value.ts",
         vec![calc],
         vec![param(1, "obj", Type::Named("Calc".to_string()))],
         Type::Any,
-        vec![Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            byte_offset: 0,
-            object: Box::new(local(1)),
-            property: "score".to_string(),
-        }))],
+        vec![Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                byte_offset: 0,
+                object: Box::new(local(1)),
+                property: "score".to_string(),
+            }),
+            0,
+        )],
     );
 
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
@@ -15945,12 +16659,15 @@ fn raw_numeric_class_field_rejects_unknown_or_dynamic_shape_receiver() {
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "x".to_string(),
-            })),
+            Stmt::Return(
+                Some(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "x".to_string(),
+                }),
+                0,
+            ),
         ],
     );
     let computed_shape_module = module_with_classes_and_params(
@@ -15970,12 +16687,15 @@ fn raw_numeric_class_field_rejects_unknown_or_dynamic_shape_receiver() {
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: 0,
-                object: Box::new(local(1)),
-                property: "x".to_string(),
-            })),
+            Stmt::Return(
+                Some(Expr::PropertyGet {
+                    byte_end: 0,
+                    byte_offset: 0,
+                    object: Box::new(local(1)),
+                    property: "x".to_string(),
+                }),
+                0,
+            ),
         ],
     );
 
@@ -16014,10 +16734,14 @@ fn put_value_set_index_keeps_the_numeric_array_fast_path() {
     // with `arr: number[]` written through the generic PutValue form.
     let arr = 1u32;
     let i = 2u32;
-    let read_arr_i =
-        Expr::synthetic_index_get(Box::new(Expr::LocalGet(arr)), Box::new(Expr::LocalGet(i)));
+    let read_arr_i = Expr::index_get_at(
+        Box::new(Expr::LocalGet(arr)),
+        Box::new(Expr::LocalGet(i)),
+        0,
+    );
     let body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: arr,
             name: "arr".to_string(),
             ty: Type::Array(Box::new(Type::Number)),
@@ -16041,6 +16765,7 @@ fn put_value_set_index_keeps_the_numeric_array_fast_path() {
         }),
         Stmt::For {
             init: Some(Box::new(Stmt::Let {
+                byte_offset: 0,
                 id: i,
                 name: "i".to_string(),
                 ty: Type::Any,
@@ -16048,6 +16773,7 @@ fn put_value_set_index_keeps_the_numeric_array_fast_path() {
                 init: Some(Expr::Integer(0)),
             })),
             condition: Some(Expr::Compare {
+                byte_offset: 0,
                 op: CompareOp::Lt,
                 left: Box::new(Expr::LocalGet(i)),
                 right: Box::new(Expr::PropertyGet {
@@ -16066,6 +16792,7 @@ fn put_value_set_index_keeps_the_numeric_array_fast_path() {
                 target: Box::new(Expr::LocalGet(arr)),
                 key: Box::new(Expr::LocalGet(i)),
                 value: Box::new(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Add,
                     left: Box::new(read_arr_i),
                     right: Box::new(Expr::Integer(1)),
@@ -16135,20 +16862,24 @@ fn static_put_value_uses_write_pic_for_call_free_rhs() {
         vec![
             number_let(left, "left", false, number(1.0)),
             number_let(right, "right", false, number(2.0)),
-            Stmt::Return(Some(Expr::PutValueSet {
-                target: Box::new(Expr::LocalGet(object)),
-                key: Box::new(Expr::String("x".to_string())),
-                value: Box::new(Expr::Binary {
-                    op: BinaryOp::Add,
-                    left: Box::new(Expr::LocalGet(left)),
-                    right: Box::new(Expr::LocalGet(right)),
+            Stmt::Return(
+                Some(Expr::PutValueSet {
+                    target: Box::new(Expr::LocalGet(object)),
+                    key: Box::new(Expr::String("x".to_string())),
+                    value: Box::new(Expr::Binary {
+                        byte_offset: 0,
+                        op: BinaryOp::Add,
+                        left: Box::new(Expr::LocalGet(left)),
+                        right: Box::new(Expr::LocalGet(right)),
+                    }),
+                    receiver: Box::new(Expr::LocalGet(object)),
+                    strict: false,
+                    element_offset: 0,
+                    byte_offset: 0,
+                    byte_end: 0,
                 }),
-                receiver: Box::new(Expr::LocalGet(object)),
-                strict: false,
-                element_offset: 0,
-                byte_offset: 0,
-                byte_end: 0,
-            })),
+                0,
+            ),
         ],
     );
 
@@ -16189,22 +16920,26 @@ fn immutable_string_key_reuses_static_write_pic() {
         Type::Any,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: key,
                 name: "key".to_string(),
                 ty: Type::String,
                 mutable: false,
                 init: Some(Expr::String("x".to_string())),
             },
-            Stmt::Return(Some(Expr::PutValueSet {
-                target: Box::new(Expr::LocalGet(object)),
-                key: Box::new(Expr::LocalGet(key)),
-                value: Box::new(Expr::LocalGet(value)),
-                receiver: Box::new(Expr::LocalGet(object)),
-                strict: false,
-                element_offset: 0,
-                byte_offset: 0,
-                byte_end: 0,
-            })),
+            Stmt::Return(
+                Some(Expr::PutValueSet {
+                    target: Box::new(Expr::LocalGet(object)),
+                    key: Box::new(Expr::LocalGet(key)),
+                    value: Box::new(Expr::LocalGet(value)),
+                    receiver: Box::new(Expr::LocalGet(object)),
+                    strict: false,
+                    element_offset: 0,
+                    byte_offset: 0,
+                    byte_end: 0,
+                }),
+                0,
+            ),
         ],
     );
 
@@ -16223,10 +16958,11 @@ fn module_global_immutable_string_key_reuses_static_write_pic() {
         Vec::new(),
         Vec::new(),
         Type::String,
-        vec![Stmt::Return(Some(Expr::LocalGet(key)))],
+        vec![Stmt::Return(Some(Expr::LocalGet(key)), 0)],
     );
     module.init = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: key,
             name: "key".to_string(),
             ty: Type::String,
@@ -16234,6 +16970,7 @@ fn module_global_immutable_string_key_reuses_static_write_pic() {
             init: Some(Expr::String("x".to_string())),
         },
         Stmt::Let {
+            byte_offset: 0,
             id: object,
             name: "object".to_string(),
             ty: Type::Any,
@@ -16274,22 +17011,26 @@ fn mutable_string_key_rejects_static_write_pic() {
         Type::Any,
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: key,
                 name: "key".to_string(),
                 ty: Type::String,
                 mutable: true,
                 init: Some(Expr::String("x".to_string())),
             },
-            Stmt::Return(Some(Expr::PutValueSet {
-                target: Box::new(Expr::LocalGet(object)),
-                key: Box::new(Expr::LocalGet(key)),
-                value: Box::new(Expr::LocalGet(value)),
-                receiver: Box::new(Expr::LocalGet(object)),
-                strict: false,
-                element_offset: 0,
-                byte_offset: 0,
-                byte_end: 0,
-            })),
+            Stmt::Return(
+                Some(Expr::PutValueSet {
+                    target: Box::new(Expr::LocalGet(object)),
+                    key: Box::new(Expr::LocalGet(key)),
+                    value: Box::new(Expr::LocalGet(value)),
+                    receiver: Box::new(Expr::LocalGet(object)),
+                    strict: false,
+                    element_offset: 0,
+                    byte_offset: 0,
+                    byte_end: 0,
+                }),
+                0,
+            ),
         ],
     );
 
@@ -16316,16 +17057,19 @@ fn static_put_value_keeps_the_inline_store_when_rhs_can_allocate() {
         Vec::new(),
         vec![param(object, "object", Type::Any)],
         Type::Any,
-        vec![Stmt::Return(Some(Expr::PutValueSet {
-            target: Box::new(Expr::LocalGet(object)),
-            key: Box::new(Expr::String("x".to_string())),
-            value: Box::new(Expr::Object(vec![("value".to_string(), Expr::Integer(1))])),
-            receiver: Box::new(Expr::LocalGet(object)),
-            strict: false,
-            element_offset: 0,
-            byte_offset: 0,
-            byte_end: 0,
-        }))],
+        vec![Stmt::Return(
+            Some(Expr::PutValueSet {
+                target: Box::new(Expr::LocalGet(object)),
+                key: Box::new(Expr::String("x".to_string())),
+                value: Box::new(Expr::Object(vec![("value".to_string(), Expr::Integer(1))])),
+                receiver: Box::new(Expr::LocalGet(object)),
+                strict: false,
+                element_offset: 0,
+                byte_offset: 0,
+                byte_end: 0,
+            }),
+            0,
+        )],
     );
 
     let ir = compile_ir_for_module_with_opts(module, empty_opts()).unwrap();
@@ -16392,6 +17136,7 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
             target: Box::new(Expr::LocalGet(object)),
             key: Box::new(Expr::String(property.to_string())),
             value: Box::new(Expr::Binary {
+                byte_offset: 0,
                 op,
                 left: Box::new(Expr::LocalGet(outer)),
                 right: Box::new(Expr::LocalGet(inner)),
@@ -16406,13 +17151,15 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
 
     let loop_body = |field_count: usize| {
         let mut inner_body = vec![Stmt::Let {
+            byte_offset: 0,
             id: object,
             name: "object".to_string(),
             ty: Type::Any,
             mutable: false,
-            init: Some(Expr::synthetic_index_get(
+            init: Some(Expr::index_get_at(
                 Box::new(Expr::LocalGet(objects)),
                 Box::new(Expr::LocalGet(inner)),
+                0,
             )),
         }];
         for (index, property) in ["a", "b", "c", "d", "e"]
@@ -16431,6 +17178,7 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
         }
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: objects,
                 name: "objects".to_string(),
                 ty: Type::Array(Box::new(Type::Any)),
@@ -16439,6 +17187,7 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
             },
             Stmt::For {
                 init: Some(Box::new(Stmt::Let {
+                    byte_offset: 0,
                     id: outer,
                     name: "outer".to_string(),
                     ty: Type::Number,
@@ -16446,6 +17195,7 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
                     init: Some(Expr::Integer(0)),
                 })),
                 condition: Some(Expr::Compare {
+                    byte_offset: 0,
                     op: CompareOp::Lt,
                     left: Box::new(Expr::LocalGet(outer)),
                     right: Box::new(Expr::Integer(20)),
@@ -16457,6 +17207,7 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
                 }),
                 body: vec![Stmt::For {
                     init: Some(Box::new(Stmt::Let {
+                        byte_offset: 0,
                         id: inner,
                         name: "inner".to_string(),
                         ty: Type::Number,
@@ -16464,6 +17215,7 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
                         init: Some(Expr::Integer(0)),
                     })),
                     condition: Some(Expr::Compare {
+                        byte_offset: 0,
                         op: CompareOp::Lt,
                         left: Box::new(Expr::LocalGet(inner)),
                         right: Box::new(Expr::Integer(10)),
@@ -16679,6 +17431,7 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
         panic!("expected object field write");
     };
     *value = Box::new(Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(Expr::Number(f64::MAX)),
         right: Box::new(Expr::Number(f64::MAX)),
@@ -16714,6 +17467,7 @@ fn element_to_element_numeric_store_takes_the_inline_guard_tier() {
     let arr = 1u32;
     let body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: arr,
             name: "arr".to_string(),
             ty: Type::Array(Box::new(Type::Number)),
@@ -16830,7 +17584,7 @@ fn sloppy_class_field_number_store_takes_the_inline_raw_store() {
                     byte_offset: 0,
                     byte_end: 0,
                 }),
-                Stmt::Return(Some(int(0))),
+                Stmt::Return(Some(int(0)), 0),
             ],
         );
         compile_ir_for_module_with_opts(module, empty_opts()).unwrap()
@@ -16924,7 +17678,7 @@ fn sloppy_class_field_pointer_store_takes_the_inline_boxed_store() {
                     byte_offset: 0,
                     byte_end: 0,
                 }),
-                Stmt::Return(Some(int(0))),
+                Stmt::Return(Some(int(0)), 0),
             ],
         );
         compile_ir_for_module_with_opts(module, empty_opts()).unwrap()
@@ -16992,6 +17746,7 @@ mod math_mul_fastpath;
 #[test]
 fn packed_clone_reads_a_foreign_counter_without_the_feedback_call() {
     let add = |left: Expr, right: Expr| Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(left),
         right: Box::new(right),
@@ -16999,6 +17754,7 @@ fn packed_clone_reads_a_foreign_counter_without_the_feedback_call() {
     let body = vec![
         number_array_let(1, "arr", vec![1, 2, 3, 4, 5, 6, 7, 8]),
         Stmt::Let {
+            byte_offset: 0,
             id: 2,
             name: "sum".to_string(),
             ty: Type::Number,
@@ -17020,7 +17776,7 @@ fn packed_clone_reads_a_foreign_counter_without_the_feedback_call() {
                 ))],
             )],
         ),
-        Stmt::Return(Some(local(2))),
+        Stmt::Return(Some(local(2)), 0),
     ];
     let ir = compile_ir("packed_clone_foreign_read.ts", body);
     assert!(
@@ -17034,6 +17790,7 @@ fn static_method_shape_guard_retains_canonical_layout_clone() {
     fixture.name = "static_certificate.ts".to_string();
     // Receiver-reading body: its exact layout clone must remain reachable.
     fixture.classes[0].fields.push(ClassField {
+        byte_offset: 0,
         name: "scale".to_string(),
         ty: Type::Any,
         init: None,
@@ -17043,16 +17800,20 @@ fn static_method_shape_guard_retains_canonical_layout_clone() {
         is_readonly: false,
         decorators: Vec::new(),
     });
-    fixture.classes[0].methods[0].body = vec![Stmt::Return(Some(Expr::Binary {
-        op: BinaryOp::Mul,
-        left: Box::new(Expr::PropertyGet {
-            byte_end: 0,
+    fixture.classes[0].methods[0].body = vec![Stmt::Return(
+        Some(Expr::Binary {
             byte_offset: 0,
-            object: Box::new(Expr::This),
-            property: "scale".to_string(),
+            op: BinaryOp::Mul,
+            left: Box::new(Expr::PropertyGet {
+                byte_end: 0,
+                byte_offset: 0,
+                object: Box::new(Expr::This),
+                property: "scale".to_string(),
+            }),
+            right: Box::new(local(21)),
         }),
-        right: Box::new(local(21)),
-    }))];
+        0,
+    )];
     fixture.classes[0].methods[0].return_type = Type::Number;
     let mut derived = fixture.classes[0].clone();
     derived.id = 206;
@@ -17144,15 +17905,20 @@ fn static_method_shape_guard_retains_canonical_layout_clone() {
 /// (statically numeric, but read as a JS value: a loop counter such as `x` in
 /// `x < W`) or an unknown parameter.
 fn literal_compare_materializations(numeric: bool, op: CompareOp) -> Vec<serde_json::Value> {
-    let compare = Stmt::Return(Some(Expr::Compare {
-        op,
-        left: Box::new(local(1)),
-        right: Box::new(int(3840)),
-    }));
+    let compare = Stmt::Return(
+        Some(Expr::Compare {
+            byte_offset: 0,
+            op,
+            left: Box::new(local(1)),
+            right: Box::new(int(3840)),
+        }),
+        0,
+    );
     let (params, body) = if numeric {
         let step = Stmt::Expr(Expr::LocalSet(
             1,
             Box::new(Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::Add,
                 left: Box::new(local(1)),
                 right: Box::new(int(1)),

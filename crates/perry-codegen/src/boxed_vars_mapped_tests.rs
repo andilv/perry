@@ -4,6 +4,7 @@ use perry_hir::{ArgumentsObjectMeta, Expr, Function, Module, Param, Stmt};
 
 fn params(mapped: bool) -> Vec<Param> {
     let param = |id, name: &str| Param {
+        byte_offset: 0,
         id,
         name: name.into(),
         ty: Type::Any,
@@ -24,6 +25,8 @@ fn params(mapped: bool) -> Vec<Param> {
 
 fn closure(id: u32, params: Vec<Param>, body: Vec<Stmt>, captures: Vec<u32>) -> Expr {
     Expr::Closure {
+        type_params: Vec::new(),
+        byte_offset: 0,
         func_id: id,
         params,
         return_type: Type::Any,
@@ -32,6 +35,7 @@ fn closure(id: u32, params: Vec<Param>, body: Vec<Stmt>, captures: Vec<u32>) -> 
         mutable_captures: Vec::new(),
         captures_this: false,
         captures_new_target: false,
+        construct_only: false,
         enclosing_class: None,
         is_arrow: true,
         is_async: false,
@@ -54,6 +58,7 @@ fn write() -> Stmt {
 fn module(params: Vec<Param>, body: Vec<Stmt>) -> Module {
     let mut m = Module::new("mapped");
     m.functions.push(Function {
+        byte_offset: 0,
         id: 10,
         name: "outer".into(),
         type_params: Vec::new(),
@@ -68,6 +73,7 @@ fn module(params: Vec<Param>, body: Vec<Stmt>) -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     m
 }
@@ -103,7 +109,7 @@ fn function_expression_mapped_cells_reach_nested_arrows() {
 
 #[test]
 fn escaped_arguments_publish_cells_but_unmapped_arguments_do_not() {
-    let body = vec![Stmt::Return(Some(Expr::LocalGet(3)))];
+    let body = vec![Stmt::Return(Some(Expr::LocalGet(3)), 0)];
     assert_eq!(
         collect_boxed_param_ids(&params(true), &body),
         HashSet::from([1, 2])
@@ -133,7 +139,7 @@ fn elided_length_and_index_reads_keep_ordinary_parameter_slots() {
             index: Box::new(Expr::Integer(0)),
         },
     ] {
-        assert!(collect_boxed_param_ids(&params(true), &[Stmt::Return(Some(read))]).is_empty());
+        assert!(collect_boxed_param_ids(&params(true), &[Stmt::Return(Some(read), 0)]).is_empty());
     }
 }
 
@@ -141,13 +147,14 @@ fn elided_length_and_index_reads_keep_ordinary_parameter_slots() {
 fn redeclared_parameters_keep_prologue_cells_in_named_and_expression_bodies() {
     let body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 1,
             name: "a".into(),
             ty: Type::Any,
             mutable: true,
             init: Some(Expr::Integer(5)),
         },
-        Stmt::Return(Some(Expr::LocalGet(3))),
+        Stmt::Return(Some(Expr::LocalGet(3)), 0),
     ];
     let mut named = module(params(true), body.clone());
     crate::scope_env::group_scope_boxes(&mut named);

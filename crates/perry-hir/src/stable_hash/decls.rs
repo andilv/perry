@@ -84,6 +84,7 @@ impl SH for ClassComputedMember {
         self.is_static.hash(h);
         self.kind.hash(h);
         self.source_order.hash(h);
+        self.names_declaration.hash(h);
     }
 }
 
@@ -98,6 +99,7 @@ impl SH for ClassField {
             is_private,
             is_readonly,
             decorators,
+            byte_offset: _,
         } = self;
         (*origin as u8).hash(h);
         name.hash(h);
@@ -241,6 +243,7 @@ impl SH for Decorator {
             args,
             is_factory,
             is_reflect_metadata,
+            byte_offset: _,
         } = self;
         name.hash(h);
         args.hash(h);
@@ -261,11 +264,13 @@ impl SH for Function {
             is_async,
             is_generator,
             is_strict,
+            construct_only,
             is_exported,
             captures,
             decorators,
             was_plain_async,
             was_unrolled,
+            ..
         } = self;
         id.hash(h);
         name.hash(h);
@@ -276,6 +281,7 @@ impl SH for Function {
         is_async.hash(h);
         is_generator.hash(h);
         is_strict.hash(h);
+        construct_only.hash(h);
         is_exported.hash(h);
         captures.hash(h);
         decorators.hash(h);
@@ -294,6 +300,7 @@ impl SH for Param {
             decorators,
             is_rest,
             arguments_object,
+            byte_offset: _,
         } = self;
         id.hash(h);
         name.hash(h);

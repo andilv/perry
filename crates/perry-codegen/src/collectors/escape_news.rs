@@ -75,6 +75,17 @@ pub fn collect_non_escaping_news(
             else if class_chain_has_private_instance_elements(class, classes) {
                 escaped.insert(*id);
             }
+            // Scalar replacement binds the inlined constructor's parameters
+            // to the `new`-site arguments one by one. A rest or `arguments`
+            // parameter takes the argument list packed into an array, which
+            // the heap path's `lower_new` builds.
+            if inlined_constructor(class, classes).is_some_and(|(_, ctor)| {
+                ctor.params
+                    .iter()
+                    .any(|p| p.is_rest || p.arguments_object.is_some())
+            }) {
+                escaped.insert(*id);
+            }
         }
     }
 
@@ -175,7 +186,7 @@ fn collect_used_new_fields_in_stmts(
             Stmt::Expr(e) | Stmt::Throw(e) => {
                 collect_used_new_fields_in_expr(e, non_escaping_news, used)
             }
-            Stmt::Return(opt) => {
+            Stmt::Return(opt, _) => {
                 if let Some(e) = opt {
                     collect_used_new_fields_in_expr(e, non_escaping_news, used);
                 }
@@ -242,6 +253,7 @@ fn collect_used_new_fields_in_stmts(
             Stmt::Switch {
                 discriminant,
                 cases,
+                ..
             } => {
                 collect_used_new_fields_in_expr(discriminant, non_escaping_news, used);
                 for case in cases {
@@ -336,8 +348,6 @@ fn collect_used_new_fields_in_expr(
         | Expr::Compare { left, right, .. }
         | Expr::Logical { left, right, .. }
         | Expr::MathPow(left, right)
-        | Expr::PathJoin(left, right)
-        | Expr::PathWin32Join(left, right)
         | Expr::ObjectIs(left, right)
         | Expr::ObjectHasOwn(left, right)
         | Expr::PathRelative(left, right)
@@ -356,7 +366,7 @@ fn collect_used_new_fields_in_expr(
         Expr::Unary { operand, .. }
         | Expr::Void(operand)
         | Expr::TypeOf(operand)
-        | Expr::Await(operand)
+        | Expr::Await(operand, _)
         | Expr::Delete(operand)
         | Expr::StringCoerce(operand)
         | Expr::TemplateStringCoerce(operand)
@@ -426,12 +436,13 @@ fn collect_used_new_fields_in_expr(
             condition,
             then_expr,
             else_expr,
+            ..
         } => {
             collect_used_new_fields_in_expr(condition, non_escaping_news, used);
             collect_used_new_fields_in_expr(then_expr, non_escaping_news, used);
             collect_used_new_fields_in_expr(else_expr, non_escaping_news, used);
         }
-        Expr::Call { callee, args, .. } => {
+        Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } => {
             collect_used_new_fields_in_expr(callee, non_escaping_news, used);
             for arg in args {
                 collect_used_new_fields_in_expr(arg, non_escaping_news, used);
@@ -455,7 +466,7 @@ fn collect_used_new_fields_in_expr(
                 collect_used_new_fields_in_expr(arg, non_escaping_news, used);
             }
         }
-        Expr::IndexGet { object, index, .. } => {
+        Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
             collect_used_new_fields_in_expr(object, non_escaping_news, used);
             collect_used_new_fields_in_expr(index, non_escaping_news, used);
         }
@@ -499,11 +510,13 @@ fn collect_used_new_fields_in_expr(
             }
         }
         Expr::New { args, .. }
-        | Expr::SuperCall(args)
+        | Expr::SuperCall(args, _)
         | Expr::StaticMethodCall { args, .. }
         | Expr::SuperMethodCall { args, .. }
         | Expr::MathMin(args)
-        | Expr::MathMax(args) => {
+        | Expr::MathMax(args)
+        | Expr::PathJoin(args)
+        | Expr::PathWin32Join(args) => {
             for arg in args {
                 collect_used_new_fields_in_expr(arg, non_escaping_news, used);
             }
@@ -537,6 +550,7 @@ fn collect_used_new_fields_in_expr(
             key,
             receiver,
             args,
+            ..
         } => {
             collect_used_new_fields_in_expr(home, non_escaping_news, used);
             collect_used_new_fields_in_expr(key, non_escaping_news, used);

@@ -172,9 +172,13 @@ pub(crate) fn try_lower_proven_setter(
     value: &Expr,
     offset: u32,
 ) -> Result<Option<String>> {
-    let Some((fn_name, nullable)) =
-        super::wpfacts_access::proven_accessor_fn(ctx, object, property, offset, true)
-    else {
+    let Some((fn_name, nullable)) = super::wpfacts_access::proven_accessor_fn(
+        ctx,
+        object,
+        property,
+        offset,
+        crate::codegen::AccessorKind::Set,
+    ) else {
         return Ok(None);
     };
     let strict = ctx.is_strict_fn;
@@ -239,7 +243,7 @@ fn emit_nullish_store_test(
     super::wpfacts_access::note_tested(ctx, object);
 }
 
-fn lower_runtime_property_set_by_name(
+pub(crate) fn lower_runtime_property_set_by_name(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     property: &str,
@@ -350,10 +354,18 @@ fn lower_static_key_store(
             // value's lowering, which is arbitrary user code: a collection that
             // moved it, or a shape change it made, is already visible here.
             let obj_box = vals[0].clone();
-            let run = plan.take().and_then(|plan| {
-                let bits = ctx.block().bitcast_double_to_i64(&obj_box);
-                super::layout_read::family_run_arm(ctx, plan, &bits, property)
-            });
+            let run = match plan.take() {
+                Some(plan) => {
+                    let bits = ctx.block().bitcast_double_to_i64(&obj_box);
+                    super::layout_read::family_run_arm(ctx, plan, &bits, property)
+                }
+                // An ordinary function constructor's store.
+                None if matches!(object, Expr::This) => {
+                    let bits = ctx.block().bitcast_double_to_i64(&obj_box);
+                    crate::layout_desc::function_families::run_arm(ctx, &bits, property, value)
+                }
+                None => None,
+            };
             let key_idx = ctx.strings.intern(property);
             let key_handle_global = format!("@{}", ctx.strings.entry(key_idx).handle_global);
             let obj_bits = ctx.block().bitcast_double_to_i64(&obj_box);
@@ -494,6 +506,28 @@ pub(crate) fn emit_nullish_write_guard(
     ctx.current_block = ok_idx;
 }
 
+/// A key a constructor defines with attributes (`FamilyKey::Defined`) on the
+/// receiver's class is no slot store's: a non-writable one's `[[Set]]` fails,
+/// which only the by-name `[[Set]]` sees.
+pub(crate) fn attributed_class_key(ctx: &FnCtx<'_>, object: &Expr, property: &str) -> bool {
+    let shape_class = || {
+        ctx.ptr_shape_store_fact(object)
+            .map(|f| f.class_name.clone())
+    };
+    receiver_class_name(ctx, object)
+        .or_else(shape_class)
+        .is_some_and(|class| class_key_attributed(ctx, &class, property))
+}
+
+/// Does `class`'s family hold `property` as a key its constructor defines
+/// with attributes?
+pub(crate) fn class_key_attributed(ctx: &FnCtx<'_>, class: &str, property: &str) -> bool {
+    ctx.class_ids
+        .get(class)
+        .and_then(|id| ctx.program_layouts.families.get(id))
+        .is_some_and(|f| f.keys.iter().any(|(k, _)| k == property && k.attrs() != 0))
+}
+
 /// Lower an `Expr::PropertySet`.
 ///
 /// `assignment_strict` is the assignment's own `Throw` flag (ES2024 SS6.2.5.7
@@ -511,12 +545,24 @@ pub(crate) fn emit_nullish_write_guard(
 /// modes (`lower_put_value_property_set_by_name`). The strict tail used to be an
 /// own-property store that skipped the prototype walk; see the helper.
 pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, assignment_strict: bool) -> Result<String> {
+    // A compound's GetValue is its `UpdateGet` site while the store lowers
+    // (`Expr::compound_get`); any other read stays the `Get` site.
+    let outer = std::mem::replace(
+        &mut ctx.compound_get,
+        expr.compound_get().map(|g| g as *const Expr),
+    );
+    let lowered = lower_paired(ctx, expr, assignment_strict);
+    ctx.compound_get = outer;
+    lowered
+}
+
+fn lower_paired(ctx: &mut FnCtx<'_>, expr: &Expr, assignment_strict: bool) -> Result<String> {
     // I32 at rest (PR C): a store of a key some class keeps in an I32 lane.
     if let Some(value) = super::rest_fields::try_lower_set(ctx, expr, assignment_strict)? {
         return Ok(value);
     }
     if let Expr::PropertySet { object, value, .. } = expr {
-        // Value records' check mode (DESIGN-p4l4 §10.1): a store into a copy.
+        // Value records' check mode: a store into a copy.
         super::record_witness::store_into_copy(ctx, object)?;
         return super::write_barrier::with_static_child(ctx, object, value, |ctx| {
             lower_store(ctx, expr, assignment_strict)
@@ -536,43 +582,37 @@ fn lower_store(ctx: &mut FnCtx<'_>, expr: &Expr, assignment_strict: bool) -> Res
             byte_offset,
             ..
         } => {
+            if attributed_class_key(ctx, object, property) {
+                return lower_runtime_property_set_by_name(
+                    ctx,
+                    object,
+                    property,
+                    value,
+                    assignment_strict,
+                );
+            }
             // ACCBUILD2 P4: a compound `o.k op= v` (13.15.3) whose PutValue
             // the facts prove calls one setter: the base is the HIR's temp,
             // evaluated once; GetValue is the value's read of the same key on
             // it, at the site's offset (a proven getter is called directly,
             // else the read is the ordinary one); then the setter, once.
-            if *byte_offset != 0 {
-                if let Expr::Binary { op, left, right } = value.as_ref() {
-                    if let Expr::PropertyGet {
-                        object: read_object,
-                        property: read_property,
-                        byte_offset: 0,
-                        byte_end,
-                    } = left.as_ref()
+            if let Expr::Binary { left, .. } = value.as_ref() {
+                if let Expr::PropertyGet {
+                    object: read_object,
+                    property: read_property,
+                    byte_offset: read_offset,
+                    ..
+                } = left.as_ref()
+                {
+                    if read_property == property
+                        && read_offset == byte_offset
+                        && matches!((object.as_ref(), read_object.as_ref()),
+                            (Expr::LocalGet(a), Expr::LocalGet(b)) if a == b)
                     {
-                        if read_property == property
-                            && matches!((object.as_ref(), read_object.as_ref()),
-                                (Expr::LocalGet(a), Expr::LocalGet(b)) if a == b)
+                        if let Some(v) =
+                            try_lower_proven_setter(ctx, object, property, value, *byte_offset)?
                         {
-                            let value = Expr::Binary {
-                                op: *op,
-                                left: Box::new(Expr::PropertyGet {
-                                    object: read_object.clone(),
-                                    property: read_property.clone(),
-                                    byte_offset: *byte_offset,
-                                    byte_end: *byte_end,
-                                }),
-                                right: right.clone(),
-                            };
-                            if let Some(v) = try_lower_proven_setter(
-                                ctx,
-                                object,
-                                property,
-                                &value,
-                                *byte_offset,
-                            )? {
-                                return Ok(v);
-                            }
+                            return Ok(v);
                         }
                     }
                 }

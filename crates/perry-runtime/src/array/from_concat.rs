@@ -105,7 +105,7 @@ fn array_from_family_not_pristine(value: f64) -> bool {
 /// small integers, #6454). #13486: `Array.from` must GetMethod these through
 /// the wrapper's prototype chain instead of reinterpreting the primitive's
 /// raw bits as a heap address.
-fn boxed_primitive_source(value: f64, bits: u64) -> bool {
+pub(crate) fn boxed_primitive_source(value: f64, bits: u64) -> bool {
     let jsv = JSValue::from_bits(bits);
     if unsafe { crate::symbol::js_is_symbol(value) } != 0 {
         return true;
@@ -121,7 +121,7 @@ fn boxed_primitive_source(value: f64, bits: u64) -> bool {
     (jsv.is_number()) && crate::object::class_ref_id(value).is_none()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_from_value(boxed: f64) -> *mut ArrayHeader {
     let bits = boxed.to_bits();
     if bits == TAG_UNDEFINED {
@@ -234,7 +234,7 @@ static KEEP_ARRAY_FROM_VALUE: extern "C" fn(f64) -> *mut ArrayHeader = js_array_
 ///
 /// All three arguments are raw NaN-boxed f64 values. `this_arg` may be
 /// `undefined` (no binding).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_from_mapped(
     src_boxed: f64,
     map_fn: f64,
@@ -279,7 +279,7 @@ fn resolve_callable(map_fn: f64) -> *const ClosureHeader {
 ///
 /// `args_ptr` points at `count` raw NaN-boxed f64 argument values (alloca buffer
 /// built by codegen / passed straight from the dynamic dispatcher).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_concat_variadic(
     recv: *const ArrayHeader,
     args_ptr: *const f64,
@@ -374,7 +374,8 @@ unsafe fn concat_with_species(
     } else {
         scope.root_nanbox_f64_slice(std::slice::from_raw_parts(args_ptr, count as usize))
     };
-    let recv_value = f64::from_bits(JSValue::pointer(recv_handle.get_raw_const_ptr::<u8>()).bits());
+    let recv_value =
+        recv_handle.with_const_ptr::<u8, _>(|recv| f64::from_bits(JSValue::pointer(recv).bits()));
     let (result_box, species_was_default) =
         crate::array::species::array_species_create_with_capacity(recv_value, 0, cap_hint);
     let result_handle = scope.root_nanbox_f64(result_box);
@@ -384,30 +385,31 @@ unsafe fn concat_with_species(
         js_array_alloc(cap_hint)
     };
     let staging_handle = scope.root_raw_mut_ptr(staging);
-    let grown = append_spread_array(
-        staging_handle.get_raw_mut_ptr::<ArrayHeader>(),
-        recv_handle.get_raw_const_ptr::<ArrayHeader>(),
-    );
+    let grown = staging_handle.with_mut_ptr::<ArrayHeader, _>(|staging| {
+        recv_handle.with_const_ptr::<ArrayHeader, _>(|recv| append_spread_array(staging, recv))
+    });
     staging_handle.set_raw_mut_ptr(grown);
     for handle in &arg_handles {
-        let grown = append_concat_arg(
-            staging_handle.get_raw_mut_ptr::<ArrayHeader>(),
-            handle.get_nanbox_f64(),
-        );
+        let grown = staging_handle.with_mut_ptr::<ArrayHeader, _>(|staging| {
+            append_concat_arg(staging, handle.get_nanbox_f64())
+        });
         staging_handle.set_raw_mut_ptr(grown);
     }
     if species_was_default {
-        return staging_handle.get_raw_mut_ptr::<ArrayHeader>();
+        return staging_handle.with_mut_ptr::<ArrayHeader, _>(|staging| staging);
     }
-    let len = (*staging_handle.get_raw_mut_ptr::<ArrayHeader>()).length as usize;
+    let len = staging_handle.with_mut_ptr::<ArrayHeader, _>(|staging| (*staging).length) as usize;
     let value_handle = scope.root_nanbox_f64(f64::from_bits(crate::value::TAG_UNDEFINED));
     for i in 0..len {
-        let staging = staging_handle.get_raw_mut_ptr::<ArrayHeader>();
-        if i >= (*staging).capacity as usize {
+        // The element is read out before species_result_define can run user code.
+        let Some(v) = staging_handle.with_mut_ptr::<ArrayHeader, _>(|staging| {
+            (i < (*staging).capacity as usize).then(|| {
+                *(crate::array::array_elements_ptr(staging as *const ArrayHeader) as *const f64)
+                    .add(i)
+            })
+        }) else {
             break; // past the backing store: holes
-        }
-        let elems = crate::array::array_elements_ptr(staging as *const ArrayHeader) as *const f64;
-        let v = *elems.add(i);
+        };
         if v.to_bits() == crate::value::TAG_HOLE {
             continue;
         }
@@ -629,6 +631,28 @@ pub(super) fn finish_length(result: &RuntimeHandle<'_>, len: usize, array_result
 }
 
 #[cold]
+/// `CreateDataPropertyOrThrow(A, index, value)` on the `Array.fromAsync`
+/// result `Construct(C)` built. Even an array result takes the descriptor
+/// path: `C` may hand back a non-extensible array, whose plain store would
+/// drop the value without failing.
+pub(crate) fn define_constructed_index(result: f64, index: usize, value: f64) -> f64 {
+    let scope = RuntimeHandleScope::new();
+    let result = scope.root_nanbox_f64(result);
+    if !define_index(&result, index, value, false) {
+        throw_cannot_define_property(index);
+    }
+    result.get_nanbox_f64()
+}
+
+/// `Set(A, "length", len, true)` closing the `Array.fromAsync` result
+/// `Construct(C)` built, through the throwing `OrdinarySet` even for an
+/// array result: its `length` may be non-writable.
+pub(crate) fn finish_constructed_length(result: f64, len: usize) -> f64 {
+    let scope = RuntimeHandleScope::new();
+    let result = scope.root_nanbox_f64(result);
+    finish_length(&result, len, false)
+}
+
 fn throw_cannot_define_property(index: usize) -> ! {
     let msg = format!("Cannot define property {}, object is not extensible", index);
     let msg_str = crate::string::js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
@@ -650,9 +674,18 @@ fn call_map_fn(mapfn: f64, this_arg: f64, value: f64, index: usize) -> f64 {
 }
 
 /// `ToLength(? Get(arrayLike, "length"))` for the array-like branch.
-fn array_like_length(items: f64) -> usize {
+pub(crate) fn array_like_length(items: f64) -> usize {
+    // usize can't represent 2^53 - 1 on 32-bit targets (arm64_32 watchOS,
+    // wasm32), so it saturates to usize::MAX there.
+    let n = array_like_length_f64(items);
+    usize::try_from(n as u64).unwrap_or(usize::MAX)
+}
+
+/// [`array_like_length`] before the `usize` conversion, for a caller that
+/// must compare it against a limit above `u32::MAX`.
+pub(crate) fn array_like_length_f64(items: f64) -> f64 {
     if crate::value::js_nanbox_get_pointer(items) == 0 {
-        return 0;
+        return 0.0;
     }
     // The key allocation can collect: derive the receiver address after it.
     let scope = RuntimeHandleScope::new();
@@ -665,16 +698,9 @@ fn array_like_length(items: f64) -> usize {
     );
     let n = crate::builtins::js_number_coerce(length_val);
     if n.is_nan() || n <= 0.0 {
-        return 0;
+        return 0.0;
     }
-    let n = n.floor();
-    let max = (1u64 << 53) as f64 - 1.0;
-    if n > max {
-        // 2^53 - 1 (JS max safe integer). usize can't represent this on 32-bit
-        // targets (arm64_32 watchOS, wasm32), so saturate to usize::MAX there.
-        return usize::try_from((1u64 << 53) - 1).unwrap_or(usize::MAX);
-    }
-    n as usize
+    n.floor().min((1u64 << 53) as f64 - 1.0)
 }
 
 enum IterSourceKind {

@@ -1,4 +1,4 @@
-//! The whole-program representation of locals (representation RFC §10,
+//! The whole-program representation of locals (`internals/representation.md`,
 //! phase P1): a `let` the facts cover takes the facts' representation
 //! (`ElisionFacts::local_reps`, wpfacts `BindingFacts::rep`), and codegen
 //! does not choose one for it.
@@ -13,10 +13,10 @@
 //! `PERRY_WP_REP_P1=0` restores the collectors' decision everywhere (their
 //! value proof; the per-body profitability refusal of #7128 is gone, P5).
 //!
-//! Phase P3 (§10.5): a Number is a canonical double, its one encoding. No
+//! Phase P3 (`internals/representation.md` §5): a Number is a canonical double, its one encoding. No
 //! reader tests for another.
 //!
-//! Phase P2 (§10.4), first slice: a parameter is a local like any other, so
+//! Phase P2 (`internals/representation.md` §4), first slice: a parameter is a local like any other, so
 //! one the facts give `I32` takes the canonical-i32 slot at entry
 //! (`bind_params`). Its arguments are already a plain double there, and the I32 interval is
 //! exact, so the slot's value is one `fptosi`. The calling convention does
@@ -81,7 +81,7 @@ pub(crate) fn direct_number_calls() -> bool {
 pub(crate) fn number_call(
     ctx: &crate::expr::FnCtx<'_>,
     callee: &perry_hir::Expr,
-    call_offset: u32,
+    call_offset: Option<u32>,
 ) -> bool {
     let Some(byte_offset) = claimed_call(ctx, callee, call_offset) else {
         return false;
@@ -99,17 +99,17 @@ pub(crate) fn number_call(
 fn claimed_call(
     ctx: &crate::expr::FnCtx<'_>,
     callee: &perry_hir::Expr,
-    call_offset: u32,
+    call_offset: Option<u32>,
 ) -> Option<u32> {
     let byte_offset = match callee {
         perry_hir::Expr::PropertyGet { byte_offset, .. } => *byte_offset,
-        _ if direct_number_calls() => call_offset,
+        _ if direct_number_calls() => call_offset?,
         _ => return None,
     };
+    // offset 0: a call codegen builds after facts (class_field_push.rs:128,
+    // call_spread.rs:316) names no site.
     let usable = typed_params()
         && !ctx.wpfacts_off
-        && !ctx.wpfacts.interp_guard
-        && byte_offset != 0
         && ctx.wpfacts.number_calls.contains(&byte_offset);
     usable.then_some(byte_offset)
 }

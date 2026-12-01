@@ -254,6 +254,7 @@ mod tests {
 
     fn param(name: &str, rest: bool) -> Param {
         Param {
+            byte_offset: 0,
             id: 1,
             name: name.to_string(),
             ty: Type::Any,
@@ -284,6 +285,8 @@ mod tests {
         (
             func_id,
             Expr::Closure {
+                type_params: Vec::new(),
+                byte_offset: 0,
                 func_id,
                 params,
                 return_type: Type::Any,
@@ -292,6 +295,7 @@ mod tests {
                 mutable_captures: Vec::new(),
                 captures_this: false,
                 captures_new_target: false,
+                construct_only: false,
                 enclosing_class: None,
                 is_arrow,
                 is_async: false,

@@ -140,9 +140,9 @@ pub(crate) fn numeric_index_has_integer_array_index_proof(ctx: &FnCtx<'_>, index
     match index {
         Expr::Integer(i) => (0..=i32::MAX as i64).contains(i),
         Expr::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= i32::MAX as f64,
-        Expr::Binary { op, left, right } if matches!(op, BinaryOp::BitAnd) => {
-            bitand_has_nonnegative_i32_mask(left, right)
-        }
+        Expr::Binary {
+            op, left, right, ..
+        } if matches!(op, BinaryOp::BitAnd) => bitand_has_nonnegative_i32_mask(left, right),
         Expr::LocalGet(id) => {
             (ctx.integer_locals.contains(id)
                 || matches!(ctx.local_slot_reps.get(id), Some(super::SlotRep::I32)))
@@ -241,14 +241,7 @@ fn runtime_key_may_expose_typed_array_backing_buffer(index: &Expr) -> bool {
 }
 
 fn is_async_dispose_symbol_index(index: &Expr) -> bool {
-    let Expr::SymbolFor(symbol_name) = index else {
-        return false;
-    };
-    match symbol_name.as_ref() {
-        Expr::String(name) => name == "@@__perry_wk_asyncDispose",
-        Expr::WtfString(name) => name.as_slice() == b"@@__perry_wk_asyncDispose",
-        _ => false,
-    }
+    matches!(index, Expr::WellKnownSymbol("asyncDispose"))
 }
 
 /// True when `object` evaluates to a constructor function object or flagged
@@ -714,7 +707,8 @@ pub(crate) fn lower_unknown_local_index_get_for_number_context(
     ctx: &mut FnCtx<'_>,
     expr: &Expr,
 ) -> Result<Option<String>> {
-    let Expr::IndexGet { object, index, .. } = expr else {
+    let (Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. }) = expr
+    else {
         return Ok(None);
     };
     if let Some(floor) = super::rest_elems::read_floor(ctx, expr) {
@@ -775,7 +769,7 @@ pub(crate) fn lower_unknown_local_index_get_for_number_context(
     // read — leave it to `lower`'s dedicated routes.
     let index_is_static_string_or_symbol = matches!(
         index.as_ref(),
-        Expr::String(_) | Expr::WtfString(_) | Expr::SymbolFor(_)
+        Expr::String(_) | Expr::WtfString(_) | Expr::SymbolFor(_) | Expr::WellKnownSymbol(_)
     ) || is_string_expr(ctx, index)
         || super::compare::is_proven_symbol_expr(ctx, index);
     if index_is_static_string_or_symbol {
@@ -894,6 +888,13 @@ fn lower_bounded_array_index_get_checked(
     // sort/precise-*). A null `ArrayHeader.named` proves there is none.
     let has_named = crate::expr::array_proto_guard::emit_array_has_named_layout(blk, &arr_handle);
     let needs_slow = blk.or(I1, &needs_slow, &has_named);
+    // The loop bounds the key by the length only: a holey Array's length may
+    // pass its store (`new Array(k)` past the dense bound, #15608).
+    let header_ptr = blk.inttoptr(I64, &arr_handle);
+    let capacity_ptr = blk.gep(I8, &header_ptr, &[(I64, "4")]);
+    let capacity = blk.load(I32, &capacity_ptr);
+    let past_store = blk.icmp_uge(I32, idx_i32, &capacity);
+    let needs_slow = blk.or(I1, &needs_slow, &past_store);
     ctx.block().cond_br(&needs_slow, &lazy_label, &fast_label);
 
     ctx.current_block = lazy_idx;
@@ -1002,6 +1003,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 object: None,
                 method,
                 args,
+                ..
             } = index.as_ref()
             {
                 if module == "__perry_runtime" && method == "arrayRecordIndex" {
@@ -1445,7 +1447,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // keys keep their dedicated interned-handle / symbol routes below.
             let index_is_static_string_or_symbol = matches!(
                 index.as_ref(),
-                Expr::String(_) | Expr::WtfString(_) | Expr::SymbolFor(_)
+                Expr::String(_)
+                    | Expr::WtfString(_)
+                    | Expr::SymbolFor(_)
+                    | Expr::WellKnownSymbol(_)
             ) || is_string_expr(ctx, index)
                 || super::compare::is_proven_symbol_expr(ctx, index);
             // #7854 recovered a receiver's declared array type for a LOCAL
@@ -2073,8 +2078,7 @@ fn lower_for_in_key(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<String>> 
         object,
         index,
         element_offset: 0,
-        byte_offset: 0,
-        byte_end: 0,
+        ..
     } = expr
     else {
         return Ok(None);

@@ -75,7 +75,6 @@ pub(super) fn ir_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -126,13 +125,17 @@ fn emit(m: &Module) -> String {
 /// AHEAD of that const's own declaration.
 fn hoisted_writer(fn_local: u32, target: u32) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id: fn_local,
         name: "t".to_string(),
         ty: Type::Any,
         mutable: false,
         init: Some(Expr::Closure {
+            type_params: Vec::new(),
+            byte_offset: 0,
             func_id: 1,
             params: vec![Param {
+                byte_offset: 0,
                 id: 40,
                 name: "a".to_string(),
                 ty: Type::Any,
@@ -150,6 +153,7 @@ fn hoisted_writer(fn_local: u32, target: u32) -> Stmt {
             mutable_captures: vec![target],
             captures_this: false,
             captures_new_target: false,
+            construct_only: false,
             enclosing_class: None,
             is_arrow: false,
             is_async: false,
@@ -174,6 +178,7 @@ fn module_with_hoisted_block_fn(prealloc: bool) -> Module {
     }
     init.push(hoisted_writer(0, 1));
     init.push(Stmt::Let {
+        byte_offset: 0,
         id: 1,
         name: "events".to_string(),
         ty: Type::Any,
@@ -290,6 +295,7 @@ fn a_function_local_prealloc_still_gets_its_box() {
         Stmt::PreallocateBoxes(vec![11]),
         hoisted_writer(10, 11),
         Stmt::Let {
+            byte_offset: 0,
             id: 11,
             name: "events".to_string(),
             ty: Type::Any,
@@ -307,6 +313,8 @@ fn a_function_local_prealloc_still_gets_its_box() {
     m.init = vec![Stmt::Expr(Expr::Call {
         byte_end: 0,
         callee: Box::new(Expr::Closure {
+            type_params: Vec::new(),
+            byte_offset: 0,
             func_id: 2,
             params: Vec::new(),
             return_type: Type::Any,
@@ -315,6 +323,7 @@ fn a_function_local_prealloc_still_gets_its_box() {
             mutable_captures: Vec::new(),
             captures_this: false,
             captures_new_target: false,
+            construct_only: false,
             enclosing_class: None,
             is_arrow: true,
             is_async: false,

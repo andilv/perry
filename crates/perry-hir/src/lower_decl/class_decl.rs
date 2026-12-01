@@ -364,6 +364,11 @@ pub fn lower_class_decl(
     ctx.current_class = Some(name.clone());
     let old_class_scope_depth = ctx.current_class_scope_depth.replace(ctx.scope_depth);
     let old_inner_name = ctx.current_class_inner_name.take();
+    let enclosing_len = ctx.push_enclosing_class_inner_name(
+        old_inner_name.as_ref(),
+        old_class.as_ref(),
+        old_class_scope_depth,
+    );
     // The inner (const) binding visible in the body is the source ident.
     ctx.current_class_inner_name = Some(class_decl.ident.sym.to_string());
     let old_is_derived = ctx.current_class_is_derived;
@@ -1092,6 +1097,7 @@ pub fn lower_class_decl(
                                 is_static: false,
                                 kind: ClassComputedMemberKind::Method,
                                 source_order: member_index,
+                                names_declaration: false,
                             });
                             continue;
                         }
@@ -1215,6 +1221,7 @@ pub fn lower_class_decl(
                     .count();
                 let synthetic_name = format!("__perry_static_init_{}", block_idx);
                 static_methods.push(Function {
+                    byte_offset: block.span.lo.0,
                     id: ctx.fresh_func(),
                     name: synthetic_name,
                     type_params: Vec::new(),
@@ -1226,6 +1233,7 @@ pub fn lower_class_decl(
                     is_strict: true,
                     was_plain_async: false,
                     was_unrolled: false,
+                    construct_only: false,
                     is_exported: false,
                     captures: Vec::new(),
                     decorators: Vec::new(),
@@ -1273,6 +1281,7 @@ pub fn lower_class_decl(
                                 crate::ClassFieldOrigin::Definition
                             };
                             param_prop_fields.push(ClassField {
+                                byte_offset: ts_prop.span.lo.0,
                                 origin,
                                 name: param_name,
                                 key_expr: None,
@@ -1396,6 +1405,9 @@ pub fn lower_class_decl(
                 && !method_names.contains(&fname)
             {
                 fields.push(ClassField {
+                    // No source member: a constructor store reserves it, and
+                    // that store carries its own position.
+                    byte_offset: 0,
                     origin: crate::ClassFieldOrigin::ConstructorStore,
                     name: fname,
                     key_expr: None,
@@ -1485,6 +1497,7 @@ pub fn lower_class_decl(
     ctx.current_class = old_class;
     ctx.current_class_scope_depth = old_class_scope_depth;
     ctx.current_class_inner_name = old_inner_name;
+    ctx.enclosing_class_inner_names.truncate(enclosing_len);
     ctx.current_class_is_derived = old_is_derived;
     ctx.pop_private_scope();
     // Issue #562: restore the prior super-ident slot.
@@ -1497,6 +1510,7 @@ pub fn lower_class_decl(
     synthesize_class_captures(
         ctx,
         &name,
+        class_decl.class.span.lo.0,
         capture_parent_name.as_deref(),
         extends.is_some()
             || extends_name.is_some()

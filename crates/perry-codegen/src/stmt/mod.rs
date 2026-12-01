@@ -446,7 +446,7 @@ fn lower_return_expr(ctx: &mut FnCtx<'_>, expr: &perry_hir::Expr) -> Result<Stri
 pub(crate) fn lower_stmt(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
     // A receiver run is straight-line code; it never enters or
     // leaves a branch, a loop or a handler.
-    let straight = matches!(stmt, Stmt::Expr(_) | Stmt::Let { .. } | Stmt::Return(_));
+    let straight = matches!(stmt, Stmt::Expr(_) | Stmt::Let { .. } | Stmt::Return(_, _));
     if !straight {
         crate::expr::layout_read::end_run(ctx);
     }
@@ -476,6 +476,7 @@ fn end_family_run(ctx: &mut FnCtx<'_>) {
     if let Some(body) = ctx.inline_ctor_return.last_mut() {
         body.family_run = None;
     }
+    ctx.fn_ctor_run = None;
 }
 
 fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
@@ -514,6 +515,7 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
                         return lower_if(
                             ctx,
                             &perry_hir::Expr::Compare {
+                                byte_offset: 0, /*HPOS*/
                                 op: perry_hir::CompareOp::Eq,
                                 left: Box::new(args[0].clone()),
                                 right: Box::new(perry_hir::Expr::Bool(false)),
@@ -549,7 +551,7 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
             Ok(())
         }
 
-        Stmt::Return(Some(e)) => {
+        Stmt::Return(Some(e), _) => {
             // Inside an inlined constructor body, an explicit `return <value>`
             // applies spec return-override semantics and yields the `new`
             // expression's value — it must NOT emit a function-level `ret`
@@ -571,7 +573,7 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
                 ctx.block().br(&target.after_label);
                 return Ok(());
             }
-            // DESIGN-p4l4 VR-3b: a record `$sig` returns its result lanes.
+            // VR-3b: a record `$sig` returns its result lanes.
             if let Some(r) = ctx.sig_record_return {
                 return crate::codegen::record_sig::lower_return(ctx, r, Some(e));
             }
@@ -615,7 +617,7 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
             ctx.block().ret(DOUBLE, &final_v);
             Ok(())
         }
-        Stmt::Return(None) => {
+        Stmt::Return(None, _) => {
             // Inside an inlined constructor body, a bare `return;` keeps the
             // implicit `this` and jumps to the shared after-block — never a
             // function-level `ret`. Leaving the result slot untouched is what
@@ -630,7 +632,7 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
                 ctx.block().br(&target.after_label);
                 return Ok(());
             }
-            // DESIGN-p4l4 VR-3b: `return;` of a record `$sig` is the absent
+            // VR-3b: `return;` of a record `$sig` is the absent
             // record.
             if let Some(r) = ctx.sig_record_return {
                 return crate::codegen::record_sig::lower_return(ctx, r, None);
@@ -865,6 +867,7 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
         Stmt::Switch {
             discriminant,
             cases,
+            ..
         } => lower_switch(ctx, discriminant, cases),
 
         // Labeled statement: set the pending label so the next loop
@@ -995,8 +998,9 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
             body,
             catch,
             finally,
+            byte_offset,
             ..
-        } => lower_try(ctx, body, catch.as_ref(), finally.as_deref()),
+        } => lower_try(ctx, body, catch.as_ref(), finally.as_deref(), *byte_offset),
 
         // Issue #569: pre-allocate slot+box for hoisted FnDecl ids and any
         // function-body let/const captured by a hoisted closure. Each id
@@ -1203,7 +1207,7 @@ fn stmt_variant_name(s: &Stmt) -> &'static str {
     match s {
         Stmt::Expr(_) => "Expr",
         Stmt::Let { .. } => "Let",
-        Stmt::Return(_) => "Return",
+        Stmt::Return(_, _) => "Return",
         Stmt::If { .. } => "If",
         Stmt::While { .. } => "While",
         Stmt::DoWhile { .. } => "DoWhile",
@@ -1225,7 +1229,6 @@ fn stmt_variant_name(s: &Stmt) -> &'static str {
 // Silence the unused-import lint if lower_expr is not directly used here
 // (it is used via the `use` above, but rustc's dead-code checker can be
 // strict about helpers that only get called transitively).
-#[allow(dead_code)]
 fn _keep_anyhow_in_scope() -> anyhow::Error {
     anyhow!("")
 }

@@ -242,22 +242,26 @@ fn define_internal_field(
     let value = scope.root_nanbox_f64(value);
     // SAFETY: both are rooted; each call re-reads them from the handles.
     unsafe {
-        crate::object::object_ops::ensure_key_in_keys_array_with_entry(
-            obj.get_raw_mut_ptr::<ObjectHeader>(),
-            key.get_raw_const_ptr::<crate::StringHeader>(),
-            entry,
-        );
+        obj.with_mut_ptr::<ObjectHeader, _>(|obj| {
+            key.with_const_ptr::<crate::StringHeader, _>(|key| {
+                crate::object::object_ops::ensure_key_in_keys_array_with_entry(obj, key, entry)
+            })
+        });
         // The key carries non-default attributes from its definition: the
         // holder publishes the descriptor fact (`OBJ_FLAG_HAS_DESCRIPTORS`)
         // like every other attribute install.
-        crate::object::descriptor_state::note_attrs_born_with_keys(
-            obj.get_raw_mut_ptr::<ObjectHeader>() as usize,
-        );
-        crate::object::object_ops::define_property_force_store_value(
-            obj.get_raw_mut_ptr::<ObjectHeader>(),
-            key.get_raw_const_ptr::<crate::StringHeader>(),
-            value.get_nanbox_f64(),
-        );
+        obj.with_mut_ptr::<ObjectHeader, _>(|obj| {
+            crate::object::descriptor_state::note_attrs_born_with_keys(obj as usize)
+        });
+        obj.with_mut_ptr::<ObjectHeader, _>(|obj| {
+            key.with_const_ptr::<crate::StringHeader, _>(|key| {
+                crate::object::object_ops::define_property_force_store_value(
+                    obj,
+                    key,
+                    value.get_nanbox_f64(),
+                )
+            })
+        });
     }
 }
 
@@ -423,7 +427,12 @@ pub(super) fn flush_pending_readable_chunks(stream: f64) {
     let chunk = scope.root_nanbox_f64(f64::from_bits(TAG_UNDEFINED));
     while readable_is_flowing(s.get_nanbox_f64()) && !stream_destroyed(s.get_nanbox_f64()) {
         if crate::array::js_array_length(pending()) == 0 {
-            if super::read_in_flight(s.get_nanbox_f64()) || !has_hook(s.get_nanbox_f64()) {
+            // node's `read()` never calls `_read` after EOF: an ended stream
+            // does not even look its hook up.
+            if super::read_in_flight(s.get_nanbox_f64())
+                || stream_hidden_ended(s.get_nanbox_f64())
+                || !has_hook(s.get_nanbox_f64())
+            {
                 break;
             }
             super::read_ahead(s.get_nanbox_f64(), 0.0);
@@ -432,7 +441,10 @@ pub(super) fn flush_pending_readable_chunks(stream: f64) {
             }
             continue;
         }
-        if !super::read_in_flight(s.get_nanbox_f64()) && has_hook(s.get_nanbox_f64()) {
+        if !super::read_in_flight(s.get_nanbox_f64())
+            && !stream_hidden_ended(s.get_nanbox_f64())
+            && has_hook(s.get_nanbox_f64())
+        {
             let head = crate::array::js_array_get_f64(pending(), 0);
             super::read_ahead(
                 s.get_nanbox_f64(),
@@ -492,9 +504,10 @@ pub(super) fn schedule_readable_resume(stream: f64) {
         hidden_readable_resume_scheduled_key(),
         f64::from_bits(TAG_TRUE),
     );
-    let closure = js_closure_alloc(crate::fn_info!(ns_readable_resume_microtask, 0), 1);
+    // node's `resume()`: `process.nextTick(resume_, stream, state)`.
+    let closure = js_closure_alloc(crate::fn_info!(ns_readable_resume_tick, 0), 1);
     js_closure_set_capture_ptr(closure, 0, stream.to_bits() as i64);
-    crate::builtins::js_queue_microtask(closure as i64);
+    crate::builtins::js_queue_next_tick(closure as i64);
 }
 
 pub(super) fn pause_readable_stream(stream: f64) -> f64 {
@@ -1007,6 +1020,13 @@ pub(super) fn stream_hidden_ended(value: f64) -> bool {
     get_hidden_value(value, hidden_ended_key()).is_some_and(|v| crate::value::js_is_truthy(v) != 0)
 }
 
+/// node's `_writableState.ending`: `end()` was called on the writable side.
+/// A Duplex keeps it apart from the readable side's `ended`
+/// ([`stream_hidden_ended`]); the two sides end independently.
+pub(super) fn writable_side_ended(stream: f64) -> bool {
+    has_truthy_hidden(stream, Slot::WritableEnded)
+}
+
 pub(super) fn readable_aborted_value(stream: f64) -> f64 {
     if get_hidden_value(stream, hidden_readable_flag_key()).is_none() {
         return f64::from_bits(TAG_FALSE);
@@ -1390,7 +1410,7 @@ pub(super) fn invoke_construct_callback(
         std::ptr::null(),
         crate::closure::JsThis::from_f64(stream.get_nanbox_f64()),
         event.get_nanbox_f64(),
-        box_pointer(ready.get_raw_mut_ptr::<ClosureHeader>().cast()),
+        ready.with_mut_ptr::<ClosureHeader, _>(|r| box_pointer(r.cast())),
     );
     let tick = js_closure_alloc(crate::fn_info!(construct_tick, 0), 1);
     js_closure_set_capture_f64(tick, 0, stream.get_nanbox_f64());
@@ -1495,20 +1515,21 @@ fn invoke_read_once_inner(stream: f64, emit_default_error: bool) {
         return;
     }
 
-    let Some(read) = resolve_read_callback(stream) else {
-        if emit_default_error {
-            maybe_emit_default_read_error(stream);
-        }
-        return;
-    };
     // node's `read()`: no `_read` while one is in flight (cleared by its
-    // `push()`), after EOF, or once destroyed.
+    // `push()`), after EOF, or once destroyed. It is not looked up then
+    // either, so a stream with none raises no not-implemented error.
     if get_hidden_value(stream, hidden_read_invoked_key()).is_some()
         || stream_hidden_ended(stream)
         || stream_destroyed(stream)
     {
         return;
     }
+    let Some(read) = resolve_read_callback(stream) else {
+        if emit_default_error {
+            maybe_emit_default_read_error(stream);
+        }
+        return;
+    };
     let scope = crate::gc::RuntimeHandleScope::new();
     let stream = scope.root_nanbox_f64(stream);
     let read = scope.root_nanbox_f64(read);
@@ -1605,7 +1626,7 @@ pub(super) fn uint8array_byte_chunks(raw: usize) -> f64 {
         let grown = out.with_mut_ptr(|arr| crate::array::js_array_push_f64(arr, byte as f64));
         out.set_raw_mut_ptr(grown);
     }
-    box_pointer(out.get_raw_const_ptr())
+    out.with_const_ptr(box_pointer)
 }
 
 fn typed_uint8array_byte_chunks(raw: usize) -> Option<f64> {

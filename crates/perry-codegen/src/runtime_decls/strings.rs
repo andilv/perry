@@ -488,6 +488,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_fs_read_file_sync", I64, &[DOUBLE]);
     module.declare_function("js_fs_read_file_dispatch", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_fs_open_as_blob", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_fs_open_as_blob_sync", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_fs_promises_read_file", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function(
         "js_fs_promises_write_file",
@@ -643,7 +644,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // and prints as `<Buffer xx xx ...>`.
     module.declare_function("js_fs_read_file_binary", I64, &[DOUBLE]);
     module.declare_function("js_number_coerce", DOUBLE, &[DOUBLE]);
-    module.declare_function("js_math_to_number", DOUBLE, &[DOUBLE]);
+    module.declare_function("js_number_from_value", DOUBLE, &[DOUBLE]);
     module.declare_function("js_set_add", I64, &[I64, DOUBLE]);
     module.declare_function("js_set_add_string", I64, &[I64, I64]);
     module.declare_function("js_set_add_number", I64, &[I64, DOUBLE]);
@@ -787,7 +788,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
         module.declare_function("perry_verify_facts_call", PTR, &[DOUBLE, I64, I64, I64]);
         module.declare_function("perry_verify_facts_call_miss", I32, &[PTR, I64, I64]);
         module.declare_function("perry_verify_facts_miss", I32, &[DOUBLE, I64, I64]);
-        // Value records (DESIGN-p4l4 B7): the birth claim and the identity
+        // Value records (B7): the birth claim and the identity
         // witness of a compiled comparison.
         module.declare_function(
             "perry_verify_facts_record_claim",
@@ -1064,7 +1065,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_v8_gc_profiler_report", DOUBLE, &[]);
     // node:v8 Serializer/Deserializer classes (#3680) + lifecycle/diagnostic (#3679).
     module.declare_function("js_v8_serializer_new", DOUBLE, &[DOUBLE]);
-    module.declare_function("js_v8_deserializer_new", DOUBLE, &[DOUBLE]);
+    module.declare_function("js_v8_deserializer_new", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_v8_noop_undefined", DOUBLE, &[]);
     module.declare_function("js_v8_is_building_snapshot", DOUBLE, &[]);
     module.declare_function("js_v8_namespace", DOUBLE, &[PTR, I64]);
@@ -1693,6 +1694,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_class_env_set", VOID, &[DOUBLE, I32, I32, DOUBLE]);
     module.declare_function("js_class_env_stamp", DOUBLE, &[DOUBLE, I32, DOUBLE]);
     module.declare_function("js_class_env_current", DOUBLE, &[DOUBLE, I32]);
+    module.declare_function("js_class_direct_method_owner", DOUBLE, &[DOUBLE, I32]);
     module.declare_function(
         "js_class_capture_value_for_receiver",
         DOUBLE,
@@ -1913,8 +1915,6 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_object_values_value", I64, &[DOUBLE]);
     module.declare_function("js_object_entries", I64, &[I64]);
     module.declare_function("js_object_entries_value", I64, &[DOUBLE]);
-    module.declare_function("js_path_join", I64, &[I64, I64]);
-    module.declare_function("js_path_win32_join", I64, &[I64, I64]);
     // path.win32 sub-namespace (issue #1162)
     module.declare_function("js_path_win32_dirname", I64, &[I64]);
     module.declare_function("js_path_win32_basename", I64, &[I64]);
@@ -1947,8 +1947,8 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // rooted across the second's materialisation. See
     // perry-runtime/src/path/value_args.rs.
     module.declare_function("js_path_arg_header", I64, &[DOUBLE]);
-    module.declare_function("js_path_join_value", I64, &[DOUBLE, DOUBLE]);
-    module.declare_function("js_path_win32_join_value", I64, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_path_join_values", I64, &[PTR, I32]);
+    module.declare_function("js_path_win32_join_values", I64, &[PTR, I32]);
     module.declare_function("js_path_resolve_join_value", I64, &[DOUBLE, DOUBLE]);
     module.declare_function("js_path_win32_resolve_join_value", I64, &[DOUBLE, DOUBLE]);
     module.declare_function("js_path_basename_ext_value", I64, &[DOUBLE, DOUBLE]);

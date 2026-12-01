@@ -640,6 +640,7 @@ mod tests {
                     "byte_local_owner",
                     vec![
                         Stmt::Let {
+                            byte_offset: 0,
                             id: 1,
                             name: "bytes".into(),
                             ty: Type::Named("Uint32Array".into()),
@@ -650,6 +651,7 @@ mod tests {
                             }),
                         },
                         Stmt::Let {
+                            byte_offset: 0,
                             id: 2,
                             name: "alias".into(),
                             ty: Type::Named("Uint32Array".into()),
@@ -711,10 +713,12 @@ mod tests {
         crate::temp_root_coverage::under_both_lowerings(|mode| {
             let mut module = Module::new("buffer_param_owner.ts");
             module.functions.push(Function {
+                byte_offset: 0,
                 id: 10,
                 name: "read".into(),
                 type_params: vec![],
                 params: vec![Param {
+                    byte_offset: 0,
                     id: 1,
                     name: "view".into(),
                     ty: Type::Named("Buffer".into()),
@@ -732,18 +736,21 @@ mod tests {
                         type_args: vec![],
                         byte_offset: 0,
                     }),
-                    Stmt::Return(Some(Expr::Call {
-                        byte_end: 0,
-                        callee: Box::new(Expr::PropertyGet {
+                    Stmt::Return(
+                        Some(Expr::Call {
                             byte_end: 0,
-                            object: Box::new(Expr::LocalGet(1)),
-                            property: "readInt32BE".into(),
+                            callee: Box::new(Expr::PropertyGet {
+                                byte_end: 0,
+                                object: Box::new(Expr::LocalGet(1)),
+                                property: "readInt32BE".into(),
+                                byte_offset: 0,
+                            }),
+                            args: vec![Expr::Integer(0)],
+                            type_args: vec![],
                             byte_offset: 0,
                         }),
-                        args: vec![Expr::Integer(0)],
-                        type_args: vec![],
-                        byte_offset: 0,
-                    })),
+                        0,
+                    ),
                 ],
                 is_async: false,
                 is_generator: false,
@@ -753,6 +760,7 @@ mod tests {
                 decorators: vec![],
                 was_plain_async: false,
                 was_unrolled: false,
+                construct_only: false,
             });
             // A loop indexed read registers the proof before any call. A
             // numeric intrinsic alone deliberately keeps per-access resolution.
@@ -844,10 +852,12 @@ mod tests {
         use perry_hir::{Function, Module, Param};
         let mut module = Module::new("byte_proof_dirty.ts");
         module.functions.push(Function {
+            byte_offset: 0,
             id: 10,
             name: "read".into(),
             type_params: vec![],
             params: vec![Param {
+                byte_offset: 0,
                 id: 1,
                 name: "view".into(),
                 ty: Type::Named("Buffer".into()),
@@ -865,18 +875,21 @@ mod tests {
                     type_args: vec![],
                     byte_offset: 0,
                 }),
-                Stmt::Return(Some(Expr::Call {
-                    byte_end: 0,
-                    callee: Box::new(Expr::PropertyGet {
+                Stmt::Return(
+                    Some(Expr::Call {
                         byte_end: 0,
-                        object: Box::new(Expr::LocalGet(1)),
-                        property: "readInt32BE".into(),
+                        callee: Box::new(Expr::PropertyGet {
+                            byte_end: 0,
+                            object: Box::new(Expr::LocalGet(1)),
+                            property: "readInt32BE".into(),
+                            byte_offset: 0,
+                        }),
+                        args: vec![Expr::Integer(0)],
+                        type_args: vec![],
                         byte_offset: 0,
                     }),
-                    args: vec![Expr::Integer(0)],
-                    type_args: vec![],
-                    byte_offset: 0,
-                })),
+                    0,
+                ),
             ],
             is_async: false,
             is_generator: false,
@@ -886,6 +899,7 @@ mod tests {
             decorators: vec![],
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         });
         add_indexed_loop_read(&mut module.functions[0]);
         let ir = String::from_utf8(

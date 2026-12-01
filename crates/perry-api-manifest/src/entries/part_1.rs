@@ -219,25 +219,8 @@ pub(crate) const API_MANIFEST_PART_1: &[ApiEntry] = &[
     method("inspector/promises", "post", true, Some("Session")),
     method("inspector/promises", "on", true, Some("Session")),
     method("inspector/promises", "once", true, Some("Session")),
-    // The global `WebSocket` client (perry-ext-ws), under the internal
-    // `__websocket__` key HIR tags it with — no JS import surface, like
-    // `__disposable__`. npm `ws` compiles from source; its `WebSocketServer`
-    // surface and module constants left with the native binding.
-    internal_method_sig(
-        "__websocket__",
-        "WebSocket",
-        false,
-        None,
-        &[p_str("p0")],
-        TypeSpec::Any,
-    ),
-    method("__websocket__", "on", true, None),
-    method("__websocket__", "send", true, None),
-    method("__websocket__", "close", true, None),
-    method("__websocket__", "ping", true, None),
-    method("__websocket__", "pong", true, None),
-    method("__websocket__", "terminate", true, None),
-    method("__websocket__", "readyState", true, None),
+    // The upgrade-path `Client` (perry-ext-ws), under the internal
+    // `__websocket__` key HIR tags it with: no JS import surface.
     // Issue #577 Phase 4 — Client-class methods for the upgrade-path wsId.
     method("__websocket__", "on", true, Some("Client")),
     method("__websocket__", "addListener", true, Some("Client")),
@@ -960,6 +943,24 @@ pub(crate) const API_MANIFEST_PART_1: &[ApiEntry] = &[
         ],
         TypeSpec::Any,
     ),
+    method_sig(
+        "bcrypt",
+        "hashSync",
+        false,
+        None,
+        &[p_str("password"), p_any("saltOrRounds")],
+        TypeSpec::String,
+    ),
+    method_sig(
+        "bcrypt",
+        "compareSync",
+        false,
+        None,
+        &[p_str("plaintext"), p_str("hash")],
+        TypeSpec::Bool,
+    ),
+    method_sig("bcrypt", "genSalt", false, None, &[BCRYPT_ROUNDS], TypeSpec::Any),
+    method_sig("bcrypt", "genSaltSync", false, None, &[BCRYPT_ROUNDS], TypeSpec::String),
     // #5731 — `perry` embedded-asset API for standalone executables.
     // `readEmbedded(path)` returns the bytes of an asset baked in via
     // `perry compile --embed`; `embeddedFiles` / `isStandaloneExecutable`

@@ -403,18 +403,18 @@ jobs:
         run: python3 -m unittest tests.tooling.parity.test_parity_runner
 
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal --component rustfmt --component clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
       - uses: ./.github/actions/setup-llvm22
         if: ${{ !cancelled() }}
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
+          key: lint
+          save: "true"
           # PRs read from cache; only main writes new entries.
           # Avoids cache thrash from short-lived branches.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # #10986: native Windows builds run in sweep/full tiers, so PRs had no
       # required signal for cfg(windows) type errors. Bare cargo check on a
@@ -444,8 +444,8 @@ jobs:
       - name: Type-check Windows runtime and stdlib
         if: ${{ !cancelled() }}
         env:
-          # Keep cross-target objects out of lint's shared Linux Rust cache.
-          CARGO_TARGET_DIR: /tmp/perry-windows-typecheck
+          # Inside target/ so lint's cache family keeps the Windows dependencies.
+          CARGO_TARGET_DIR: target/windows-typecheck
         run: |
           rustup target add x86_64-pc-windows-msvc
           export PATH="$LLVM_SYS_221_PREFIX/bin:$PATH"
@@ -1308,13 +1308,13 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: check
+          save: "true"
 
       - name: Lean dependency boundaries and helper compatibility
         if: ${{ !cancelled() }}
@@ -1388,14 +1388,13 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal --component clippy
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal --component clippy
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          # Restores check's warm cache; check is the job that saves it.
-          shared-key: "${{ runner.os }}-perry"
-          save-if: false
+          # Restores the lint family; lint saves it.
+          key: lint
       - name: Clippy (product)
         if: ${{ !cancelled() }}
         run: cargo clippy -p perry --bins
@@ -1443,10 +1442,6 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTFLAGS: -D warnings
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "false"
-      SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      SCCACHE_CACHE_SIZE: "12G"
       CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository (inline git)
@@ -1472,24 +1467,13 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - name: Install sccache
-        uses: ./.github/actions/perry/mozilla-actions/sccache-action # v0.0.11
-
-      - name: Restore sccache objects
-        uses: ./.github/actions/perry/actions/cache/restore # v6
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-${{ github.job }}-${{ github.run_id }}
-          restore-keys: |
-            sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: warnings
+          save: "true"
 
       - name: rustc warnings (product)
         if: ${{ !cancelled() }}
@@ -1505,22 +1489,6 @@ jobs:
             cargo_args+=(--exclude "$package")
           done
           cargo check "${cargo_args[@]}"
-
-      # Cache generations include rust-toolchain.toml so a toolchain change
-      # does not restore a multi-gigabyte sccache snapshot that rustc cannot
-      # reuse. sccache SAVE is main-line only (restore above is unconditional). PR
-      # runs used to write a fresh ~0.5-1.3 GB tarball per job per push --
-      # ~200 GB/day into a 10 GB repo cache budget -- which evicted every
-      # useful entry (including rust-cache's) within the hour. Now only sweep /
-      # nightly / release runs write, and PRs restore the newest main-line blob
-      # via the restore-keys prefix, i.e. a cache built from the tip they
-      # branched from.
-      - name: Save sccache objects (main-line runs only)
-        if: always() && github.event_name != 'pull_request'
-        uses: ./.github/actions/perry/actions/cache/save # v6
-        with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-${{ github.job }}-${{ github.run_id }}
 
   # ---------------------------------------------------------------------------
   # Rust unit tests (266+ tests across all crates)
@@ -1849,10 +1817,6 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.plan).cargo_test_perry.shards }}
     env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "false"
-      SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      SCCACHE_CACHE_SIZE: "12G"
       CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository (inline git)
@@ -1878,27 +1842,14 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - name: Install sccache
-        uses: ./.github/actions/perry/mozilla-actions/sccache-action # v0.0.11
-
-      # Every shard starts from the same most-recent compiler-object cache.
-      # Shards deliberately do not save eight near-duplicate 12G archives:
-      # cargo-test remains the single main-line writer for this shared prefix.
-      - name: Restore sccache objects
-        uses: ./.github/actions/perry/actions/cache/restore # v6
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-${{ github.job }}-${{ github.run_id }}-${{ matrix.shard }}
-          restore-keys: |
-            sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: false
+          # Its `cargo build-perry --release` step is the gap-suite-build build;
+          # the test-profile shards compile on top of that.
+          key: gap-suite-build
 
       - name: Evict stale auto-opt archives (#5892)
         run: |
@@ -2021,10 +1972,6 @@ jobs:
     # seconds each, and the common case selects no suite and exits in ~20-30s.
     timeout-minutes: 360
     env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "false"
-      SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      SCCACHE_CACHE_SIZE: "12G"
       CARGO_INCREMENTAL: "0"
     steps:
       # Nothing here pushes back to the repo, and the job compiles third-party
@@ -2111,32 +2058,6 @@ jobs:
         run: rustup toolchain install nightly-2026-08-20 --profile minimal
       - uses: ./.github/actions/setup-llvm22
         if: steps.scope.outputs.rust_work == 'true'
-
-      - name: Install sccache
-        if: steps.scope.outputs.rust_work == 'true'
-        uses: ./.github/actions/perry/mozilla-actions/sccache-action # v0.0.11
-
-      - name: Restore sccache objects
-        if: steps.scope.outputs.rust_work == 'true'
-        uses: ./.github/actions/perry/actions/cache/restore # v6
-        with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-${{ github.job }}-${{ github.run_id }}
-          restore-keys: |
-            sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        if: steps.scope.outputs.rust_work == 'true'
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # Same reasoning as cargo-test: a rust-cache-restored auto-opt archive dir
-      # keys only on perry-runtime's source hash and would link stale ext
-      # archives into the binaries these suites compile (#5892).
-      - name: Evict stale auto-opt archives (#5892)
-        if: steps.scope.outputs.rust_work == 'true'
-        run: rm -rf target/perry-auto-* target/debug/libperry_ext_*.a 2>/dev/null || true
 
       - name: Install the pinned integration-test Node oracle
         uses: ./.github/actions/perry/actions/setup-node # v7
@@ -2259,20 +2180,6 @@ jobs:
           done <<< "$EXCLUSIONS"
           exit "$status"
 
-      # sccache SAVE is main-line only (restore above is unconditional). PR
-      # runs used to write a fresh ~0.5-1.3 GB tarball per job per push --
-      # ~200 GB/day into a 10 GB repo cache budget -- which evicted every
-      # useful entry (including rust-cache's) within the hour. Now only sweep /
-      # nightly / release runs write, and PRs restore the newest main-line blob
-      # via the restore-keys prefix, i.e. a cache built from the tip they
-      # branched from.
-      - name: Save sccache objects (main-line runs only)
-        if: always() && github.event_name != 'pull_request'
-        uses: ./.github/actions/perry/actions/cache/save # v6
-        with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-${{ github.job }}-${{ github.run_id }}
-
   # ---------------------------------------------------------------------------
   # Windows build gate
   #
@@ -2347,18 +2254,13 @@ jobs:
           python benchmarks/gc_ratchet/gc_ratchet.py validate --scope structural
 
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
       - name: Setup Node.js
         uses: ./.github/actions/perry/actions/setup-node # v7
         with:
           node-version-file: .node-version
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # dev (see Cargo.toml [profile.dev]) trades peak optimization
       # for build speed. The package set covers the compiler binary (link
@@ -2369,6 +2271,25 @@ jobs:
       - name: Build compiler + runtime + Windows UI crates (dev)
         shell: bash
         run: |
+          set -euo pipefail
+          # Match the release build: Git Bash's stripped Perl lacks modules
+          # required by vendored OpenSSL. Use an installed complete Perl.
+          OPENSSL_SRC_PERL=
+          while IFS= read -r perl_exe; do
+            perl_exe=${perl_exe%$'\r'}
+            [ -n "$perl_exe" ] || continue
+            if "$(cygpath -u "$perl_exe")" -MIPC::Cmd -MPod::Usage -MLocale::Maketext::Simple -e1 2>/dev/null; then
+              OPENSSL_SRC_PERL=$perl_exe
+              break
+            fi
+          done < <(where.exe perl 2>/dev/null; echo 'C:\Strawberry\perl\bin\perl.exe')
+          if [ -z "$OPENSSL_SRC_PERL" ]; then
+            echo "::error::no complete Windows Perl for vendored OpenSSL Configure"
+            exit 1
+          fi
+          export OPENSSL_SRC_PERL
+          echo "OPENSSL_SRC_PERL=$OPENSSL_SRC_PERL"
+          printf 'OPENSSL_SRC_PERL=%s\n' "$OPENSSL_SRC_PERL" >> "$GITHUB_ENV"
           cargo build-perry --profile dev -p perry-ui-windows -p perry-ui-windows-winui
           scripts/gc_call_effects/sidecars.sh target/debug
 
@@ -2484,7 +2405,7 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
       - name: Set up ARM64 MSVC environment
@@ -2506,11 +2427,6 @@ jobs:
             throw "MSVC linker missing: $linker"
           }
           "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-${{ runner.arch }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build ARM64 compiler and static libraries (dev)
         shell: bash
@@ -2621,12 +2537,8 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: false
       - name: Install clang
         run: |
           # Third-party sources we never install from can fail `apt-get update`,
@@ -2743,12 +2655,12 @@ jobs:
       # The remaining GC stress arms are aggregate-only. Repeating them in
       # every matrix shard would add cost without increasing their coverage.
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: false
+          key: gc-stress
+          save: "true"
       - name: Install clang
         run: |
           # Third-party sources we never install from can fail `apt-get update`,
@@ -2819,21 +2731,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      RUSTC_WRAPPER: sccache
-      # sccache on a LOCAL DISK cache, persisted as a single tarball via
-      # actions/cache (see the "Cache sccache objects" step) — NOT the GitHub
-      # Actions cache backend (SCCACHE_GHA_ENABLED). The GHA backend stores one
-      # cache object per compilation unit; GitHub's cache service throttled /
-      # LRU-evicted the thousands of tiny entries, so a full build wrote ~3.3k
-      # objects (≈35 min of write time) yet the next run got ~0% Rust hits
-      # (measured: 3 hits / 3209 misses, 613 write errors) — i.e. every run
-      # recompiled the dependency graph cold. A single tarball'd disk cache
-      # restores in one step and gives real cross-run hit rates. Note
-      # SCCACHE_CACHE_SIZE is honoured by the disk backend (it was a silent
-      # no-op under the GHA backend, which is why the old "2G" never mattered).
-      SCCACHE_GHA_ENABLED: "false"
-      SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      SCCACHE_CACHE_SIZE: "12G"
       CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository (inline git)
@@ -2859,30 +2756,8 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-
-      - name: Install sccache
-        uses: ./.github/actions/perry/mozilla-actions/sccache-action # v0.0.11
-
-      # Persist the sccache disk cache across runs. The github.job +
-      # github.run_id key makes every run (including PRs) save its own fresh
-      # entry — distinct per job so the three sccache jobs don't collide on
-      # save — while the shared prefix restore-keys pull the most recent prior
-      # cache from ANY of them. The object cache therefore warms continuously
-      # and cross-pollinates instead of starting cold each run.
-      - name: Restore sccache objects
-        uses: ./.github/actions/perry/actions/cache/restore # v6
-        with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-${{ github.job }}-${{ github.run_id }}
-          restore-keys: |
-            sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install clang
         run: |
@@ -3045,20 +2920,6 @@ jobs:
           name: compiler-output-regression
           path: target/compiler-output-regression/
 
-      # sccache SAVE is main-line only (restore above is unconditional). PR
-      # runs used to write a fresh ~0.5-1.3 GB tarball per job per push --
-      # ~200 GB/day into a 10 GB repo cache budget -- which evicted every
-      # useful entry (including rust-cache's) within the hour. Now only sweep /
-      # nightly / release runs write, and PRs restore the newest main-line blob
-      # via the restore-keys prefix, i.e. a cache built from the tip they
-      # branched from.
-      - name: Save sccache objects (main-line runs only)
-        if: always() && github.event_name != 'pull_request'
-        uses: ./.github/actions/perry/actions/cache/save # v6
-        with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-${{ github.job }}-${{ github.run_id }}
-
   # ---------------------------------------------------------------------------
   # Representation-selection promotion census (#7106)
   #
@@ -3107,10 +2968,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "false"
-      SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      SCCACHE_CACHE_SIZE: "12G"
       CARGO_INCREMENTAL: "0"
       # The census only needs codegen (`--no-link`), never a linked binary, so
       # it cannot be fooled by a stale libperry_runtime.a. Auto-optimize is off
@@ -3140,24 +2997,8 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-
-      - name: Install sccache
-        uses: ./.github/actions/perry/mozilla-actions/sccache-action # v0.0.11
-
-      - name: Restore sccache objects
-        uses: ./.github/actions/perry/actions/cache/restore # v6
-        with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-${{ github.job }}-${{ github.run_id }}
-          restore-keys: |
-            sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Verdict logic first, cheaply: if the census can't tell a regression
       # from a pass, the compile-based run below is not worth the minutes.
@@ -3271,20 +3112,6 @@ jobs:
           name: repsel-census
           path: target/repsel-census/
 
-      # sccache SAVE is main-line only (restore above is unconditional). PR
-      # runs used to write a fresh ~0.5-1.3 GB tarball per job per push --
-      # ~200 GB/day into a 10 GB repo cache budget -- which evicted every
-      # useful entry (including rust-cache's) within the hour. Now only sweep /
-      # nightly / release runs write, and PRs restore the newest main-line blob
-      # via the restore-keys prefix, i.e. a cache built from the tip they
-      # branched from.
-      - name: Save sccache objects (main-line runs only)
-        if: always() && github.event_name != 'pull_request'
-        uses: ./.github/actions/perry/actions/cache/save # v6
-        with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-${{ github.job }}-${{ github.run_id }}
-
   # ---------------------------------------------------------------------------
   # Native ABI evidence packet
   #
@@ -3303,10 +3130,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "false"
-      SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      SCCACHE_CACHE_SIZE: "12G"
       CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository (inline git)
@@ -3332,24 +3155,8 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-
-      - name: Install sccache
-        uses: ./.github/actions/perry/mozilla-actions/sccache-action # v0.0.11
-
-      - name: Restore sccache objects
-        uses: ./.github/actions/perry/actions/cache/restore # v6
-        with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-native-abi-evidence-${{ github.run_id }}
-          restore-keys: |
-            sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install clang
         run: |
@@ -3384,20 +3191,6 @@ jobs:
         with:
           name: native-abi-evidence-packet
           path: target/native-abi-evidence-packet/
-
-      # sccache SAVE is main-line only (restore above is unconditional). PR
-      # runs used to write a fresh ~0.5-1.3 GB tarball per job per push --
-      # ~200 GB/day into a 10 GB repo cache budget -- which evicted every
-      # useful entry (including rust-cache's) within the hour. Now only sweep /
-      # nightly / release runs write, and PRs restore the newest main-line blob
-      # via the restore-keys prefix, i.e. a cache built from the tip they
-      # branched from.
-      - name: Save sccache objects (main-line runs only)
-        if: always() && github.event_name != 'pull_request'
-        uses: ./.github/actions/perry/actions/cache/save # v6
-        with:
-          path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-perry-${{ hashFiles('rust-toolchain.toml') }}-native-abi-evidence-${{ github.run_id }}
 
   # ---------------------------------------------------------------------------
   # gap-suite (was `conformance-smoke`): the gap suite, sharded, in fast mode
@@ -3436,13 +3229,13 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: gap-suite-build
+          save: "true"
 
       - name: Build compiler + runtime archives (fast mode, shared across shards)
         # Release profile, codegen-units=1: the parity harness's own build
@@ -3500,18 +3293,18 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry-instr"
+          key: gap-suite-build-instr
+          save: "true"
           # The instrumented graph builds in target-instr; sidecars.sh builds
           # the gc-effects analyzer in target/ when the cache lacks it.
           workspaces: |
             . -> target
             . -> target-instr
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the instrumented runtime archives
         run: scripts/build_instr_runtime.sh
@@ -3576,13 +3369,9 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup Node.js
         uses: ./.github/actions/perry/actions/setup-node # v7
@@ -3707,12 +3496,11 @@ jobs:
       # With lint failed there is no shared build to download, so build here.
       - name: Install Rust toolchain
         if: needs.lint.result == 'failure'
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
+      - uses: ./.github/actions/perry-rust-cache
         if: needs.lint.result == 'failure'
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: false
+          key: gap-suite-build
       - name: Build runtime archives
         if: needs.lint.result == 'failure'
         run: |
@@ -3783,12 +3571,12 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-gc-effects-${{ matrix.target }}"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: gc-effects-${{ matrix.target }}
+          save: "true"
       - name: Install cargo-xwin
         if: matrix.target == 'windows-x86_64'
         run: |
@@ -3891,14 +3679,13 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Install Rust toolchain
         if: steps.scope.outputs.selectors != ''
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
         if: steps.scope.outputs.selectors != ''
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         if: steps.scope.outputs.selectors != ''
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: false
+          key: gap-suite-build
       - name: Setup Node.js
         if: steps.scope.outputs.selectors != ''
         uses: ./.github/actions/perry/actions/setup-node # v7
@@ -3979,12 +3766,11 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h / | tail -1
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: gap-suite-build
       - name: Setup Node.js
         uses: ./.github/actions/perry/actions/setup-node # v7
         with:
@@ -4066,7 +3852,7 @@ jobs:
           fi
       # perry asks rustc for its sysroot when it links; nothing is compiled.
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
       - name: Setup Node.js
         uses: ./.github/actions/perry/actions/setup-node # v7
@@ -4208,13 +3994,12 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: gap-suite-build
 
       - name: Build compiler
         # #8224: `--release` with no `-p` builds default-members only and
@@ -4599,13 +4384,12 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: gap-suite-build
 
       - name: Run perry-codegen-arkts unit tests
         run: cargo test -p perry-codegen-arkts --release --lib
@@ -4681,13 +4465,12 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: gap-suite-build
 
       - name: Setup Node.js
         uses: ./.github/actions/perry/actions/setup-node # v7
@@ -4784,13 +4567,12 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: gap-suite-build
 
       - name: Setup Node.js
         uses: ./.github/actions/perry/actions/setup-node # v7
@@ -4860,13 +4642,12 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: gap-suite-build
 
       - name: Setup Node.js
         uses: ./.github/actions/perry/actions/setup-node # v7
@@ -5043,7 +4824,7 @@ jobs:
           echo "Disk free: ${BEFORE} -> ${AFTER}"
 
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
 
       - name: Set up MSVC environment (Windows)
@@ -5155,11 +4936,6 @@ jobs:
       - name: Install Android Rust target (macOS + Ubuntu)
         if: matrix.os == 'macos-15' || matrix.os == 'ubuntu-24.04'
         run: rustup target add aarch64-linux-android
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build compiler + UI backend + harness
         # The database/mail examples route through async wrapper staticlibs.
@@ -5277,13 +5053,8 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-
-      - uses: ./.github/actions/perry/Swatinem/rust-cache # v2
-        with:
-          shared-key: "${{ runner.os }}-perry"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install linker retention diagnostics (ELF)
         if: runner.os == 'Linux'
@@ -5426,12 +5197,12 @@ jobs:
           git config http.https://github.com/.extraheader "$auth_header"
         fi
     - name: Install Rust toolchain with the WASI targets
-      run: rustup toolchain install nightly-2026-10-04 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
+      run: rustup toolchain install nightly-2026-11-15 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
     - uses: ./.github/actions/setup-llvm22
-    - uses: ./.github/actions/perry/Swatinem/rust-cache
+    - uses: ./.github/actions/perry-rust-cache
       with:
-        shared-key: Linux-wasi-native
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        key: wasi-native
+        save: "true"
     - name: WASI native EH toolchain and codegen regression
       run: cargo test --locked --profile perry-dev -p perry-codegen --lib --features target-wasi wasm_eh -- --test-threads=1
     - name: Link-argument and flavour unit tests (feature-enabled)
@@ -5481,12 +5252,12 @@ jobs:
           git config http.https://github.com/.extraheader "$auth_header"
         fi
     - name: Install Rust toolchain with the WASI targets
-      run: rustup toolchain install nightly-2026-10-04 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
+      run: rustup toolchain install nightly-2026-11-15 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
     - uses: ./.github/actions/setup-llvm22
-    - uses: ./.github/actions/perry/Swatinem/rust-cache
+    - uses: ./.github/actions/perry-rust-cache
       with:
-        shared-key: Linux-wasi-component-units
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        key: wasi-component-units
+        save: "true"
     - name: Component-model unit tests
       run: ./scripts/component_unit_tests.sh
 
@@ -5526,12 +5297,12 @@ jobs:
           git config http.https://github.com/.extraheader "$auth_header"
         fi
     - name: Install Rust toolchain with the WASI targets
-      run: rustup toolchain install nightly-2026-10-04 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
+      run: rustup toolchain install nightly-2026-11-15 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
     - uses: ./.github/actions/setup-llvm22
-    - uses: ./.github/actions/perry/Swatinem/rust-cache
+    - uses: ./.github/actions/perry-rust-cache
       with:
-        shared-key: Linux-wasi-codegen
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        key: wasi-execution
+        save: "true"
     - name: Install pinned Node oracle for WASI compatibility tests
       uses: ./.github/actions/perry/actions/setup-node
       with:
@@ -5610,12 +5381,12 @@ jobs:
           git config http.https://github.com/.extraheader "$auth_header"
         fi
     - name: Install Rust toolchain with the WASI targets
-      run: rustup toolchain install nightly-2026-10-04 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
+      run: rustup toolchain install nightly-2026-11-15 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
     - uses: ./.github/actions/setup-llvm22
-    - uses: ./.github/actions/perry/Swatinem/rust-cache
+    - uses: ./.github/actions/perry-rust-cache
       with:
-        shared-key: Linux-wasi-p1
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        key: wasi-execution-p1
+        save: "true"
     - name: Install pinned Node oracle for WASI compatibility tests
       uses: ./.github/actions/perry/actions/setup-node
       with:
@@ -5706,12 +5477,12 @@ jobs:
           git config http.https://github.com/.extraheader "$auth_header"
         fi
     - name: Install Rust toolchain with the WASI targets
-      run: rustup toolchain install nightly-2026-10-04 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
+      run: rustup toolchain install nightly-2026-11-15 --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
     - uses: ./.github/actions/setup-llvm22
-    - uses: ./.github/actions/perry/Swatinem/rust-cache
+    - uses: ./.github/actions/perry-rust-cache
       with:
-        shared-key: Linux-wasi-components
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        key: wasi-components
+        save: "true"
     - name: Install pinned Node oracle for WASI compatibility tests
       uses: ./.github/actions/perry/actions/setup-node
       with:
@@ -5848,12 +5619,8 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal --component llvm-tools-preview
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal --component llvm-tools-preview
       - uses: ./.github/actions/setup-llvm22
-      - uses: ./.github/actions/perry/Swatinem/rust-cache
-        with:
-          shared-key: ${{ runner.os }}-perry-coverage
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-llvm-cov
         uses: ./.github/actions/perry/taiki-e/install-action
         with:
@@ -5977,11 +5744,12 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-      - uses: ./.github/actions/perry/Swatinem/rust-cache
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: security-audit
+          key: security-audit
+          save: "true"
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: Run cargo audit
@@ -6195,11 +5963,11 @@ jobs:
             git config http.https://github.com/.extraheader "$auth_header"
           fi
       - name: Install Rust toolchain
-        run: rustup toolchain install nightly-2026-10-04 --profile minimal
+        run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - uses: ./.github/actions/setup-llvm22
-      - uses: ./.github/actions/perry/Swatinem/rust-cache
+      - uses: ./.github/actions/perry-rust-cache
         with:
-          shared-key: security-audit
+          key: security-audit
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: Run cargo audit
@@ -6716,7 +6484,7 @@ jobs:
       - name: Install pinned Rust and guest target
         run: |
           set -euo pipefail
-          rustup toolchain install nightly-2026-10-04 --profile minimal
+          rustup toolchain install nightly-2026-11-15 --profile minimal
           rustup target add wasm32-unknown-unknown wasm32-wasip2
           rustc -vV
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$EXPECTED_HOST_TARGET"
@@ -6728,13 +6496,6 @@ jobs:
       - uses: ./.github/actions/perry/actions/setup-node
         with:
           node-version-file: .node-version
-      - uses: ./.github/actions/perry/Swatinem/rust-cache
-        with:
-          shared-key: wasi-hosts-${{ matrix.target }}
-          cache-on-failure: true
-          workspaces: |
-            . -> target
-            . -> target-instr
       - name: Build matching native host artifacts
         run: |
           set -euo pipefail

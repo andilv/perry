@@ -1,4 +1,4 @@
-//! −0 tolerance, the generator's half (RFC §10.3 as amended, PR D; the
+//! −0 tolerance, the generator's half (`internals/representation.md` §3, PR D; the
 //! solve's half is `crate::zero_sign`).
 //!
 //! A Number node may keep an integer interval while it may hold `-0` only
@@ -80,7 +80,14 @@ impl<'a> Gen<'a> {
         let r = self.m.reason(why);
         for o in operands {
             let v = self.expr_zs(fx, o);
-            self.m.cons(v, Cons::Implicit { reason: r, proto });
+            self.m.cons(
+                v,
+                Cons::Implicit {
+                    reason: r,
+                    proto,
+                    region: self.m.thrown,
+                },
+            );
         }
         let out = self.tmp("primop");
         self.m.add_prim(out, result);

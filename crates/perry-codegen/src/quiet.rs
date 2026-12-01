@@ -47,7 +47,6 @@ pub(crate) fn enabled() -> bool {
 /// The module's quiet-site facts, when they may be read.
 fn facts<'a>(ctx: &'a FnCtx<'_>) -> Option<&'a crate::codegen::ElisionFacts> {
     (!ctx.wpfacts_off
-        && !ctx.wpfacts.interp_guard
         && !crate::expr::typed_feedback_emission_enabled())
     .then_some(&*ctx.wpfacts)
 }
@@ -165,7 +164,7 @@ pub(crate) fn site(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         }
         Expr::Binary { left, right, .. } => primitive(ctx, left) && primitive(ctx, right),
         // Strict equality converts nothing.
-        Expr::Compare { op, left, right } => {
+        Expr::Compare { op, left, right, .. } => {
             matches!(op, CompareOp::Eq | CompareOp::Ne)
                 || primitive(ctx, left) && primitive(ctx, right)
         }

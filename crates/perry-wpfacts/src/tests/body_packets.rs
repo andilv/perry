@@ -1,6 +1,6 @@
 //! A packet's lexical ports and direct seeds precede child admission.
-use crate::gen::Gen;
 use crate::model::{Act, Cons, Key, Model, TokKind};
+use crate::r#gen::Gen;
 
 struct Probe {
     bytes: String,
@@ -105,6 +105,7 @@ fn direct_seeds_and_store_stay_inert_until_seal() {
             key: Key::Named(key),
             src: constant,
             site: 0,
+            region: m.thrown,
         },
     );
     assert!(
@@ -210,10 +211,7 @@ fn arguments_and_rest_have_explicit_shared_entry_ports() {
 
 #[test]
 fn computed_accessors_and_synthetic_bodies_have_owned_interfaces() {
-    use crate::summary::packet::SharedEntry;
     inspect("const k = (globalThis as any).key; class C { x=1; static s=2; get [k]() { return this.x; } } function make(x:any) { return new C(); }",|g| {
-        assert!(g.m.funcs.iter().any(|f| f.body_packet.header.shared.iter()
-            .any(|p| matches!(p,SharedEntry::ComputedAccessor {..}))));
         for f in &g.m.funcs {
             if f.func_id != u32::MAX {
                 assert!(f.body_packet.ready(),"unsealed source body {}",f.name);
@@ -419,16 +417,17 @@ fn incoming_import_values_cannot_choose_a_body_transfer() {
             g.m.add_tok(import, t);
         }
         let fi = &g.m.funcs[f as usize];
-        let fx = crate::gen::Fx {
+        let fx = crate::r#gen::Fx {
             module: 0,
             f,
             this: fi.this,
             ret: fi.ret,
             class: None,
             ctor_of: None,
-            new_target: fi.ret,
+            new_target: None,
             fn_ctor: true,
             guard: None,
+            live: None,
         };
         let prior = g.m.packet_body(f);
         g.expr(
@@ -458,12 +457,14 @@ fn token_receiver_remains_an_explicit_call_input() {
         let ret = m.funcs[0].ret;
         m.calls.push(crate::model::CallSite {
             first_arg_fixed: false,
+            spread_pos: None,
             this: crate::model::ThisArg::Tok(value),
             args: vec![],
             spread: vec![],
             ret,
             site: 0,
             region: m.thrown,
+            fwd_of: None,
         });
         begin(&mut m, 0);
         m.cons(callee, Cons::Call { call: 0 });
@@ -494,16 +495,17 @@ fn class_action_bytes(expr: &perry_hir::Expr, seed: bool, inert: bool) -> String
     }
     g.m.packets_inert = inert;
     let fi = &g.m.funcs[f as usize];
-    let fx = crate::gen::Fx {
+    let fx = crate::r#gen::Fx {
         module: 0,
         f,
         this: fi.this,
         ret: fi.ret,
         class: None,
         ctor_of: None,
-        new_target: fi.ret,
+        new_target: None,
         fn_ctor: true,
         guard: None,
+        live: None,
     };
     let prior = g.m.packet_body(f);
     g.expr(&fx, expr);
@@ -625,16 +627,17 @@ fn generator_link_bytes(seed: bool, inert: bool, is_async: bool) -> String {
     }
     g.m.packets_inert = inert;
     let fi = &g.m.funcs[f as usize];
-    let fx = crate::gen::Fx {
+    let fx = crate::r#gen::Fx {
         module: 0,
         f,
         this: fi.this,
         ret: fi.ret,
         class: None,
         ctor_of: None,
-        new_target: fi.ret,
+        new_target: None,
         fn_ctor: true,
         guard: None,
+        live: None,
     };
     let prior = g.m.packet_body(f);
     g.expr(

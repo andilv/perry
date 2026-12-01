@@ -36,13 +36,45 @@ impl Model {
         }
     }
 
+    /// SPREADOWN: a copy from builtin function value `t` (CopyDataProperties,
+    /// ECMA-262 7.3.25, for a spread 13.2.5.5, a rest 14.3.3.3 and
+    /// `Object.assign` 20.1.2.1) reads `t.[[OwnPropertyKeys]]()` and copies
+    /// the enumerable own keys only. A realm-declared own property of a
+    /// builtin function is not enumerable (ECMA-262 18: unless specified
+    /// otherwise every data property of a built-in object is
+    /// { [[Enumerable]]: false }), so the copy takes the program-owned own
+    /// fields of each value `t` may denote and runs its own accessors; an
+    /// inherited value (Function.prototype's, Object.prototype's) is never
+    /// copied, unlike a [[Get]] of some key (`builtin_field_use`).
+    pub(crate) fn builtin_own_copy(&mut self, t: Tok, dst: NodeId) {
+        if !builtins::builtin_function(self, t) {
+            return;
+        }
+        let e = self.own_copies.entry(t).or_default();
+        if e.contains(&dst) {
+            return;
+        }
+        e.push(dst);
+        for h in self.native_holders(t) {
+            self.native_own_copy_at(t, h, dst);
+        }
+    }
+
+    fn native_own_copy_at(&mut self, origin: Tok, holder: Tok, dst: NodeId) {
+        let key = Key::any();
+        let n = self.key_fields(holder, key);
+        self.edge(n, dst);
+        let act = ChainAct::Load(dst, self.thrown);
+        self.accessor_hit(origin, holder, key, act);
+    }
+
     fn native_field_at(&mut self, origin: Tok, holder: Tok, key: Key, act: ChainAct) {
         if matches!(act, ChainAct::Lookup { .. }) {
             self.accessor_walk(origin, holder, key, act);
             return;
         }
         match act {
-            ChainAct::Load(dst) => {
+            ChainAct::Load(dst, _) => {
                 let n = if self.is_elem_key(key) {
                     self.num_fields(holder)
                 } else {
@@ -64,11 +96,11 @@ impl Model {
                 };
                 self.bind_via(n, call, origin);
             }
-            ChainAct::Store(_) | ChainAct::Lookup { .. } => {}
+            ChainAct::Store(_, _) | ChainAct::Lookup { .. } => {}
         }
         if holder != origin && !self.is_elem_key(key) {
             match act {
-                ChainAct::Load(dst) => {
+                ChainAct::Load(dst, _) => {
                     self.with_b(|m| builtins::native_own_load(m, origin, holder, key, dst));
                 }
                 ChainAct::Call(call) => {
@@ -76,7 +108,7 @@ impl Model {
                     self.with_b(|m| builtins::native_own_load(m, origin, holder, key, value));
                     self.bind_via(value, call, origin);
                 }
-                ChainAct::Store(_) | ChainAct::Lookup { .. } => {}
+                ChainAct::Store(_, _) | ChainAct::Lookup { .. } => {}
             }
         }
         // A function value's inherited fields are observations of the same
@@ -88,15 +120,15 @@ impl Model {
         let owned = matches!(key, Key::Named(a) if builtins::namespace_owns(self, origin, a));
         if !self.unit_mode && holder != origin && !self.is_elem_key(key) && !owned {
             if self.is_proto_key(key) {
-                if let ChainAct::Load(dst) = act {
+                if let ChainAct::Load(dst, _) = act {
                     self.proto_value_at(holder, dst);
                 }
             }
             let cv = self.cv(holder, key);
             match act {
-                ChainAct::Load(dst) => self.edge(cv, dst),
+                ChainAct::Load(dst, _) => self.edge(cv, dst),
                 ChainAct::Call(call) => self.bind_via(cv, call, origin),
-                ChainAct::Store(_) | ChainAct::Lookup { .. } => {}
+                ChainAct::Store(_, _) | ChainAct::Lookup { .. } => {}
             }
         }
         self.accessor_walk(origin, holder, key, act);
@@ -128,12 +160,25 @@ impl Model {
         for (origin, key, act) in uses {
             self.native_field_at(origin, t, key, act);
         }
+        let mut copies = Vec::new();
+        for holder in self.native_holders(t) {
+            for &d in self.own_copies.get(&holder).map_or(&[][..], |v| &v[..]) {
+                self.charge_work(1);
+                copies.push((holder, d));
+            }
+        }
+        for (origin, d) in copies {
+            self.native_own_copy_at(origin, t, d);
+        }
         if self.realm_held {
-            let reason = self.reason(if self.interp_runs {
-                "built-in function object interpreted code may read"
-            } else {
-                "an intrinsic of the realm: unknown code holds the realm"
-            });
+            let reason = match self.hold_reason {
+                Some(r) if !self.interp_runs => r,
+                _ => self.reason(if self.interp_runs {
+                    "built-in function object interpreted code may read"
+                } else {
+                    "an intrinsic of the realm: unknown code holds the realm"
+                }),
+            };
             self.escape(t, reason);
         }
     }
@@ -200,7 +245,19 @@ impl Model {
         }
         // Unknown code can install an own member even when the intrinsic
         // prototype refuses additions. Ordinary reads replay that write.
-        builtins::note_native_write(self, holder, None, "built-in object given to unknown code");
+        // Whole program (owner premise 2026-11-19), unknown code never
+        // writes an intrinsic it reaches through a handed value; program
+        // stores onto it are recorded where they are made, and the field
+        // sink below still hands their values over. Code the analysis does
+        // not see (`foreign_code`) may.
+        if self.foreign_code() {
+            builtins::note_native_write(
+                self,
+                holder,
+                None,
+                "built-in object given to unknown code",
+            );
+        }
         let r = reason
             .unwrap_or_else(|| self.reason("field of a built-in object interpreted code may read"));
         let all = self.all_fields(holder);
@@ -226,7 +283,13 @@ impl Model {
             self.why_hold("hold_realm", u32::MAX, None);
             self.why_realm("hold_realm");
         }
+        if self.restart_on_hold {
+            self.hold_restart = true;
+            self.aborted = true;
+            return;
+        }
         self.realm_held = true;
+        self.hold_reason = Some(reason);
         self.realm_widen_strs();
         let mut hs: Vec<Tok> = self.r1_holders.iter().copied().collect();
         hs.extend((0..self.toks.len() as Tok).filter(|&t| {
@@ -260,7 +323,7 @@ impl Model {
         if t == TOP {
             return;
         }
-        let r = match reason {
+        let r = match reason.or(self.hold_reason) {
             Some(r) => r,
             None => self.reason("an intrinsic of the realm: unknown code holds the realm"),
         };

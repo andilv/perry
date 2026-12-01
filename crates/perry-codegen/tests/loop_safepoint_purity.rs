@@ -74,7 +74,6 @@ fn entry_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -115,6 +114,7 @@ fn entry_opts() -> CompileOptions {
 }
 fn module_with_init(name: &str, init: Vec<Stmt>) -> Module {
     Module {
+        byte_offset: 0,
         name: name.to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -169,8 +169,8 @@ fn module_with_init(name: &str, init: Vec<Stmt>) -> Module {
 /// caches in a `OnceLock`, so this must run before the first codegen call —
 /// every helper that produces IR goes through here.
 fn enable_back_edge_polls() {
-    // Safe on edition 2021, and every test in this binary wants the same value.
-    std::env::set_var("PERRY_GC_MOVING_LOOP_POLLS", "1");
+    // Every test in this binary writes this same value, so racing writers agree.
+    unsafe { std::env::set_var("PERRY_GC_MOVING_LOOP_POLLS", "1") };
 }
 
 fn ir_for(name: &str, init: Vec<Stmt>) -> String {
@@ -209,6 +209,7 @@ const I: u32 = 3;
 
 fn let_stmt(id: u32, name: &str, ty: Type, init: Expr) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty,
@@ -235,6 +236,7 @@ fn counted_loop_only(body: Vec<Stmt>) -> Vec<Stmt> {
     vec![Stmt::For {
         init: Some(Box::new(let_stmt(I, "i", Type::Number, Expr::Number(0.0)))),
         condition: Some(Expr::Compare {
+            byte_offset: 0,
             op: CompareOp::Lt,
             left: Box::new(Expr::LocalGet(I)),
             right: Box::new(Expr::LocalGet(N)),
@@ -266,6 +268,7 @@ fn accumulate(rhs: Expr) -> Vec<Stmt> {
     vec![Stmt::Expr(Expr::LocalSet(
         SUM,
         Box::new(Expr::Binary {
+            byte_offset: 0,
             op: BinaryOp::Add,
             left: Box::new(Expr::LocalGet(SUM)),
             right: Box::new(rhs),
@@ -355,6 +358,7 @@ fn concatenating_two_string_literals_keeps_the_back_edge_poll() {
             vec![Stmt::Expr(Expr::LocalSet(
                 SUM,
                 Box::new(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Add,
                     left: Box::new(Expr::String("a".to_string())),
                     right: Box::new(Expr::String("b".to_string())),

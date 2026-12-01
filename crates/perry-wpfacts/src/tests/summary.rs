@@ -194,7 +194,7 @@ fn sabotage_unknown_code_writes_a_helper_argument() {
         tmpl(&direct, "A").escape.is_some(),
         tmpl(&helper, "A").escape.is_some()
     );
-    assert_eq!(direct.interp_guard.is_some(), helper.interp_guard.is_some());
+    assert_eq!(direct.interp.is_some(), helper.interp.is_some());
 }
 
 /// A callback a helper hands to unknown code runs with unknown arguments.
@@ -275,6 +275,7 @@ fn body_encoding_is_inert_and_does_not_snapshot_incoming_values() {
     let foreign = m.tok(TokKind::ModNs(102));
     let object = m.tok(TokKind::ModNs(103));
     let atom = m.atom("stored");
+    let thrown = m.thrown;
     let key = Key::Named(atom);
     let field = m.field(object, atom);
     m.add_tok(param, foreign);
@@ -298,8 +299,12 @@ fn body_encoding_is_inert_and_does_not_snapshot_incoming_values() {
                     key,
                     src: constant,
                     site: 0,
+                    region: thrown,
                 },
                 |n| {
+                    if n == thrown {
+                        return Operand::Absolute(thrown);
+                    }
                     assert_eq!(n, constant);
                     Operand::Slot(1)
                 },

@@ -80,7 +80,7 @@ fn lower_expr_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     // chain guard entirely. An own property still beats the builtin, so the
     // same diamond is applied here, at the one place every folded node
     // passes through.
-    // DESIGN-p4l4 VR-3b: a record result of a typed call is bound to its
+    // VR-3b: a record result of a typed call is bound to its
     // lanes (`record_sig`).
     if let Some(value) = crate::codegen::record_sig::try_fold_bound_agg(ctx, expr) {
         return Ok(value);
@@ -130,6 +130,17 @@ fn lower_expr_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             super::objects_arrays_lit::lower(ctx, expr)
         }
         Expr::IndexGet { .. } => super::index_get::lower(ctx, expr),
+        // A split region's output read lowers as the element read it is.
+        Expr::RegionOut { object, index } => super::index_get::lower(
+            ctx,
+            &Expr::IndexGet {
+                object: object.clone(),
+                index: index.clone(),
+                byte_offset: 0,
+                byte_end: 0,
+                element_offset: 0,
+            },
+        ),
         Expr::IndexSet { .. } => {
             let strict = ctx.is_strict_fn;
             super::index_set::lower(ctx, expr, value_discarded, strict)
@@ -513,6 +524,7 @@ fn lower_expr_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         | Expr::ProcessKill { .. }
         | Expr::SymbolNew(..)
         | Expr::SymbolFor(..)
+        | Expr::WellKnownSymbol(..)
         | Expr::SymbolKeyFor(..)
         | Expr::SymbolDescription(..)
         | Expr::RegExpEscape(..)
@@ -691,7 +703,9 @@ fn lower_expr_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         | Expr::SetSize(..)
         | Expr::FsWriteFileSync(..)
         | Expr::FsAppendFileSync(..) => super::bigint_set::lower(ctx, expr),
-        Expr::NativeMethodCall { .. } | Expr::Call { .. } => super::calls::lower(ctx, expr),
+        Expr::NativeMethodCall { .. } | Expr::Call { .. } | Expr::RegionCall { .. } => {
+            super::calls::lower(ctx, expr)
+        }
         Expr::ProxyNew { .. }
         | Expr::ProxyGet { .. }
         | Expr::ProxySet { .. }
@@ -873,7 +887,7 @@ pub(crate) fn math_operand_is_proven_number(ctx: &FnCtx<'_>, expr: &Expr) -> boo
         && !crate::type_analysis::expr_may_return_boxed_value_from_raw_f64_fallback(ctx, expr)
 }
 
-/// `js_math_to_number(value)` with the plain-double case decided inline: a
+/// `js_number_coerce(value)` (ToNumber) with the plain-double case decided inline: a
 /// value outside Perry's tag band already is the Number the call would
 /// return, so only tagged values (int32 boxes, strings, objects, …) take the
 /// coercing call.
@@ -888,7 +902,7 @@ pub(crate) fn emit_math_to_number(ctx: &mut FnCtx<'_>, raw: &str) -> String {
     ctx.current_block = slow_idx;
     let coerced = ctx
         .block()
-        .call(DOUBLE, "js_math_to_number", &[(DOUBLE, raw)]);
+        .call(DOUBLE, "js_number_coerce", &[(DOUBLE, raw)]);
     let slow_end = ctx.block().label.clone();
     ctx.block().br(&merge_label);
     ctx.current_block = merge_idx;

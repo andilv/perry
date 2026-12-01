@@ -549,10 +549,12 @@ fn idxset_inbounds_ir() -> String {
 fn idxset_inbounds_ir_for_target(target: Option<&str>) -> String {
     let mut m = Module::new("idxset_inbounds_census.ts");
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: VAL_ID,
             name: "v".to_string(),
             ty: Type::Any,
@@ -564,6 +566,7 @@ fn idxset_inbounds_ir_for_target(target: Option<&str>) -> String {
         return_type: Type::Any,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: ARR_ID,
                 name: "a".to_string(),
                 ty: Type::Any,
@@ -572,6 +575,7 @@ fn idxset_inbounds_ir_for_target(target: Option<&str>) -> String {
             },
             Stmt::For {
                 init: Some(Box::new(Stmt::Let {
+                    byte_offset: 0,
                     id: IDX_ID,
                     name: "i".to_string(),
                     ty: Type::Number,
@@ -579,6 +583,7 @@ fn idxset_inbounds_ir_for_target(target: Option<&str>) -> String {
                     init: Some(Expr::Integer(0)),
                 })),
                 condition: Some(Expr::Compare {
+                    byte_offset: 0,
                     op: CompareOp::Lt,
                     left: Box::new(Expr::LocalGet(IDX_ID)),
                     right: Box::new(Expr::Integer(8)),
@@ -588,13 +593,14 @@ fn idxset_inbounds_ir_for_target(target: Option<&str>) -> String {
                     op: UpdateOp::Increment,
                     prefix: false,
                 }),
-                body: vec![Stmt::Expr(Expr::synthetic_index_set(
+                body: vec![Stmt::Expr(Expr::index_set_at(
                     Box::new(Expr::LocalGet(ARR_ID)),
                     Box::new(Expr::LocalGet(IDX_ID)),
                     Box::new(Expr::LocalGet(VAL_ID)),
+                    0,
                 ))],
             },
-            Stmt::Return(Some(Expr::LocalGet(ARR_ID))),
+            Stmt::Return(Some(Expr::LocalGet(ARR_ID)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -604,6 +610,7 @@ fn idxset_inbounds_ir_for_target(target: Option<&str>) -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     m.init_kind = ModuleInitKind::Eager;
     let mut opts = ir_opts();
@@ -622,6 +629,7 @@ fn idxset_recv_global_ir() -> String {
     const G_ID: u32 = 30;
     let mut m = Module::new("idxset_recv_global_census.ts");
     m.init = vec![Stmt::Let {
+        byte_offset: 0,
         id: G_ID,
         name: "g".to_string(),
         // An ARRAY-typed global is what keeps the store on the typed lane at
@@ -632,10 +640,12 @@ fn idxset_recv_global_ir() -> String {
         init: Some(Expr::Array(Vec::new(), None)),
     }];
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: VAL_ID,
             name: "v".to_string(),
             ty: Type::Any,
@@ -648,6 +658,7 @@ fn idxset_recv_global_ir() -> String {
         body: vec![
             Stmt::For {
                 init: Some(Box::new(Stmt::Let {
+                    byte_offset: 0,
                     id: IDX_ID,
                     name: "i".to_string(),
                     ty: Type::Number,
@@ -655,6 +666,7 @@ fn idxset_recv_global_ir() -> String {
                     init: Some(Expr::Integer(0)),
                 })),
                 condition: Some(Expr::Compare {
+                    byte_offset: 0,
                     op: CompareOp::Lt,
                     left: Box::new(Expr::LocalGet(IDX_ID)),
                     right: Box::new(Expr::Integer(8)),
@@ -688,10 +700,11 @@ fn idxset_recv_global_ir() -> String {
                 // multi-statement store bodies, this probe goes red again —
                 // deliberately — and must be re-shaped, not deleted.
                 body: vec![
-                    Stmt::Expr(Expr::synthetic_index_set(
+                    Stmt::Expr(Expr::index_set_at(
                         Box::new(Expr::LocalGet(G_ID)),
                         Box::new(Expr::LocalGet(IDX_ID)),
                         Box::new(Expr::LocalGet(VAL_ID)),
+                        0,
                     )),
                     Stmt::Expr(Expr::Call {
                         byte_end: 0,
@@ -702,7 +715,7 @@ fn idxset_recv_global_ir() -> String {
                     }),
                 ],
             },
-            Stmt::Return(Some(Expr::LocalGet(G_ID))),
+            Stmt::Return(Some(Expr::LocalGet(G_ID)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -712,6 +725,7 @@ fn idxset_recv_global_ir() -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     m.init_kind = ModuleInitKind::Eager;
     String::from_utf8(compile_module(&m, ir_opts()).expect("module compiles"))
@@ -728,10 +742,12 @@ fn idxset_recv_captured_ir() -> String {
     const FILL_ID: u32 = 31;
     let mut m = Module::new("idxset_recv_captured_census.ts");
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: VAL_ID,
             name: "v".to_string(),
             ty: Type::Any,
@@ -743,6 +759,7 @@ fn idxset_recv_captured_ir() -> String {
         return_type: Type::Any,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: ARR_ID,
                 name: "a".to_string(),
                 ty: Type::Any,
@@ -750,16 +767,20 @@ fn idxset_recv_captured_ir() -> String {
                 init: Some(Expr::Array(Vec::new(), None)),
             },
             Stmt::Let {
+                byte_offset: 0,
                 id: FILL_ID,
                 name: "fill".to_string(),
                 ty: Type::Any,
                 mutable: false,
                 init: Some(Expr::Closure {
+                    type_params: Vec::new(),
+                    byte_offset: 0,
                     func_id: 2,
                     params: Vec::new(),
                     return_type: Type::Any,
                     body: vec![Stmt::For {
                         init: Some(Box::new(Stmt::Let {
+                            byte_offset: 0,
                             id: IDX_ID,
                             name: "i".to_string(),
                             ty: Type::Number,
@@ -767,6 +788,7 @@ fn idxset_recv_captured_ir() -> String {
                             init: Some(Expr::Integer(0)),
                         })),
                         condition: Some(Expr::Compare {
+                            byte_offset: 0,
                             op: CompareOp::Lt,
                             left: Box::new(Expr::LocalGet(IDX_ID)),
                             right: Box::new(Expr::Integer(8)),
@@ -776,16 +798,18 @@ fn idxset_recv_captured_ir() -> String {
                             op: UpdateOp::Increment,
                             prefix: false,
                         }),
-                        body: vec![Stmt::Expr(Expr::synthetic_index_set(
+                        body: vec![Stmt::Expr(Expr::index_set_at(
                             Box::new(Expr::LocalGet(ARR_ID)),
                             Box::new(Expr::LocalGet(IDX_ID)),
                             Box::new(Expr::LocalGet(VAL_ID)),
+                            0,
                         ))],
                     }],
                     captures: vec![ARR_ID, VAL_ID],
                     mutable_captures: Vec::new(),
                     captures_this: false,
                     captures_new_target: false,
+                    construct_only: false,
                     enclosing_class: None,
                     is_arrow: true,
                     is_async: false,
@@ -800,7 +824,7 @@ fn idxset_recv_captured_ir() -> String {
                 type_args: Vec::new(),
                 byte_offset: 0,
             }),
-            Stmt::Return(Some(Expr::LocalGet(ARR_ID))),
+            Stmt::Return(Some(Expr::LocalGet(ARR_ID)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -810,6 +834,7 @@ fn idxset_recv_captured_ir() -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     m.init_kind = ModuleInitKind::Eager;
     String::from_utf8(compile_module(&m, ir_opts()).expect("module compiles"))
@@ -821,6 +846,7 @@ fn idxset_recv_captured_ir() -> String {
 fn apush_ir() -> String {
     let mut m = Module::new("apush_census.ts");
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".to_string(),
         type_params: Vec::new(),
@@ -828,6 +854,7 @@ fn apush_ir() -> String {
         return_type: Type::Any,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: ARR_ID,
                 name: "a".to_string(),
                 ty: Type::Any,
@@ -839,7 +866,7 @@ fn apush_ir() -> String {
                 value: Box::new(Expr::Object(vec![("v".to_string(), Expr::Number(1.0))])),
                 field_writeback: None,
             }),
-            Stmt::Return(Some(Expr::LocalGet(ARR_ID))),
+            Stmt::Return(Some(Expr::LocalGet(ARR_ID)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -849,6 +876,7 @@ fn apush_ir() -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     m.init_kind = ModuleInitKind::Eager;
     String::from_utf8(compile_module(&m, ir_opts()).expect("module compiles"))
@@ -862,6 +890,7 @@ fn idxset_runtime_key_ir() -> String {
     const ARR_ID: u32 = 31;
     let mut m = Module::new("idxset_runtime_key_census.ts");
     let param = |id: u32, name: &str, ty: Type| Param {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty,
@@ -871,6 +900,7 @@ fn idxset_runtime_key_ir() -> String {
         arguments_object: None,
     };
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".to_string(),
         type_params: Vec::new(),
@@ -881,12 +911,13 @@ fn idxset_runtime_key_ir() -> String {
         ],
         return_type: Type::Any,
         body: vec![
-            Stmt::Expr(Expr::synthetic_index_set(
+            Stmt::Expr(Expr::index_set_at(
                 Box::new(Expr::LocalGet(ARR_ID)),
                 Box::new(Expr::LocalGet(IDX_ID)),
                 Box::new(Expr::LocalGet(VAL_ID)),
+                0,
             )),
-            Stmt::Return(Some(Expr::LocalGet(ARR_ID))),
+            Stmt::Return(Some(Expr::LocalGet(ARR_ID)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -896,6 +927,7 @@ fn idxset_runtime_key_ir() -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     m.init_kind = ModuleInitKind::Eager;
     String::from_utf8(compile_module(&m, ir_opts()).expect("module compiles"))
@@ -909,6 +941,7 @@ fn dynarr_set_ir() -> String {
     const ARR_ID: u32 = 31;
     let mut m = Module::new("dynarr_set_census.ts");
     let param = |id: u32, name: &str| Param {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Any,
@@ -918,18 +951,20 @@ fn dynarr_set_ir() -> String {
         arguments_object: None,
     };
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".to_string(),
         type_params: Vec::new(),
         params: vec![param(ARR_ID, "a"), param(IDX_ID, "k"), param(VAL_ID, "v")],
         return_type: Type::Any,
         body: vec![
-            Stmt::Expr(Expr::synthetic_index_set(
+            Stmt::Expr(Expr::index_set_at(
                 Box::new(Expr::LocalGet(ARR_ID)),
                 Box::new(Expr::LocalGet(IDX_ID)),
                 Box::new(Expr::LocalGet(VAL_ID)),
+                0,
             )),
-            Stmt::Return(Some(Expr::LocalGet(ARR_ID))),
+            Stmt::Return(Some(Expr::LocalGet(ARR_ID)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -939,6 +974,7 @@ fn dynarr_set_ir() -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     m.init_kind = ModuleInitKind::Eager;
     String::from_utf8(compile_module(&m, ir_opts()).expect("module compiles"))
@@ -978,10 +1014,12 @@ fn idxset_bounded_quiet_facts() -> crate::codegen::ProgramFactsView {
 fn idxset_bounded_ir_with(quiet: bool) -> String {
     let mut m = Module::new("idxset_bounded_census.ts");
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: VAL_ID,
             name: "v".to_string(),
             ty: Type::Any,
@@ -993,6 +1031,7 @@ fn idxset_bounded_ir_with(quiet: bool) -> String {
         return_type: Type::Any,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: ARR_ID,
                 name: "a".to_string(),
                 ty: Type::Array(Box::new(Type::Any)),
@@ -1001,6 +1040,7 @@ fn idxset_bounded_ir_with(quiet: bool) -> String {
             },
             Stmt::For {
                 init: Some(Box::new(Stmt::Let {
+                    byte_offset: 0,
                     id: IDX_ID,
                     name: "i".to_string(),
                     ty: Type::Number,
@@ -1008,6 +1048,7 @@ fn idxset_bounded_ir_with(quiet: bool) -> String {
                     init: Some(Expr::Integer(0)),
                 })),
                 condition: Some(Expr::Compare {
+                    byte_offset: 0,
                     op: CompareOp::Lt,
                     left: Box::new(Expr::LocalGet(IDX_ID)),
                     right: Box::new(Expr::PropertyGet {
@@ -1022,13 +1063,14 @@ fn idxset_bounded_ir_with(quiet: bool) -> String {
                     op: UpdateOp::Increment,
                     prefix: false,
                 }),
-                body: vec![Stmt::Expr(Expr::synthetic_index_set(
+                body: vec![Stmt::Expr(Expr::index_set_at(
                     Box::new(Expr::LocalGet(ARR_ID)),
                     Box::new(Expr::LocalGet(IDX_ID)),
                     Box::new(Expr::LocalGet(VAL_ID)),
+                    0,
                 ))],
             },
-            Stmt::Return(Some(Expr::LocalGet(ARR_ID))),
+            Stmt::Return(Some(Expr::LocalGet(ARR_ID)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -1038,6 +1080,7 @@ fn idxset_bounded_ir_with(quiet: bool) -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     m.init_kind = ModuleInitKind::Eager;
     let mut opts = ir_opts();
@@ -1058,10 +1101,12 @@ fn private_field_set_ir() -> String {
     const SET_ID: u32 = 40;
     let mut m = Module::new("private_field_set_census.ts");
     let set = Function {
+        byte_offset: 0,
         id: SET_ID,
         name: "set".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: VAL_ID,
             name: "v".to_string(),
             ty: Type::Any,
@@ -1094,6 +1139,7 @@ fn private_field_set_ir() -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     };
     m.classes = vec![Class {
         id: CLASS_ID,
@@ -1105,6 +1151,7 @@ fn private_field_set_ir() -> String {
         extends_expr: None,
         heritage_lexically_shadowed: false,
         fields: vec![ClassField {
+            byte_offset: 0,
             origin: perry_hir::ClassFieldOrigin::Definition,
             name: "#x".to_string(),
             key_expr: None,
@@ -1167,6 +1214,7 @@ fn ctor_prologue_ir() -> String {
 fn generator_state_ir() -> String {
     let mut m = Module::new("generator_state_census.ts");
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".into(),
         type_params: Vec::new(),
@@ -1174,50 +1222,58 @@ fn generator_state_ir() -> String {
         return_type: Type::Any,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "confined".into(),
                 ty: Type::Any,
                 mutable: true,
                 init: Some(Expr::Undefined),
             },
-            Stmt::Return(Some(Expr::LinkGeneratorPrototype {
-                obj: Box::new(Expr::Closure {
-                    func_id: 2,
-                    params: vec![Param {
-                        id: 3,
-                        name: "sent".into(),
-                        ty: Type::Any,
-                        default: None,
-                        is_rest: false,
-                        decorators: Vec::new(),
-                        arguments_object: None,
-                    }],
-                    return_type: Type::Any,
-                    body: vec![
-                        Stmt::Expr(Expr::LocalSet(1, Box::new(Expr::LocalGet(3)))),
-                        Stmt::Expr(Expr::PropertyGet {
-                            byte_end: 0,
-                            object: Box::new(Expr::LocalGet(1)),
-                            property: "value".into(),
+            Stmt::Return(
+                Some(Expr::LinkGeneratorPrototype {
+                    obj: Box::new(Expr::Closure {
+                        type_params: Vec::new(),
+                        byte_offset: 0,
+                        func_id: 2,
+                        params: vec![Param {
                             byte_offset: 0,
-                        }),
-                        Stmt::Return(Some(Expr::LocalGet(1))),
-                    ],
-                    captures: vec![1],
-                    mutable_captures: vec![1],
-                    captures_this: false,
-                    captures_new_target: false,
-                    enclosing_class: None,
-                    is_arrow: true,
+                            id: 3,
+                            name: "sent".into(),
+                            ty: Type::Any,
+                            default: None,
+                            is_rest: false,
+                            decorators: Vec::new(),
+                            arguments_object: None,
+                        }],
+                        return_type: Type::Any,
+                        body: vec![
+                            Stmt::Expr(Expr::LocalSet(1, Box::new(Expr::LocalGet(3)))),
+                            Stmt::Expr(Expr::PropertyGet {
+                                byte_end: 0,
+                                object: Box::new(Expr::LocalGet(1)),
+                                property: "value".into(),
+                                byte_offset: 0,
+                            }),
+                            Stmt::Return(Some(Expr::LocalGet(1)), 0),
+                        ],
+                        captures: vec![1],
+                        mutable_captures: vec![1],
+                        captures_this: false,
+                        captures_new_target: false,
+                        construct_only: false,
+                        enclosing_class: None,
+                        is_arrow: true,
+                        is_async: false,
+                        is_generator: false,
+                        is_strict: false,
+                    }),
                     is_async: false,
-                    is_generator: false,
-                    is_strict: false,
+                    fixed_state: true,
+                    i32_controls: Vec::new(),
+                    i1_controls: Vec::new(),
                 }),
-                is_async: false,
-                fixed_state: true,
-                i32_controls: Vec::new(),
-                i1_controls: Vec::new(),
-            })),
+                0,
+            ),
         ],
         is_async: false,
         is_generator: false,
@@ -1227,6 +1283,7 @@ fn generator_state_ir() -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     String::from_utf8(compile_module(&m, ir_opts()).expect("generator state compiles"))
         .expect("LLVM IR should be UTF-8")

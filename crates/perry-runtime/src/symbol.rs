@@ -36,7 +36,7 @@ pub use accessors::symbol_accessor_held_for_test;
 
 // Symbol constructor + value FFI (no_mangle entry points re-exported so existing
 // `crate::symbol::js_symbol_*` call paths keep resolving).
-pub(crate) use constructors::symbol_for_text;
+pub(crate) use constructors::declared_symbol;
 pub use constructors::{
     js_symbol_description, js_symbol_equals, js_symbol_for, js_symbol_key_for, js_symbol_new,
     js_symbol_new_empty, js_symbol_to_string, js_symbol_typeof,
@@ -229,9 +229,7 @@ pub(crate) fn record_registered_symbol_description(sym_ptr: usize, description: 
 // for spec compliance, so they live in their own map keyed by the
 // well-known name ("toPrimitive" etc.).
 //
-// HIR lowers `Symbol.toPrimitive` to `Expr::SymbolFor(Expr::String("@@__perry_wk_toPrimitive"))`
-// and the runtime's `js_symbol_for` sniffs the `@@__perry_wk_` prefix and
-// returns the cached pointer.
+// A class member declaration spells its well-known symbol key with this prefix.
 pub(crate) const WK_PREFIX: &str = "@@__perry_wk_";
 static WELL_KNOWN_SYMBOLS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 
@@ -338,7 +336,7 @@ fn well_known_symbol_slow(short_name: &str) -> *mut SymbolHeader {
 /// Provider-safe C ABI for the Headers iterable probe. Separately packaged
 /// stdlib images must not call the Rust-mangled `well_known_symbol` directly,
 /// because their fallback runtime glue owns a different symbol cache.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_symbol_well_known_iterator() -> f64 {
     let symbol = well_known_symbol("iterator");
     f64::from_bits(POINTER_TAG | (symbol as u64 & POINTER_MASK))
@@ -346,7 +344,7 @@ pub extern "C" fn js_symbol_well_known_iterator() -> f64 {
 
 /// Provider-safe C ABI for separately linked native extensions that need to
 /// expose a genuine async iterable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_symbol_well_known_async_iterator() -> f64 {
     let symbol = well_known_symbol("asyncIterator");
     f64::from_bits(POINTER_TAG | (symbol as u64 & POINTER_MASK))
@@ -628,7 +626,7 @@ pub(crate) unsafe fn alloc_symbol(
 /// arena or in immortal space alike, so no allocation proof and no registry
 /// is consulted. The payload magic is read first: every object, array and
 /// closure receiver answers "no" from its own first word.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_is_symbol(value: f64) -> i32 {
     let bits = value.to_bits();
     const BIAS: u64 = POINTER_TAG | crate::value::addr_class::HANDLE_BAND_MAX as u64;
@@ -874,11 +872,11 @@ mod symbol_identity_is_header {
 
     /// A codegen-style symbol cell in the realm image section.
     #[used]
-    #[cfg_attr(target_vendor = "apple", link_section = "__DATA,__perry_realm")]
-    #[cfg_attr(target_os = "windows", link_section = ".perryrealm$m")]
+    #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__perry_realm"))]
+    #[cfg_attr(target_os = "windows", unsafe(link_section = ".perryrealm$m"))]
     #[cfg_attr(
         not(any(target_vendor = "apple", target_os = "windows")),
-        link_section = "perry_realm"
+        unsafe(link_section = "perry_realm")
     )]
     static mut IMAGE_SYMBOL: ImageSymbol = image_symbol();
     /// The same bytes in ordinary data: only the image bounds tell them apart.
@@ -1020,6 +1018,7 @@ mod symbol_identity_is_header {
 }
 
 /// The address range of the persistent-symbol space; empty until it is mapped.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 pub(crate) fn snap_image_space() -> (usize, usize) {
     space::image_range()
 }

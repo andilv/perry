@@ -52,6 +52,34 @@ impl<'a> FuncEmitCtx<'a> {
         func.instruction(&Instruction::End);
     }
 
+    /// The one value of the function declaration `func_idx` (`function_value`).
+    pub(super) fn emit_function_value(&mut self, func: &mut Function, func_idx: u32) {
+        let table_idx = self
+            .emitter
+            .func_to_table_idx
+            .get(&func_idx)
+            .copied()
+            .unwrap_or(func_idx);
+        self.emit_frame_begin(func, 2);
+        self.emit_store_const(func, 0, table_idx as f64);
+        self.emit_store_fn_info(func, 1, func_idx);
+        self.emit_memcall(func, "function_value", 2);
+    }
+
+    /// Stores function `func_idx`'s `__FnInfo` record (its global) in arg slot `slot`.
+    pub(super) fn emit_store_fn_info(&mut self, func: &mut Function, slot: u32, func_idx: u32) {
+        self.emit_slot_addr(func, slot);
+        match self.emitter.fn_info_globals.get(&func_idx) {
+            Some(&gidx) => func.instruction(&Instruction::GlobalGet(gidx)),
+            None => func.instruction(&Instruction::I64Const(TAG_UNDEFINED as i64)),
+        };
+        func.instruction(&Instruction::I64Store(wasm_encoder::MemArg {
+            offset: 0,
+            align: 3,
+            memory_index: 0,
+        }));
+    }
+
     /// Emit a bridge function call via WASM memory (Firefox NaN-safe, reentrant-safe).
     /// Call pattern: emit_store_arg(0, ..), emit_store_arg(1, ..), ..., emit_memcall(name, N).
     /// Handles stack pointer save/advance/restore automatically.

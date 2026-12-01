@@ -48,9 +48,10 @@ unsafe fn alloc_iterator(buf_ptr: *mut BufferHeader, kind: i32) -> f64 {
     let handles = crate::gc::RuntimeHandleScope::new();
     let buffer = handles.root_raw_mut_ptr(buf_ptr);
     let obj = handles.root_raw_mut_ptr(js_object_alloc(BUFFER_ITERATOR_CLASS_ID, 3));
-    let obj_ptr = || obj.get_raw_mut_ptr::<ObjectHeader>();
+    let obj_ptr = || obj.with_mut_ptr::<ObjectHeader, _>(|obj_ptr| obj_ptr);
     // Field 0: backing buffer (NaN-boxed pointer).
-    let buf_nan = js_nanbox_pointer(buffer.get_raw_mut_ptr::<BufferHeader>() as i64);
+    let buf_nan =
+        buffer.with_mut_ptr::<BufferHeader, _>(|buffer_ptr| js_nanbox_pointer(buffer_ptr as i64));
     js_object_set_field(obj_ptr(), 0, JSValue::from_bits(buf_nan.to_bits()));
     // Field 1: cursor index, starts at 0.
     js_object_set_field(obj_ptr(), 1, JSValue::number(0.0));
@@ -61,7 +62,7 @@ unsafe fn alloc_iterator(buf_ptr: *mut BufferHeader, kind: i32) -> f64 {
 }
 
 /// `buf.values()` — iterator yielding each byte value.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_values(buf_f64: f64) -> f64 {
     let buf_ptr = unbox_buffer_ptr(buf_f64);
     if buf_ptr.is_null() {
@@ -71,7 +72,7 @@ pub extern "C" fn js_buffer_values(buf_f64: f64) -> f64 {
 }
 
 /// `buf.keys()` — iterator yielding each index `0..length`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_keys(buf_f64: f64) -> f64 {
     let buf_ptr = unbox_buffer_ptr(buf_f64);
     if buf_ptr.is_null() {
@@ -81,7 +82,7 @@ pub extern "C" fn js_buffer_keys(buf_f64: f64) -> f64 {
 }
 
 /// `buf.entries()` — iterator yielding `[index, value]` pairs.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_entries(buf_f64: f64) -> f64 {
     let buf_ptr = unbox_buffer_ptr(buf_f64);
     if buf_ptr.is_null() {

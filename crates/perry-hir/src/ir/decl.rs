@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::types::{FuncId, GlobalId, LocalId, Type, TypeParam};
+use std::borrow::Cow;
 
 /// An enum definition
 #[derive(Debug, Clone)]
@@ -529,27 +530,40 @@ pub struct ClassComputedMember {
     /// Zero-based position in the source ClassBody. Computed field and member
     /// names share this ordering during ClassDefinitionEvaluation.
     pub source_order: usize,
+    /// This entry registers a plain-named ClassBody member in source order
+    /// (it follows an evaluated computed key), keyed by its own name
+    /// (`key_expr` is that name). The member is still its declaration: a
+    /// static method's own function object runs the declaration's body.
+    pub names_declaration: bool,
 }
 
 impl ClassComputedMember {
-    /// The member's key when it is known at compile time: a well-known symbol
-    /// (`SymbolFor("@@__perry_wk_<name>")`) or a registered `Symbol.for("lit")`.
+    /// The member's key when it is known at compile time ([`Expr::known_symbol`]).
     /// The key expression IS the key's identity, so a known member is named
     /// by it exactly as a string member is named by its text. String and
     /// number literal keys never reach here: the lowering names those members.
-    pub fn known_symbol(&self) -> Option<&str> {
-        match &self.key_expr {
-            Expr::SymbolFor(inner) => match inner.as_ref() {
-                Expr::String(s) => Some(s.as_str()),
-                _ => None,
-            },
-            _ => None,
-        }
+    pub fn known_symbol(&self) -> Option<Cow<'_, str>> {
+        self.key_expr.known_symbol()
     }
 
     /// The key is evaluated by ClassDefinitionEvaluation (not known here).
     pub fn is_evaluated(&self) -> bool {
         self.known_symbol().is_none()
+    }
+
+    /// The name of the ClassBody static method this entry registers in
+    /// source order (`names_declaration`): that declaration (the class's
+    /// `static_methods` entry) is the method, with its one body and one
+    /// `JsFunctionInfo`.
+    pub fn declared_static_method(&self) -> Option<&str> {
+        match (&self.key_expr, self.kind) {
+            (Expr::String(name), ClassComputedMemberKind::Method)
+                if self.names_declaration && self.is_static =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -612,6 +626,9 @@ pub struct ClassField {
     pub is_readonly: bool,
     /// Legacy TypeScript decorators applied to this property.
     pub decorators: Vec<Decorator>,
+    /// Source offset of the field's declaration (0: built by the compiler
+    /// with no source member).
+    pub byte_offset: u32,
 }
 
 /// A global variable
@@ -635,12 +652,19 @@ pub struct Decorator {
     pub is_factory: bool,
     /// True for `@Reflect.metadata(key, value)`, which Perry lowers directly.
     pub is_reflect_metadata: bool,
+    /// Source byte offset (`span.lo.0`) of the `@decorator` construct.
+    pub byte_offset: u32,
 }
 
 /// A function definition
 #[derive(Debug, Clone)]
 pub struct Function {
     pub id: FuncId,
+    /// Source byte offset (`span.lo.0`) of the function construct (the
+    /// declaration, method, accessor or function expression); a synthesized
+    /// function takes the offset of the construct it is made for. Excluded
+    /// from stable-hashing, like `Expr::Call::byte_offset`.
+    pub byte_offset: u32,
     pub name: String,
     /// Generic type parameters (e.g., T, K in function<T, K>)
     pub type_params: Vec<TypeParam>,
@@ -650,6 +674,10 @@ pub struct Function {
     pub is_async: bool,
     pub is_generator: bool,
     pub is_strict: bool,
+    /// Every reference to this function is the callee of a `new` expression
+    /// (see `lower/pre_scan/construct_only.rs`): its sloppy `this` is always a
+    /// fresh object, never the global object. False when not proven.
+    pub construct_only: bool,
     pub is_exported: bool,
     /// Captured variables (for closures)
     pub captures: Vec<LocalId>,
@@ -702,4 +730,7 @@ pub struct Param {
     /// Metadata for the hidden raw-arguments binding used to materialize the
     /// ECMAScript `arguments` object in the callee prologue.
     pub arguments_object: Option<ArgumentsObjectMeta>,
+    /// Source byte offset of the parameter's own span (its pattern, default
+    /// and rest marker). Excluded from stable-hashing, like `Function::byte_offset`.
+    pub byte_offset: u32,
 }

@@ -99,7 +99,7 @@ pub(crate) fn object_proto_may_intercept_any() -> bool {
 /// The `%Object.prototype%` whose own keys answer a realm-default store
 /// ([`object_proto_may_intercept_any`]), read once; null when it can block
 /// no key.
-#[inline]
+#[inline(always)]
 fn object_proto_key_holder() -> *const ObjectHeader {
     let intrinsic =
         crate::agent_ptrs::intrinsic_proto(super::builtin_proto::BuiltinProto::Object as usize);
@@ -109,7 +109,17 @@ fn object_proto_key_holder() -> *const ObjectHeader {
     if crate::codegen_abi::is_ordinary_record_word(word) {
         return std::ptr::null();
     }
-    crate::array::object_prototype_addr_if_resolved() as *const ObjectHeader
+    let proto = crate::array::object_prototype_addr_if_resolved() as *const ObjectHeader;
+    // A program-written intrinsic with a node: its desc says whether any key
+    // but `__proto__` is intercepted (`ChainDesc::store_clear`, rebuilt by
+    // the write that changed it). Without a node only its keys can tell.
+    if !proto.is_null() {
+        let d = unsafe { super::layout_probe::chain_glue::desc_of(proto) };
+        if !d.is_null() && unsafe { (*d).store_clear } {
+            return std::ptr::null();
+        }
+    }
+    proto
 }
 
 /// The realm-default answer for an already decoded property name.
@@ -187,6 +197,9 @@ pub(crate) unsafe fn class_instance_set_may_intercept(
             let p = (bits & crate::value::POINTER_MASK) as usize;
             if p == 0 {
                 return false;
+            }
+            if crate::value::addr_class::is_proxy_cell(p) {
+                return true;
             }
             p
         } else if top16 == 0 && bits >= (crate::gc::GC_HEADER_SIZE as u64) + 0x1000 {
@@ -469,11 +482,12 @@ include!("descriptor_state/skip_key.rs");
 /// `obj_addr` is a live `ObjectHeader`.
 pub(crate) unsafe fn holder_layout_blocks_store(
     obj_addr: usize,
-    _key: f64,
+    key: f64,
     name: &[u8],
 ) -> Option<bool> {
     holder_word_blocks_store(
         super::shapes::object_prototype_word(obj_addr as *const ObjectHeader),
+        key.to_bits(),
         name,
     )
 }
@@ -482,7 +496,27 @@ pub(crate) unsafe fn holder_layout_blocks_store(
 /// prototype edge from its live shape. Reads metadata only; unknown links
 /// return None rather than materializing or walking a chain here.
 #[inline]
-pub(crate) unsafe fn holder_word_blocks_store(mut bits: u64, name: &[u8]) -> Option<bool> {
+pub(crate) unsafe fn holder_word_blocks_store(
+    mut bits: u64,
+    key: u64,
+    name: &[u8],
+) -> Option<bool> {
+    // ChainDesc: the first holder's desc answers for its whole chain (one
+    // exact lookup); a hop it does not settle continues in the loop below.
+    if bits & !crate::value::POINTER_MASK == crate::value::POINTER_TAG
+        && bits & crate::value::POINTER_MASK != 0
+    {
+        use super::layout_probe::chain_glue::{holder_store_answer, StoreAnswer};
+        match holder_store_answer(
+            (bits & crate::value::POINTER_MASK) as *const ObjectHeader,
+            key,
+        ) {
+            Some(StoreAnswer::Add) => return Some(false),
+            Some(StoreAnswer::Reject | StoreAnswer::Setter(_)) => return Some(true),
+            Some(StoreAnswer::Walk(h)) => bits = crate::value::POINTER_TAG | h as u64,
+            None => {}
+        }
+    }
     // Each holder's layout answers for its own keys and names its parent; a
     // parent that is itself an ordinary layout is followed by its recorded
     // prototype word, so `Response.prototype -> ServerResponse.prototype -> ...`
@@ -572,6 +606,7 @@ const HOLDER_CHAIN_LIMIT: u32 = 8;
 pub(crate) unsafe fn layout_store_may_intercept(
     record: super::shapes::ShapeRecordRef,
     obj: *const ObjectHeader,
+    key: u64,
     name: &[u8],
 ) -> Option<bool> {
     if !record.kind_is(super::shapes::ShapeObjectKind::Ordinary) {
@@ -591,9 +626,9 @@ pub(crate) unsafe fn layout_store_may_intercept(
         }
         // A generator instance's record holds its link.
         super::shapes::PROTO_ID_RECORD_HELD => {
-            holder_word_blocks_store(super::shapes::object_prototype_word(obj), name)
+            holder_word_blocks_store(super::shapes::object_prototype_word(obj), key, name)
         }
-        _ => holder_word_blocks_store(record.prototype_word(), name),
+        _ => holder_word_blocks_store(record.prototype_word(), key, name),
     }
 }
 
@@ -820,9 +855,12 @@ pub(crate) unsafe fn plain_data_write_may_intercept(addr: usize, class_id: u32, 
                 crate::JSValue::from_bits(key.to_bits()),
                 &mut scratch,
             ) {
-                if let Some(blocked) =
-                    layout_store_may_intercept(record, addr as *const ObjectHeader, name)
-                {
+                if let Some(blocked) = layout_store_may_intercept(
+                    record,
+                    addr as *const ObjectHeader,
+                    key.to_bits(),
+                    name,
+                ) {
                     return blocked;
                 }
             }
@@ -871,10 +909,14 @@ pub(crate) fn set_property_attrs(obj: usize, key: String, attrs: PropertyAttrs) 
     );
     note_element_install(obj, &[AttrsEdit::Data(key.as_bytes(), attrs.bits)]);
     let byte_edit = HolderEdit::new(obj);
+    // A function's `prototype` slot implies its birth attributes, so the bag
+    // records nothing for them: a bag entry would shadow the slot's value.
+    // Other attributes live with the key in the bag, which the slot gives
+    // the key up to before they are recorded there.
+    let birth_attrs = attrs.bits == PropertyAttrs::new(true, false, false).bits;
+    let slot_keeps_attrs = birth_attrs && unsafe { prototype_slot_attrs(obj, key.as_bytes()) };
     if let Some(edit) = &byte_edit {
-        // Other attributes for a function's `prototype` live with its key in
-        // its bag: the slot gives the key up before they are recorded there.
-        if key == "prototype" && attrs.bits != PropertyAttrs::new(true, false, false).bits {
+        if key == "prototype" && !birth_attrs {
             edit.prototype_leaves_slot();
         }
     }
@@ -883,7 +925,9 @@ pub(crate) fn set_property_attrs(obj: usize, key: String, attrs: PropertyAttrs) 
     super::prop_plan::prop_plan_epoch_bump_for_owner(obj);
     // Charter step 3: the attributes live with the holder's keys (recorded by
     // the funnel) and nowhere else.
-    target.note_edits(&[AttrsEdit::Data(key.as_bytes(), attrs.bits)]);
+    if !slot_keeps_attrs {
+        target.note_edits(&[AttrsEdit::Data(key.as_bytes(), attrs.bits)]);
+    }
 }
 
 /// Install a group of data descriptors without exposing intermediate states.

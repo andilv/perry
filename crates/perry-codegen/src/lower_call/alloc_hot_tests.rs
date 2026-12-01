@@ -79,7 +79,6 @@ fn ir_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -131,6 +130,7 @@ fn cell_class() -> Class {
         extends_expr: None,
         heritage_lexically_shadowed: false,
         fields: vec![ClassField {
+            byte_offset: 0,
             origin: perry_hir::ClassFieldOrigin::Definition,
             name: "v".to_string(),
             key_expr: None,
@@ -164,14 +164,17 @@ fn tiny_factory_class(prefix_stmts: usize) -> Class {
     for i in 0..prefix_stmts {
         body.push(Stmt::Expr(Expr::Number(i as f64)));
     }
-    body.push(Stmt::Return(Some(Expr::New {
-        byte_end: 0,
-        class_name: "Cell".to_string(),
-        args: vec![Expr::Number(1.0)],
-        type_args: Vec::new(),
-        byte_offset: 0,
-        cap_args_appended: 0,
-    })));
+    body.push(Stmt::Return(
+        Some(Expr::New {
+            byte_end: 0,
+            class_name: "Cell".to_string(),
+            args: vec![Expr::Number(1.0)],
+            type_args: Vec::new(),
+            byte_offset: 0,
+            cap_args_appended: 0,
+        }),
+        0,
+    ));
     Class {
         id: 4,
         name: "Factory".to_string(),
@@ -184,6 +187,7 @@ fn tiny_factory_class(prefix_stmts: usize) -> Class {
         fields: Vec::new(),
         constructor: None,
         methods: vec![Function {
+            byte_offset: 0,
             id: FACTORY_METHOD_ID,
             name: "make".to_string(),
             type_params: Vec::new(),
@@ -198,6 +202,7 @@ fn tiny_factory_class(prefix_stmts: usize) -> Class {
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         }],
         getters: Vec::new(),
         setters: Vec::new(),
@@ -252,6 +257,7 @@ fn walk_module(recurse: bool) -> Module {
     if recurse {
         body.push(Stmt::If {
             condition: Expr::Compare {
+                byte_offset: 0,
                 op: CompareOp::Gt,
                 left: Box::new(Expr::LocalGet(N_ID)),
                 right: Box::new(Expr::Number(0.0)),
@@ -260,6 +266,7 @@ fn walk_module(recurse: bool) -> Module {
                 byte_end: 0,
                 callee: Box::new(Expr::FuncRef(WALK_ID)),
                 args: vec![Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::Sub,
                     left: Box::new(Expr::LocalGet(N_ID)),
                     right: Box::new(Expr::Number(1.0)),
@@ -270,19 +277,24 @@ fn walk_module(recurse: bool) -> Module {
             else_branch: None,
         });
     }
-    body.push(Stmt::Return(Some(Expr::New {
-        byte_end: 0,
-        class_name: "Cell".to_string(),
-        args: vec![Expr::LocalGet(N_ID)],
-        type_args: Vec::new(),
-        byte_offset: 0,
-        cap_args_appended: 0,
-    })));
+    body.push(Stmt::Return(
+        Some(Expr::New {
+            byte_end: 0,
+            class_name: "Cell".to_string(),
+            args: vec![Expr::LocalGet(N_ID)],
+            type_args: Vec::new(),
+            byte_offset: 0,
+            cap_args_appended: 0,
+        }),
+        0,
+    ));
     m.functions = vec![Function {
+        byte_offset: 0,
         id: WALK_ID,
         name: "walk".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: N_ID,
             name: "n".to_string(),
             ty: Type::Number,
@@ -301,6 +313,7 @@ fn walk_module(recurse: bool) -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     // Straight-line, ONE call site, no loop: the only thing that can admit
     // `walk` is the recursion itself.
@@ -332,26 +345,33 @@ fn indirect_closure_module(site_count: u32, call_in_loop: bool) -> Module {
 
     for i in 0..site_count {
         m.init.push(Stmt::Let {
+            byte_offset: 0,
             id: STAGE_LOCAL_BASE + i,
             name: format!("stage_{i}"),
             ty: Type::Any,
             mutable: false,
             init: Some(Expr::Closure {
+                type_params: Vec::new(),
+                byte_offset: 0,
                 func_id: STAGE_FUNC_BASE + i,
                 params: Vec::new(),
                 return_type: Type::Named("Cell".to_string()),
-                body: vec![Stmt::Return(Some(Expr::New {
-                    byte_end: 0,
-                    class_name: "Cell".to_string(),
-                    args: vec![Expr::Number(i as f64)],
-                    type_args: Vec::new(),
-                    byte_offset: 0,
-                    cap_args_appended: 0,
-                }))],
+                body: vec![Stmt::Return(
+                    Some(Expr::New {
+                        byte_end: 0,
+                        class_name: "Cell".to_string(),
+                        args: vec![Expr::Number(i as f64)],
+                        type_args: Vec::new(),
+                        byte_offset: 0,
+                        cap_args_appended: 0,
+                    }),
+                    0,
+                )],
                 captures: Vec::new(),
                 mutable_captures: Vec::new(),
                 captures_this: false,
                 captures_new_target: false,
+                construct_only: false,
                 enclosing_class: None,
                 is_arrow: true,
                 is_async: false,
@@ -430,6 +450,7 @@ fn the_hot_cache_read_is_marked_gc_leaf_in_bodies_without_root_slots() {
     }
     let mut module = Module::new("rootless.ts");
     module.functions = vec![Function {
+        byte_offset: 0,
         id: WALK_ID,
         name: "rootless".to_string(),
         type_params: Vec::new(),
@@ -438,13 +459,16 @@ fn the_hot_cache_read_is_marked_gc_leaf_in_bodies_without_root_slots() {
         // A self-call keeps the body's entry stack check (a leaf body that
         // cannot recurse drops it, `expr::stack_guard::finish_stack_guard`),
         // and with it the hot-cache read this test inspects.
-        body: vec![Stmt::Return(Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::FuncRef(WALK_ID)),
-            args: Vec::new(),
-            type_args: Vec::new(),
-            byte_offset: 0,
-        }))],
+        body: vec![Stmt::Return(
+            Some(Expr::Call {
+                byte_end: 0,
+                callee: Box::new(Expr::FuncRef(WALK_ID)),
+                args: Vec::new(),
+                type_args: Vec::new(),
+                byte_offset: 0,
+            }),
+            0,
+        )],
         is_async: false,
         is_generator: false,
         is_strict: true,
@@ -453,6 +477,7 @@ fn the_hot_cache_read_is_marked_gc_leaf_in_bodies_without_root_slots() {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     module.init_kind = ModuleInitKind::Eager;
     let ir = ir_for_target(module, "arm64-apple-macosx15.0.0");

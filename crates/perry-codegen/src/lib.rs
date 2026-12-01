@@ -3,6 +3,7 @@
 //! Produces textual LLVM IR (`.ll`) from Perry's HIR, then shells out to
 //! `clang -c` to build an object file linked against `libperry_runtime.a`.
 //! This is Perry's sole native code generation backend (since v0.5.0).
+#![deny(unsafe_op_in_unsafe_fn)]
 
 /// The Android API level Perry compiles and links for (the NDK `<triple><api>`
 /// spelling, the versioned LLVM triple, the app templates' `minSdk`). 29
@@ -26,6 +27,7 @@ pub(crate) mod collectors;
 pub use collectors::life_census::enabled as life_census_enabled;
 pub(crate) mod concat_site_cache;
 pub mod debug_info;
+pub mod debug_units;
 #[cfg(feature = "llvm-inprocess")]
 pub(crate) mod dialect;
 pub(crate) mod eh_mode;
@@ -119,7 +121,8 @@ pub mod typed_feedback_profile;
 pub(crate) mod typed_shape;
 pub mod types;
 pub mod unit_cache;
-// DESIGN-p4l4 VR-3a: record bindings as their fields, before lowering.
+pub(crate) mod unknown_ui_calls;
+// VR-3a: record bindings as their fields, before lowering.
 mod value_records;
 #[cfg(feature = "target-wasi")]
 pub mod wasi_toolchain;
@@ -134,14 +137,14 @@ pub use codegen::{
     context_free_ctor_param_count, decode_static_seed, encode_static_seed, module_birth_shapes,
     namespace_member_class_key, namespace_member_func_key, namespace_member_var_key,
     resolve_target_triple, take_module_static_seeds, target_os_of, user_function_symbol,
-    AppMetadata, BirthProto, BirthShape, CompileOptions, ConstFnBirth, ConstructorContracts,
-    CtorAbi, DefinedClassShape, DirectAbi, ElisionFacts, ExportedObjectLiteralCapability,
-    FactsArrRep, FactsBody, FactsClass, FactsElemRep, FactsElementRead, FactsEnc, FactsField,
-    FactsFieldReadCall, FactsIndexedOwner, FactsNumericExpr, FactsNumericFunction, FactsRecRep,
-    FactsRecordBirth, FactsRecordFn, FactsRecordLanes, FactsRecordLayout, FactsRecv, FactsRep,
-    FactsSignature, FpContractMode, ImportedClass, ImportedObjectLiteral,
-    ImportedObjectLiteralMethod, ModuleBirth, NamespaceEntry, NamespaceEntryKind,
-    ObjectLiteralMethodCandidate, ProgramClassShapeIds, ProgramFactsView,
+    AccessorKind, AppMetadata, BirthProto, BirthShape, CompileOptions, ConstFnBirth,
+    ConstructorContracts, CtorAbi, DefinedClassShape, DirectAbi, ElisionFacts,
+    ExportedObjectLiteralCapability, FactsArrRep, FactsBody, FactsClass, FactsElemRep,
+    FactsElementRead, FactsEnc, FactsField, FactsFieldReadCall, FactsIndexedOwner,
+    FactsNumericExpr, FactsNumericFunction, FactsRecRep, FactsRecordBirth, FactsRecordFn,
+    FactsRecordLanes, FactsRecordLayout, FactsRecv, FactsRep, FactsSignature, FpContractMode,
+    ImportedClass, ImportedObjectLiteral, ImportedObjectLiteralMethod, ModuleBirth, NamespaceEntry,
+    NamespaceEntryKind, ObjectLiteralMethodCandidate, ProgramClassShapeIds, ProgramFactsView,
     ResolvedConstructorContracts, TypedMasks, STATIC_SEED_FORMAT, TARGET_NAMES,
 };
 // #10399: worker entries supplied by the driver before module codegen.
@@ -164,7 +167,11 @@ pub use layout_desc::create_families::{
     name_computed_class_fields, program_proto_exports, program_proto_exports_key,
     set_program_proto_exports,
 };
-pub use proto_constants::{program_proto_census_key, set_program_proto_census};
+pub use expr::array_proto_guard::{program_array_chain_facts_key, set_program_array_chain_facts};
+pub use proto_constants::{
+    program_proto_census_key, program_shadow_writes_key, set_program_proto_census,
+    set_program_shadow_writes, ClassShadowWrites,
+};
 // #11394: whole-program set of methods written onto a builtin prototype.
 pub use lower_call::property_get::patched_proto::{
     program_patched_proto_methods, set_program_patched_proto_methods,

@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 // LoadLibraryW + GetProcAddress in `crate::dpi_compat`. See
 // `docs/src/platforms/windows-7.md`.
 
-extern "C" {
+unsafe extern "C" {
     fn js_closure_call0(closure: *const u8, this: perry_ffi::JsThis) -> f64;
     fn js_nanbox_get_pointer(value: f64) -> i64;
     fn js_callback_timer_tick() -> i32;
@@ -263,6 +263,8 @@ fn service_runtime_deadlines() {
         js_interval_timer_tick();
     }
     perry_runtime::event_pump::perry_poll();
+    // Turn this thread's turnloop: fetch / node:http progress only on a turn.
+    perry_runtime::event_pump::js_loop_turn_nonblocking();
     // Preserve the previous 2 ms incremental-GC maintenance budget, but run it
     // at a deadline/wake boundary instead of after a fixed UI timer message.
     unsafe {
@@ -742,7 +744,7 @@ pub fn app_run(app_handle: i64) {
         // Register UI function pointers for geisterhand dispatch
         #[cfg(feature = "geisterhand")]
         {
-            extern "C" {
+            unsafe extern "C" {
                 fn perry_geisterhand_register_state_set(f: extern "C" fn(i64, f64));
                 fn perry_geisterhand_register_screenshot_capture(
                     f: extern "C" fn(*mut usize) -> *mut u8,
@@ -862,7 +864,7 @@ pub fn app_run(app_handle: i64) {
                     crate::media_playback::pump_tick();
                     #[cfg(feature = "geisterhand")]
                     {
-                        extern "C" {
+                        unsafe extern "C" {
                             fn perry_geisterhand_pump();
                         }
                         perry_geisterhand_pump();
@@ -1251,7 +1253,7 @@ pub fn app_set_vibrancy(app_handle: i64, value_ptr: *const u8) {
                     // #[link] so the cargo-test harness link resolves too
                     // (the final app link adds dwmapi.lib itself).
                     #[link(name = "dwmapi")]
-                    extern "system" {
+                    unsafe extern "system" {
                         fn DwmExtendFrameIntoClientArea(
                             hwnd: isize,
                             margins: *const [i32; 4],
@@ -1832,7 +1834,7 @@ pub fn register_global_hotkey(key_ptr: *const u8, modifiers: f64, callback: f64)
     #[cfg(target_os = "windows")]
     {
         unsafe {
-            extern "system" {
+            unsafe extern "system" {
                 fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
             }
             RegisterHotKey(0, id, win_mods, vk as u32);
@@ -1851,7 +1853,7 @@ pub fn get_app_icon(_path_ptr: *const u8) -> i64 {
 // Phase 2 v3.3: cross-platform showToast / setText wiring.
 // ============================================================================
 
-extern "C" {
+unsafe extern "C" {
     /// Defined in `perry-runtime/src/ui_text_registry.rs`. Stores the passed
     /// handler in an AtomicPtr consulted by `perry_arkts_show_toast` on each
     /// call. No-op when `ohos-napi` feature is active.

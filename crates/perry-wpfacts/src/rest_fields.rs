@@ -1,4 +1,4 @@
-//! I32 at rest, PR C (representation RFC §10.7; DESIGN-n1-at-rest §4): the
+//! I32 at rest, PR C (`internals/representation.md` §7): the
 //! I32 field lanes of a class.
 //!
 //! A class field whose representation is I32 (`FieldFacts::rep`, PR A: a
@@ -13,7 +13,8 @@
 //!
 //! **Admission** (`admit`), per class template:
 //! - the switch is on (`PERRY_REST_FIELDS`), the solve is whole-program (not
-//!   unit mode) and no interpreted code can run;
+//!   unit mode); interpreted code writes no prototype member (owner rule
+//!   2026-11-29) and is no gate;
 //! - the template is a class (or object-literal class) that neither escapes
 //!   nor is hard, keeps a fixed layout, adds no key after birth, is not a
 //!   per-evaluation class, and has no heritage either way: no parent (its
@@ -49,9 +50,9 @@
 
 use crate::bindings::Rep;
 use crate::derive::TemplateFacts;
-use crate::gen::Gen;
 use crate::model::{Cons, Key, Model, NodeId, TmplId, Tok, TOP};
 use crate::pts::{FxHashMap, FxHashSet};
+use crate::r#gen::Gen;
 
 /// `PERRY_REST_FIELDS=0` turns the field lanes off.
 pub(crate) fn enabled() -> bool {
@@ -92,13 +93,20 @@ fn use_of(m: &Model, c: &Cons, reads: &FxHashSet<NodeId>) -> Option<String> {
         Cons::MCall { .. }
         | Cons::Identity { .. }
         | Cons::Raise { .. }
+        | Cons::HandRaise { .. }
         | Cons::Guard { .. }
         | Cons::Defined { .. }
         | Cons::NotNullish { .. }
         | Cons::NotBuffer { .. }
+        | Cons::NotObjectProto { .. }
+        | Cons::NotError { .. }
         | Cons::NotRegExp { .. }
         | Cons::NotNull { .. }
         | Cons::RecordEntry { .. }
+        | Cons::ArrayRecordEntry { .. }
+        | Cons::SpreadOther { .. }
+        | Cons::SpreadPosSrc { .. }
+        | Cons::SpreadForeign { .. }
         | Cons::TypeIs { .. }
         | Cons::NotUndefined { .. }
         | Cons::Falsy { .. }
@@ -142,6 +150,7 @@ fn object_use(c: &Cons) -> Option<NodeId> {
         Cons::StoreIndexed { o, .. }
         | Cons::StoreKeyed { o, .. }
         | Cons::DefineKeyed { o, .. }
+        | Cons::DeleteKeyed { o, .. }
         | Cons::DefineAnyKey { o, .. }
         | Cons::DefineAll { o, .. }
         | Cons::DefineDesc { o, .. } => Some(o),
@@ -193,7 +202,7 @@ fn observes_this(e: &perry_hir::Expr) -> bool {
     if matches!(
         e,
         Expr::This
-            | Expr::SuperCall(_)
+            | Expr::SuperCall(_, _)
             | Expr::SuperCallSpread(_)
             | Expr::SuperMethodCall { .. }
             | Expr::SuperMethodCallSpread { .. }
@@ -250,12 +259,8 @@ fn tmpl_refusal(
     g: &Gen<'_>,
     t: &TemplateFacts,
     extended: &FxHashSet<u32>,
-    interpreted: bool,
 ) -> Option<&'static str> {
     let m = &g.m;
-    if interpreted {
-        return Some("interpreter");
-    }
     if t.escape.is_some() {
         return Some("escaped");
     }
@@ -315,7 +320,6 @@ fn field_refusal(f: &crate::derive::FieldFacts) -> Option<&'static str> {
 pub(crate) fn admit(
     g: &Gen<'_>,
     templates: &mut [TemplateFacts],
-    interpreted: bool,
 ) -> Vec<String> {
     let m = &g.m;
     if !m.rest_fields || m.aborted || m.unit_mode {
@@ -331,7 +335,7 @@ pub(crate) fn admit(
         if t.class_id.is_none() || !t.fields.iter().any(|f| lane_rep(m, f.rep)) {
             continue;
         }
-        match tmpl_refusal(g, t, &extended, interpreted) {
+        match tmpl_refusal(g, t, &extended) {
             Some(w) => {
                 why.insert(t.id, w.to_string());
             }
@@ -452,8 +456,12 @@ fn mixed_reads(
     let mut buf = Vec::new();
     loop {
         let mut changed = false;
-        for rs in &g.read_sites {
-            if rs.byte_offset == 0 || rs.is_call || rs.value_call {
+        for rs in g.read_sites.iter().chain(
+            g.store_sites
+                .iter()
+                .filter(|s| s.access == crate::derive::Access::UpdateGet),
+        ) {
+            if rs.is_call || rs.value_call {
                 continue;
             }
             let key = m.atoms[rs.key as usize].clone();
@@ -528,8 +536,12 @@ pub(crate) fn export_reads(
     let copies = crate::rest_elems::node_copies(m);
     let mut buf = Vec::new();
     let mut found: FxHashMap<(u32, u32), u32> = FxHashMap::default();
-    for rs in &g.read_sites {
-        if rs.byte_offset == 0 || rs.is_call || rs.value_call {
+    for rs in g.read_sites.iter().chain(
+        g.store_sites
+            .iter()
+            .filter(|s| s.access == crate::derive::Access::UpdateGet),
+    ) {
+        if rs.is_call || rs.value_call {
             continue;
         }
         let key = m.atoms[rs.key as usize].as_str();

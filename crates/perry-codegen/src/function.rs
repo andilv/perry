@@ -795,6 +795,15 @@ impl LlFunction {
         slot
     }
 
+    /// An entry-block slot of `ty` initialized to `zeroinitializer`, so every
+    /// reachable use, however lazily it allocated the slot, reads zero first.
+    pub fn alloca_entry_zeroed(&mut self, ty: LlvmType) -> String {
+        let slot = self.alloca_entry(ty);
+        self.entry_allocas
+            .push(format!("  store {} zeroinitializer, ptr {}", ty, slot));
+        slot
+    }
+
     pub fn entry_init_call_ptr(&mut self, func_name: &str) -> String {
         let slot = self.alloca_entry(crate::types::PTR);
         let result_reg = format!("%r{}", self.reg_counter.next());
@@ -1004,6 +1013,14 @@ impl LlFunction {
     /// The compilation's call-effect table this function is lowered under.
     pub(crate) fn gc_effects(&self) -> Arc<crate::gc_call_effects::GcEffects> {
         self.reg_counter.gc_effects()
+    }
+
+    /// A new function of the same module, registries shared, for a body a
+    /// lowering context emits outside the function it is lowering.
+    pub(crate) fn sibling(&self, name: impl Into<String>, return_type: LlvmType) -> LlFunction {
+        let f = Self::new_with_fp_flags(name, return_type, Vec::new(), self.fp_flags);
+        f.reg_counter.share_module_state(&self.reg_counter);
+        f
     }
 
     /// Install the module's `JsFunctionInfo` state (`crate::fn_info`).

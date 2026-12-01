@@ -279,7 +279,11 @@ pub(crate) fn lower_let(
     // Only fires for non-mutable lets (reassignment would invalidate
     // the alias relationship).
     if !mutable {
-        if let Some(perry_hir::Expr::IndexGet { object, index, .. }) = init {
+        if let Some(
+            perry_hir::Expr::IndexGet { object, index, .. }
+            | perry_hir::Expr::RegionOut { object, index, .. },
+        ) = init
+        {
             if let perry_hir::Expr::LocalGet(const_id) = object.as_ref() {
                 if ctx.flat_const_arrays.contains_key(const_id) {
                     ctx.array_row_aliases
@@ -316,7 +320,7 @@ pub(crate) fn lower_let(
                     .then_some(perry_hir::types::Type::Number)
             })
             .unwrap_or_else(|| ty.clone())
-    } else if matches!(ty, perry_hir::types::Type::Array(ref elem) if matches!(**elem, perry_hir::types::Type::Any))
+    } else if matches!(ty, perry_hir::types::Type::Array(elem) if matches!(**elem, perry_hir::types::Type::Any))
     {
         // Also refine Array<Any> when the init provides more
         // specific element type info. Object.keys() returns
@@ -629,7 +633,11 @@ pub(crate) fn lower_let(
 
     // Keep non-escaping uppercase results virtual for fused consumers while
     // snapshotting the receiver against later source-local writes.
-    if let Some(perry_hir::Expr::Call { callee, args, .. }) = init {
+    if let Some(
+        perry_hir::Expr::Call { callee, args, .. }
+        | perry_hir::Expr::RegionCall { callee, args, .. },
+    ) = init
+    {
         if ctx.fusible_uppercase_locals.contains(&id)
             && args.is_empty()
             && matches!(
@@ -673,7 +681,11 @@ pub(crate) fn lower_let(
     // small constant-index reads does not need an ArrayHeader or unobserved
     // substring allocations. The escape collector admits this exact shape and
     // rejects `.length`, mutation, captures, and dynamic indices.
-    if let Some(perry_hir::Expr::Call { callee, args, .. }) = init {
+    if let Some(
+        perry_hir::Expr::Call { callee, args, .. }
+        | perry_hir::Expr::RegionCall { callee, args, .. },
+    ) = init
+    {
         if ctx.non_escaping_arrays.contains_key(&id) && is_scalar_split(ctx, callee, args) {
             let perry_hir::Expr::PropertyGet { object, .. } = callee.as_ref() else {
                 unreachable!();
@@ -1185,8 +1197,8 @@ pub(crate) fn lower_let(
     let canonical_safe_local = i32_safe_local
         || ctx.native_facts.int_valued_ta_locals().contains(&id)
         || ctx.native_facts.loop_bounded_i32_locals().contains(&id);
-    // "Should we?" is the whole-program facts' answer (representation RFC
-    // §10.3, P1; `codegen/facts_rep.rs`): a local they cover takes an i32
+    // "Should we?" is the whole-program facts' answer (`internals/representation.md`
+    // §3, P1; `codegen/facts_rep.rs`): a local they cover takes an i32
     // slot exactly when they give it `I32`, which carries int demand (an
     // index, a bitwise operand, `Math.imul` reached along copies). A counter
     // that only feeds double arithmetic (#7128, `15_mandelbrot`) is `F64`

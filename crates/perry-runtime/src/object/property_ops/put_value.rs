@@ -33,7 +33,7 @@ unsafe fn write_fast_path_receiver_kind_ok(
 /// Assignment PutValue for a property reference. Returns the assigned RHS value
 /// on success or sloppy failure, and throws TypeError when strict code attempts
 /// a failed [[Set]].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_put_value_set(
     target: f64,
     key: f64,
@@ -416,7 +416,9 @@ fn getter_only_accessor_owner_name(receiver: f64, key: &str) -> Option<String> {
             let class_id =
                 crate::object::js_object_get_class_id(recv.as_pointer::<crate::ObjectHeader>());
             return Some(
-                crate::object::class_name_for_id(class_id).unwrap_or_else(|| "Object".to_string()),
+                crate::object::class_name_for_id(class_id)
+                    .or_else(|| inherited_constructor_name(receiver))
+                    .unwrap_or_else(|| "Object".to_string()),
             );
         }
         if crate::object::get_property_attrs(addr, key).is_some() {
@@ -425,6 +427,58 @@ fn getter_only_accessor_owner_name(receiver: f64, key: &str) -> Option<String> {
         cur.set_nanbox_f64(crate::object::js_object_get_prototype_of(v));
     }
     None
+}
+
+/// The `name` of the function a receiver's chain holds as its data
+/// `constructor`, as node names a built-in instance (`#<Collator>`). Never runs
+/// an accessor.
+fn inherited_constructor_name(receiver: f64) -> Option<String> {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver = scope.root_nanbox_f64(receiver);
+    if chain_may_run_user_code(receiver.get_nanbox_f64(), "constructor") {
+        return None;
+    }
+    let constructor = scope.root_nanbox_f64(unsafe {
+        crate::value::js_get_property(
+            receiver.get_nanbox_f64(),
+            b"constructor".as_ptr() as i64,
+            11,
+        )
+    });
+    if !crate::JSValue::from_bits(constructor.get_nanbox_f64().to_bits()).is_pointer()
+        || chain_may_run_user_code(constructor.get_nanbox_f64(), "name")
+    {
+        return None;
+    }
+    let name = unsafe {
+        crate::value::js_get_property(constructor.get_nanbox_f64(), b"name".as_ptr() as i64, 4)
+    };
+    if !crate::JSValue::from_bits(name.to_bits()).is_any_string() {
+        return None;
+    }
+    key_to_rust_string(name).filter(|name| !name.is_empty())
+}
+
+/// Whether reading `key` through `value`'s chain may run user code: an
+/// accessor, a Proxy, or a chain too deep to scan.
+fn chain_may_run_user_code(value: f64, key: &str) -> bool {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let cur = scope.root_nanbox_f64(value);
+    for _ in 0..64 {
+        let v = cur.get_nanbox_f64();
+        if crate::proxy_hooks::proxy_is_proxy(v) != 0 {
+            return true;
+        }
+        let js = crate::JSValue::from_bits(v.to_bits());
+        if !js.is_pointer() {
+            return false;
+        }
+        if crate::object::get_accessor_descriptor(js.as_pointer::<u8>() as usize, key).is_some() {
+            return true;
+        }
+        cur.set_nanbox_f64(crate::object::js_object_get_prototype_of(v));
+    }
+    true
 }
 
 #[cfg(test)]
@@ -446,7 +500,7 @@ pub(crate) const IC_SLOT_OVERFLOW_BIT: u32 = 1 << 30;
 ///
 /// # Safety
 /// `dir` is this agent's shape directory or `PERRY_EMPTY_SHAPE_DIR`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_put_value_set_dynamic(
     dir: *const u8,
     target: f64,
@@ -718,11 +772,12 @@ unsafe fn table_first_append(
     let owner = scope.root_raw_mut_ptr(obj);
     let value = scope.root_nanbox_f64(value);
     let key = scope.root_nanbox_u64(atom);
-    let t =
-        crate::object::overflow::start_empty(owner.get_raw_mut_ptr::<crate::ObjectHeader>(), live);
+    let t = owner.with_mut_ptr::<crate::ObjectHeader, _>(|owner_ptr| {
+        crate::object::overflow::start_empty(owner_ptr, live)
+    });
     // Direct to the inner install: the out-of-line wrapper (overflow::install)
     // would put a call on this hot first append.
-    let o = owner.get_raw_mut_ptr::<crate::ObjectHeader>();
+    let o = owner.with_mut_ptr::<crate::ObjectHeader, _>(|owner_ptr| owner_ptr);
     let meta = crate::meta_read!(crate::meta_obj_from_storage!(o as *mut _, t));
     crate::object::overflow::home::install_in::<false>(o as usize, meta, t);
     if (*t).length < (*t).capacity {
@@ -734,7 +789,7 @@ unsafe fn table_first_append(
         );
         return value.get_nanbox_f64();
     }
-    let obj = owner.get_raw_mut_ptr::<crate::ObjectHeader>();
+    let obj = owner.with_mut_ptr::<crate::ObjectHeader, _>(|owner_ptr| owner_ptr);
     crate::object::overflow::store_unfixed_routed(
         obj,
         (atom & POINTER_MASK) as *const crate::StringHeader,
@@ -847,7 +902,7 @@ mod tests {
         };
 
         for (handle, value) in [(&first_handle, 11.0), (&second_handle, 29.0)] {
-            let obj = handle.get_raw_mut_ptr::<crate::ObjectHeader>();
+            let obj = handle.with_mut_ptr::<crate::ObjectHeader, _>(|handle_ptr| handle_ptr);
             let before = unsafe { crate::object::shapes::object_shape_stamp(obj) };
             assert!(!unsafe { crate::object::overflow::has_overflow(obj) });
             assert_eq!(
@@ -862,7 +917,7 @@ mod tests {
                 },
                 value
             );
-            let obj = handle.get_raw_mut_ptr::<crate::ObjectHeader>();
+            let obj = handle.with_mut_ptr::<crate::ObjectHeader, _>(|handle_ptr| handle_ptr);
             assert!(
                 unsafe { crate::object::overflow::has_overflow(obj) },
                 "the computed key is an overflow entry"
@@ -880,11 +935,13 @@ mod tests {
         assert_eq!(crate::object::shapes::test_cached_transition_stamps(), 0);
         // The first receiver's entry is its own.
         assert_eq!(
-            read(first_handle.get_raw_mut_ptr::<crate::ObjectHeader>()),
+            first_handle
+                .with_mut_ptr::<crate::ObjectHeader, _>(|first_handle_ptr| read(first_handle_ptr)),
             11.0
         );
 
-        let user_class = user_class_handle.get_raw_mut_ptr::<crate::ObjectHeader>();
+        let user_class = user_class_handle
+            .with_mut_ptr::<crate::ObjectHeader, _>(|user_class_handle_ptr| user_class_handle_ptr);
         assert_eq!(
             unsafe {
                 js_put_value_set_dynamic(
@@ -898,7 +955,9 @@ mod tests {
             47.0
         );
         assert_eq!(
-            read(user_class_handle.get_raw_mut_ptr::<crate::ObjectHeader>()),
+            user_class_handle.with_mut_ptr::<crate::ObjectHeader, _>(|user_class_handle_ptr| read(
+                user_class_handle_ptr
+            )),
             47.0
         );
         assert_eq!(crate::object::test_transition_fast_hits(), 0);
@@ -1221,7 +1280,7 @@ fn object_array_numeric_write_slots(
 /// `object_array_numeric_write_slots` — spill lanes included. On success,
 /// writes each resolved lane into `out_lanes` in the emitter's encoding
 /// (`(slot + 1) | spill_flag`) and returns 1.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_object_array_keytable_write_guard(
     array: f64,
     key_table: f64,
@@ -1294,7 +1353,7 @@ pub extern "C" fn js_object_array_keytable_write_guard(
 /// shapes after this function validates them. A finite double is a canonical
 /// value for an `F64` lane and an ordinary Number for an `Any` lane, so no
 /// lane of the receivers' shapes can reject these stores.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_object_array_numeric_write_guard(
     array: f64,
     key_1: f64,
@@ -1325,7 +1384,7 @@ pub extern "C" fn js_object_array_numeric_write_guard(
 /// same packed-lane ABI as [`js_object_array_numeric_write_guard`], but proves
 /// exactly `receiver_start..receiver_end`; generated code retains the array
 /// base pointer and uses the original absolute element index.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_object_array_numeric_write_range_guard(
     array: f64,
     key_1: f64,
@@ -1359,7 +1418,7 @@ pub extern "C" fn js_object_array_numeric_write_range_guard(
 /// Preserve the #6811 internal ABI for cached generated objects. New codegen
 /// uses [`js_object_array_numeric_write_guard`], but an object cache entry
 /// produced before the runtime rebuild may still reference this symbol.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_object_array_numeric_write2_guard(
     array: f64,
     key_1: f64,

@@ -125,7 +125,7 @@ pub fn check_escapes_in_stmts(
             Stmt::Expr(e) | Stmt::Throw(e) => {
                 check_escapes_in_expr(e, candidates, classes, escaped)
             }
-            Stmt::Return(opt) => {
+            Stmt::Return(opt, _) => {
                 if let Some(e) = opt {
                     check_escapes_in_expr(e, candidates, classes, escaped);
                 }
@@ -179,6 +179,7 @@ pub fn check_escapes_in_stmts(
             Stmt::Switch {
                 discriminant,
                 cases,
+                ..
             } => {
                 check_escapes_in_expr(discriminant, candidates, classes, escaped);
                 for case in cases {
@@ -465,7 +466,7 @@ pub fn check_escapes_in_expr(
         // outright (ptr_shape rule 5), so no proven-path read is affected.
         Expr::Delete(operand) => {
             match operand.as_ref() {
-                Expr::PropertyGet { object, .. } | Expr::IndexGet { object, .. } => {
+                Expr::PropertyGet { object, .. } | Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. } => {
                     if let Expr::LocalGet(id) = object.as_ref() {
                         if candidates.contains_key(id) {
                             escaped.insert(*id);
@@ -487,7 +488,7 @@ pub fn check_escapes_in_expr(
         Expr::Unary { operand, .. }
         | Expr::Void(operand)
         | Expr::TypeOf(operand)
-        | Expr::Await(operand)
+        | Expr::Await(operand, _)
         | Expr::StringCoerce(operand) | Expr::TemplateStringCoerce(operand)
         | Expr::ObjectCoerce(operand)
         | Expr::BooleanCoerce(operand)
@@ -550,13 +551,13 @@ pub fn check_escapes_in_expr(
         Expr::Conditional {
             condition,
             then_expr,
-            else_expr,
+            else_expr, ..
         } => {
             check_escapes_in_expr(condition, candidates, classes, escaped);
             check_escapes_in_expr(then_expr, candidates, classes, escaped);
             check_escapes_in_expr(else_expr, candidates, classes, escaped);
         }
-        Expr::Call { callee, args, .. } => {
+        Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } => {
             // Method-call form: `local.method(...)` needs a real heap `this`
             // pointer unless a conservative method summary proves that the
             // body is just a numeric expression over `this.field`, literals,
@@ -623,7 +624,7 @@ pub fn check_escapes_in_expr(
                 check_escapes_in_expr(a, candidates, classes, escaped);
             }
         }
-        Expr::IndexGet { object, index , .. } => {
+        Expr::IndexGet { object, index , .. } | Expr::RegionOut { object, index, .. } => {
             check_escapes_in_expr(object, candidates, classes, escaped);
             check_escapes_in_expr(index, candidates, classes, escaped);
         }
@@ -754,8 +755,6 @@ pub fn check_escapes_in_expr(
             check_escapes_in_expr(value, candidates, classes, escaped);
         }
         Expr::MathPow(a, b)
-        | Expr::PathJoin(a, b)
-        | Expr::PathWin32Join(a, b)
         | Expr::ObjectIs(a, b)
         | Expr::ObjectHasOwn(a, b) => {
             check_escapes_in_expr(a, candidates, classes, escaped);
@@ -766,7 +765,7 @@ pub fn check_escapes_in_expr(
                 check_escapes_in_expr(v, candidates, classes, escaped);
             }
         }
-        Expr::PathWin32 { args, .. } => {
+        Expr::PathJoin(args) | Expr::PathWin32Join(args) | Expr::PathWin32 { args, .. } => {
             for v in args {
                 check_escapes_in_expr(v, candidates, classes, escaped);
             }
@@ -841,7 +840,7 @@ pub fn check_escapes_in_expr(
                 check_escapes_in_expr(r, candidates, classes, escaped);
             }
         }
-        Expr::SuperCall(args)
+        Expr::SuperCall(args, _)
         | Expr::StaticMethodCall { args, .. }
         | Expr::SuperMethodCall { args, .. } => {
             for a in args {
@@ -876,7 +875,7 @@ pub fn check_escapes_in_expr(
             home,
             key,
             receiver,
-            args,
+            args, ..
         } => {
             check_escapes_in_expr(home, candidates, classes, escaped);
             check_escapes_in_expr(key, candidates, classes, escaped);

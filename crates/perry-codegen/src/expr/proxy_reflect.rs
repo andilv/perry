@@ -604,6 +604,7 @@ fn same_put_value_receiver_expr(target: &Expr, receiver: &Expr) -> bool {
                 object: a_object,
                 method: a_method,
                 args: a_args,
+                ..
             },
             Expr::NativeMethodCall {
                 module: b_module,
@@ -611,6 +612,7 @@ fn same_put_value_receiver_expr(target: &Expr, receiver: &Expr) -> bool {
                 object: b_object,
                 method: b_method,
                 args: b_args,
+                ..
             },
         ) => {
             a_module == b_module
@@ -644,8 +646,18 @@ fn same_put_value_receiver_expr(target: &Expr, receiver: &Expr) -> bool {
                 object: a_object,
                 index: a_index,
                 ..
+            }
+            | Expr::RegionOut {
+                object: a_object,
+                index: a_index,
+                ..
             },
             Expr::IndexGet {
+                object: b_object,
+                index: b_index,
+                ..
+            }
+            | Expr::RegionOut {
                 object: b_object,
                 index: b_index,
                 ..
@@ -730,7 +742,7 @@ pub(crate) fn put_value_index_fast_path(
     // `js_put_value_set`.
     let key_is_static_string_or_symbol = matches!(
         key,
-        Expr::String(_) | Expr::WtfString(_) | Expr::SymbolFor(_)
+        Expr::String(_) | Expr::WtfString(_) | Expr::SymbolFor(_) | Expr::WellKnownSymbol(_)
     ) || is_string_expr(ctx, key);
     // Representation-selection Phase 2: a receiver statically typed as a
     // numeric typed array also belongs on `index_set::lower`'s typed-array
@@ -952,7 +964,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             element_offset,
             ..
         } => {
-            // Value records' check mode (DESIGN-p4l4 §10.1): a store into a copy.
+            if let Expr::String(k) = key.as_ref() {
+                if same_put_value_receiver_expr(target, receiver)
+                    && super::property_set::attributed_class_key(ctx, target, k)
+                {
+                    return super::property_set::lower_runtime_property_set_by_name(
+                        ctx, target, k, value, *strict,
+                    );
+                }
+            }
+            // Value records' check mode: a store into a copy.
             super::record_witness::store_into_copy(ctx, target)?;
             // Check mode: a store the facts took to be in bounds.
             super::index_get::array_rep::witness_in_bounds_store(

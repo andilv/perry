@@ -11,13 +11,13 @@ use crate::ir::*;
 
 impl LoweringContext {
     // #854: single-arg constructor (delegates to `with_class_id_start`).
-    // Currently only exercised from the `#[cfg(test)]` lowering tests, so it
-    // reads as dead in a non-test build. Kept as the canonical entry point.
-    #[allow(dead_code)]
+    // Only the lowering tests call it.
+    #[cfg(test)]
     pub fn new(source_file_path: impl Into<String>) -> Self {
         Self::with_class_id_start(source_file_path, 1)
     }
 
+    #[cfg(test)]
     pub fn with_class_id_start(
         source_file_path: impl Into<String>,
         start_class_id: ClassId,
@@ -94,6 +94,7 @@ impl LoweringContext {
             current_class_scope_depth: None,
             current_class_inner_name: None,
             pending_class_inner_name: None,
+            enclosing_class_inner_names: Vec::new(),
             class_expr_self_bindings: Vec::new(),
             class_decl_self_binding_wanted: false,
             class_decl_self_binding: None,
@@ -209,12 +210,14 @@ impl LoweringContext {
             class_method_return_types: Vec::new(),
             class_captures: Vec::new(),
             run_once_class_spans: HashSet::new(),
+            construct_only_fn_spans: HashSet::new(),
             enum_image_sites: HashMap::new(),
             enum_object_locals: HashMap::new(),
             enum_initializer_scope: None,
             class_env_classes: HashSet::new(),
             class_env_guarded: HashSet::new(),
             pending_fresh_class_expr: false,
+            pending_class_static_this: None,
             body_class_expr_captures: Vec::new(),
             let_class_aliases: Vec::new(),
             global_class_aliases: HashSet::new(),

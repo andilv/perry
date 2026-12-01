@@ -106,7 +106,7 @@ pub(crate) fn declared_kind(ctx: &FnCtx<'_>, object: &Expr) -> Option<u8> {
 fn key_is_element_candidate(ctx: &FnCtx<'_>, index: &Expr) -> bool {
     !matches!(
         index,
-        Expr::String(_) | Expr::WtfString(_) | Expr::SymbolFor(_)
+        Expr::String(_) | Expr::WtfString(_) | Expr::SymbolFor(_) | Expr::WellKnownSymbol(_)
     ) && !crate::type_analysis::is_string_expr(ctx, index)
         && !super::compare::is_proven_symbol_expr(ctx, index)
 }
@@ -527,7 +527,7 @@ fn emit_store(
 /// value, so a wrong hint costs speed, never an answer.
 pub(crate) fn yields_element(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
     match expr {
-        Expr::IndexGet { object, .. } => {
+        Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. } => {
             declared_kind(ctx, object).is_some_and(|kind| !is_bigint(kind))
         }
         Expr::LocalGet(id) => ctx.typed_element_locals.contains(id),

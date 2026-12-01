@@ -123,6 +123,10 @@ pub(crate) struct Outbound {
     /// Headers the transport adds after the caller's own (the in-process
     /// HTTPS server's forwarding token).
     pub(crate) extra: Vec<(String, String)>,
+    /// Keeps `request_handle` from being reissued while the exchange exists:
+    /// a worker's exchange runs on the loop thread, which no trace of the
+    /// request's heap sees.
+    pub(crate) _request_lease: Option<perry_ffi::NativeRegistrationLease>,
 }
 
 struct LoopJob(Box<dyn FnOnce() + Send>);
@@ -167,6 +171,7 @@ fn report_no_loop(request_handle: Handle) {
         code: NO_LOOP_CODE.to_string(),
         syscall: "connect".to_string(),
         errno: tl::errno_for_code(NO_LOOP_CODE) as i64,
+        peer: None,
     });
 }
 
@@ -280,6 +285,7 @@ fn prepare(request: Request<'_>) -> Result<Outbound, String> {
         tls,
         proxy,
         extra,
+        _request_lease: crate::client_payloads::request_lease(request.request_handle),
     })
 }
 
@@ -354,14 +360,20 @@ fn start(outbound: Outbound) {
 }
 
 pub(crate) fn continue_body(request: Handle, body: Vec<u8>) {
+    let lease = crate::client_payloads::request_lease(request);
     let _ = on_loop(move || {
+        let _lease = lease;
         if let Some(owner) = socket_owner(request) {
             native_client::continue_body(owner, request, body);
         }
     });
 }
 pub(crate) fn cancel(request: Handle) {
+    // A posted job may run after the request was collected: the lease keeps
+    // its id from naming a newer request meanwhile.
+    let lease = crate::client_payloads::request_lease(request);
     let _ = on_loop(move || {
+        let _lease = lease;
         if let Some(owner) = socket_owner(request) {
             native_client::cancel(owner, request);
         }
@@ -390,7 +402,7 @@ pub fn purge_agent(handle: Handle) {
 /// A deferred request timeout is an ordinary runtime Timeout callback. It
 /// owns its callback on the current JS heap; no HTTP timer identity map.
 pub(crate) fn arm_request_timeout(request: Handle, ms: u64) {
-    extern "C" {
+    unsafe extern "C" {
         fn js_perry_schedule_native_timeout(callback: i64, delay: f64) -> i64;
         fn js_timer_unref(timer: i64);
     }
@@ -403,7 +415,7 @@ pub(crate) fn arm_request_timeout(request: Handle, ms: u64) {
         perry_ffi::set_closure_capture_f64(
             callback.get() as *mut perry_ffi::RawClosureHeader,
             0,
-            request as f64,
+            crate::client_payloads::handle_capture(request),
         );
         let timer = js_perry_schedule_native_timeout(callback.get(), ms as f64);
         js_timer_unref(timer);
@@ -413,14 +425,16 @@ unsafe extern "C" fn deferred_timeout(
     closure: *const perry_ffi::RawClosureHeader,
     _: perry_ffi::JsThis,
 ) -> f64 {
-    let request = perry_ffi::closure_capture_f64(closure, 0) as Handle;
-    if perry_ffi::get_handle::<ClientRequestHandle>(request).is_some_and(|req| !req.completed) {
-        DEFERRED_FIRED.fetch_add(1, Ordering::Relaxed);
-        push_event(PendingHttpEvent::Timeout {
-            request_handle: request,
-        });
+    unsafe {
+        let request = crate::client_payloads::capture_handle_at(closure, 0);
+        if perry_ffi::get_handle::<ClientRequestHandle>(request).is_some_and(|req| !req.completed) {
+            DEFERRED_FIRED.fetch_add(1, Ordering::Relaxed);
+            push_event(PendingHttpEvent::Timeout {
+                request_handle: request,
+            });
+        }
+        f64::from_bits(JsValue::UNDEFINED.bits())
     }
-    f64::from_bits(JsValue::UNDEFINED.bits())
 }
 
 pub(crate) fn dispatch_supplied(request: Request<'_>, owner: f64, head: Vec<u8>) {

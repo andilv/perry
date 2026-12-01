@@ -381,7 +381,7 @@ fn returned_capture(
     ctx: &FnCtx<'_>,
     body: &[perry_hir::Stmt],
 ) -> Option<crate::fn_info::ReturnedCapture> {
-    let [perry_hir::Stmt::Return(Some(perry_hir::Expr::LocalGet(id)))] = body else {
+    let [perry_hir::Stmt::Return(Some(perry_hir::Expr::LocalGet(id)), _)] = body else {
         return None;
     };
     let &index = ctx.closure_captures.get(id)?;
@@ -1113,6 +1113,7 @@ pub(super) fn compile_closure(
         });
 
     let mut ctx = FnCtx {
+        compound_get: None,
         for_in_facts: Default::default(),
         for_in_snapshots: Default::default(),
         for_in_keys_locals: Default::default(),
@@ -1220,6 +1221,7 @@ pub(super) fn compile_closure(
         inline_ctor_return: Vec::new(),
         recv_run: None,
         recv_run_store_member: false,
+        fn_ctor_run: None,
         methods,
         module_globals,
         import_function_prefixes,
@@ -1294,7 +1296,6 @@ pub(super) fn compile_closure(
         namespace_member_nested: &cross_module.namespace_member_nested,
         cjs_interop_namespaces: &cross_module.cjs_interop_namespaces,
         namespace_member_origin_names: &cross_module.namespace_member_origin_names,
-        imported_async_funcs: &cross_module.imported_async_funcs,
         local_async_funcs: &cross_module.local_async_funcs,
         local_generator_funcs: &cross_module.local_generator_funcs,
         fixed_generator_funcs: &cross_module.fixed_generator_funcs,
@@ -1423,6 +1424,10 @@ pub(super) fn compile_closure(
         fusible_uppercase_locals: native_facts.fusible_uppercase_locals().clone(),
         suffix_cursor_locals: native_facts.suffix_cursor_locals().clone(),
         suffix_cursors: std::collections::HashMap::new(),
+        utf16_cursors: crate::collectors::unrebound_params(params, body)
+            .into_iter()
+            .map(|id| (id, None))
+            .collect(),
         non_escaping_object_literals: native_facts.non_escaping_object_literals().clone(),
         non_escaping_object_literal_used_fields: native_facts
             .non_escaping_object_literal_used_fields()

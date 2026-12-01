@@ -72,7 +72,9 @@ fn field(object: f64, name: &[u8]) -> f64 {
     ));
     object_pointer(object.get_nanbox_f64())
         .map(|pointer| {
-            crate::object::js_object_get_field_by_name_f64(pointer, key.get_raw_const_ptr())
+            key.with_const_ptr(|key_ptr| {
+                crate::object::js_object_get_field_by_name_f64(pointer, key_ptr)
+            })
         })
         .unwrap_or_else(undefined)
 }
@@ -84,11 +86,13 @@ fn set_field(object: f64, name: &[u8], value: f64) {
         name.as_ptr(),
         name.len() as u32,
     ));
-    crate::object::js_object_set_field_by_name(
-        object_pointer(object.get_nanbox_f64()).unwrap(),
-        key.get_raw_const_ptr(),
-        value.get_nanbox_f64(),
-    );
+    key.with_const_ptr(|key_ptr| {
+        crate::object::js_object_set_field_by_name(
+            object_pointer(object.get_nanbox_f64()).unwrap(),
+            key_ptr,
+            value.get_nanbox_f64(),
+        )
+    });
 }
 unsafe fn take(buffer: Buffer) -> Vec<u8> {
     let bytes = if buffer.data.is_null() {
@@ -106,7 +110,7 @@ fn finish(result: Result<f64, crate::exception::Caught>) -> f64 {
     result.unwrap_or_else(|error| crate::exception::rethrow_caught(error))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_component_load(bytes: f64, contract: f64, imports: f64, options: f64) -> f64 {
     let scope = RuntimeHandleScope::new();
     let bytes = scope.root_nanbox_f64(bytes);
@@ -234,7 +238,7 @@ pub extern "C" fn js_component_load(bytes: f64, contract: f64, imports: f64, opt
     finish(result)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_component_call(owner: f64, interface: f64, function: f64, args: f64) -> f64 {
     let scope = RuntimeHandleScope::new();
     let owner = scope.root_nanbox_f64(owner);
@@ -337,7 +341,7 @@ pub extern "C" fn js_component_call(owner: f64, interface: f64, function: f64, a
     cleanup::finish_call(owner.get_nanbox_f64(), result)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_component_dispose(owner: f64) -> f64 {
     if persistent::enabled(owner) {
         return persistent::dispose(owner);

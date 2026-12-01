@@ -70,6 +70,7 @@ fn bits(e: &Expr) -> Option<u32> {
 
 fn bin(op: BinaryOp, left: Expr, right: Expr) -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op,
         left: Box::new(left),
         right: Box::new(right),
@@ -254,6 +255,24 @@ fn unproven_leaves_are_still_rejected() {
     assert_eq!(bits(&Expr::Integer(3000000000)), None);
     assert_eq!(bits(&Expr::LocalGet(99)), None);
     assert_eq!(bits(&mul(x(), Expr::Integer(3000000000))), None);
+}
+
+/// DESIGN-FLOOR C2: `E | 0` is an exact int32 (or a TypeError) whatever `E`
+/// is, so an unproven `E` makes a 32-bit leaf and the chain around it stays
+/// i32: `h * 31 + (s | 0) + i` with `s` a plain double local.
+#[test]
+fn or_zero_of_an_unproven_operand_is_a_leaf() {
+    let leaf = || bin(BinaryOp::BitOr, Expr::LocalGet(99), Expr::Integer(0));
+    assert_eq!(bits(&Expr::LocalGet(99)), None);
+    assert_eq!(bits(&leaf()), Some(32));
+    let hash = bin(
+        BinaryOp::Add,
+        bin(BinaryOp::Add, mul(x(), Expr::Integer(31)), leaf()),
+        y(),
+    );
+    assert!(bits(&hash).is_some_and(|b| b <= 53));
+    // A product of two such leaves still respects the 2^53 cap.
+    assert_eq!(bits(&mul(leaf(), leaf())), None);
 }
 
 /// Literal magnitudes are measured, not assumed: the bound of a literal leaf

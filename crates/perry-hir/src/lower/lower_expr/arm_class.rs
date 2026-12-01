@@ -150,13 +150,26 @@ pub(crate) fn lower_class_expr(
     } else {
         None
     };
+    // An anonymous class expression has no inner binding, but `this` in its
+    // static field initializers is still this evaluation's class object: it
+    // gets the same compiler-private local, without a name.
+    let self_binding = self_binding.or_else(|| {
+        (!at_module_top && has_static_field_initializer(&class_expr.class)).then(|| {
+            ctx.define_local(
+                format!("__perry_class_expr_self_{synthetic_name}"),
+                crate::types::Type::Any,
+            )
+        })
+    });
     // Inside a function body a capturing class expression lowers to a fresh
     // class object per evaluation (`ClassExprFresh` below), which is what the
     // guarded class environment keys evaluations by.
     ctx.pending_fresh_class_expr = !at_module_top;
+    ctx.pending_class_static_this = self_binding;
     let class_result = lower_class_from_ast(ctx, &class_expr.class, &synthetic_name, false);
     ctx.pending_fresh_class_expr = false;
-    if let Some(self_id) = self_binding {
+    ctx.pending_class_static_this = None;
+    if let Some(self_id) = self_binding.filter(|_| source_inner_name.is_some()) {
         let (_, _, popped_id) = ctx
             .class_expr_self_bindings
             .pop()
@@ -237,6 +250,13 @@ pub(crate) fn lower_class_expr(
     // these need the same per-evaluation treatment, otherwise a class
     // expression returned from a factory (effect's `make`) shares one
     // template class and `.ast` is undefined/clobbered.
+    // Each named static's declaration offset, in `named_statics` order.
+    let named_static_offsets: Vec<u32> = class
+        .static_fields
+        .iter()
+        .filter(|sf| sf.key_expr.is_none())
+        .map(|sf| sf.byte_offset)
+        .collect();
     let named_statics: Vec<(String, Expr)> = class
         .static_fields
         .iter()
@@ -357,8 +377,12 @@ pub(crate) fn lower_class_expr(
             // initializers can read the self-binding before ClassExprFresh
             // returns. Empty entries materialize that local without emitting a
             // capture refresh.
-            ctx.body_class_expr_captures
-                .push((owner, ids, env_class.clone()));
+            ctx.body_class_expr_captures.push((
+                owner,
+                ids,
+                env_class.clone(),
+                class_expr.class.span.lo.0,
+            ));
             Some(owner)
         } else if ids.is_empty() {
             None
@@ -367,8 +391,12 @@ pub(crate) fn lower_class_expr(
                 format!("__perry_class_expr_capture_owner_{synthetic_name}"),
                 crate::types::Type::Any,
             );
-            ctx.body_class_expr_captures
-                .push((owner, ids, env_class.clone()));
+            ctx.body_class_expr_captures.push((
+                owner,
+                ids,
+                env_class.clone(),
+                class_expr.class.span.lo.0,
+            ));
             Some(owner)
         }
     } else {
@@ -493,6 +521,7 @@ pub(crate) fn lower_class_expr(
                     continue;
                 };
                 seq.push(Expr::StaticFieldSet {
+                    byte_offset: named_static_offsets[index as usize],
                     class_name: synthetic_name.clone(),
                     field_name: name,
                     value: Box::new(value),
@@ -517,7 +546,21 @@ pub(crate) fn lower_class_expr(
                 let Some(block_name) = static_block_names.get(index as usize).cloned() else {
                     continue;
                 };
+                // The call stands at the static block it runs.
+                let Some(block_offset) = class_expr
+                    .class
+                    .body
+                    .iter()
+                    .filter_map(|m| match m {
+                        ast::ClassMember::StaticBlock(b) => Some(b.span.lo.0),
+                        _ => None,
+                    })
+                    .nth(index as usize)
+                else {
+                    continue;
+                };
                 seq.push(Expr::StaticMethodCall {
+                    byte_offset: block_offset,
                     class_name: synthetic_name.clone(),
                     method_name: block_name,
                     args: Vec::new(),
@@ -531,4 +574,14 @@ pub(crate) fn lower_class_expr(
         seq.push(Expr::ClassRef(synthetic_name));
         Ok(Expr::Sequence(seq))
     }
+}
+
+/// Whether `class` has a static field with an initializer (whose `this` is
+/// the class being defined).
+fn has_static_field_initializer(class: &swc_ecma_ast::Class) -> bool {
+    class.body.iter().any(|member| match member {
+        swc_ecma_ast::ClassMember::ClassProp(prop) => prop.is_static && prop.value.is_some(),
+        swc_ecma_ast::ClassMember::PrivateProp(prop) => prop.is_static && prop.value.is_some(),
+        _ => false,
+    })
 }

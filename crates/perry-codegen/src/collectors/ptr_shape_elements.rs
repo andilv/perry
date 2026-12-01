@@ -734,6 +734,7 @@ fn record_payload_source(id: u32, init: &Expr) -> Option<(u32, &Expr)> {
         condition,
         then_expr,
         else_expr,
+        ..
     } = value.as_ref()
     else {
         return None;
@@ -789,7 +790,7 @@ impl<'a> ArrayWalk<'a> {
             && matches!(e, Expr::Compare {
                 op: perry_hir::CompareOp::Eq,
                 left,
-                right,
+                right, ..
             } if matches!(right.as_ref(), Expr::Bool(true))
                 && matches!(left.as_ref(), Expr::LocalGet(m) if self.record_modes.contains(m)))
     }
@@ -813,6 +814,9 @@ impl<'a> ArrayWalk<'a> {
             return None;
         };
         let [mode, Expr::LocalGet(previous), Expr::IndexGet {
+            object, index: key, ..
+        }
+        | Expr::RegionOut {
             object, index: key, ..
         }] = runtime_call(read, "arrayRecordForValue")?
         else {
@@ -955,6 +959,29 @@ impl<'a> ArrayWalk<'a> {
         true
     }
 
+    /// The guard of a for-of source walk (`perry_hir::lower::for_of_guard::
+    /// source_for_of`): `arrayRecordNeedsIterator(A) == false` over a proven
+    /// array. The call reads the array's iteration facts and flags and runs no
+    /// program code, so it is no escape. Its arms are walked as they are: the
+    /// counted loop under E5, the IteratorRecord arm under the dead record.
+    fn source_walk_guard(&self, condition: &Expr) -> bool {
+        let Expr::Compare {
+            op: perry_hir::CompareOp::Eq,
+            left,
+            right,
+            ..
+        } = condition
+        else {
+            return false;
+        };
+        let Some(args) = runtime_call(left, "arrayRecordNeedsIterator") else {
+            return false;
+        };
+        self.record_dead
+            && matches!(right.as_ref(), Expr::Bool(false))
+            && matches!(args, [Expr::LocalGet(s)] | [Expr::LocalGet(s), Expr::Bool(_)] if self.root_of(*s).is_some())
+    }
+
     fn walk_stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Let { id, init, .. } => {
@@ -1007,7 +1034,9 @@ impl<'a> ArrayWalk<'a> {
                     // ONLY position an element read is admitted in — see the
                     // `Expr::IndexGet` arm for why every other one is an
                     // escape of the ELEMENT (as opposed to the array).
-                    if let Expr::IndexGet { object, index, .. } = e {
+                    if let Expr::IndexGet { object, index, .. }
+                    | Expr::RegionOut { object, index, .. } = e
+                    {
                         if let (Expr::LocalGet(a), Expr::LocalGet(i)) =
                             (object.as_ref(), index.as_ref())
                         {
@@ -1029,7 +1058,7 @@ impl<'a> ArrayWalk<'a> {
                     self.walk_expr(e);
                 }
             }
-            Stmt::Return(Some(e)) => {
+            Stmt::Return(Some(e), _) => {
                 // #7034 §4's terminator exemption, applied to the array.
                 if !self.in_closure {
                     if let Expr::LocalGet(id) = e {
@@ -1040,7 +1069,7 @@ impl<'a> ArrayWalk<'a> {
                 }
                 self.walk_expr(e);
             }
-            Stmt::Return(None) => {}
+            Stmt::Return(None, _) => {}
             Stmt::Expr(e) => self.walk_expr(e),
             Stmt::Throw(e) => self.walk_expr(e),
             Stmt::If {
@@ -1048,7 +1077,9 @@ impl<'a> ArrayWalk<'a> {
                 then_branch,
                 else_branch,
             } => {
-                self.walk_expr(condition);
+                if !self.source_walk_guard(condition) {
+                    self.walk_expr(condition);
+                }
                 self.walk_stmts(then_branch);
                 if let Some(eb) = else_branch {
                     self.walk_stmts(eb);
@@ -1103,6 +1134,7 @@ impl<'a> ArrayWalk<'a> {
             Stmt::Switch {
                 discriminant,
                 cases,
+                ..
             } => {
                 self.walk_expr(discriminant);
                 for case in cases {
@@ -1153,6 +1185,7 @@ impl<'a> ArrayWalk<'a> {
             op: perry_hir::CompareOp::Lt,
             left,
             right,
+            ..
         }) = condition
         else {
             return None;
@@ -1242,6 +1275,11 @@ impl<'a> ArrayWalk<'a> {
                 object, property, ..
             } => {
                 if let Expr::IndexGet {
+                    object: array,
+                    index,
+                    ..
+                }
+                | Expr::RegionOut {
                     object: array,
                     index,
                     ..
@@ -1381,7 +1419,7 @@ impl<'a> ArrayWalk<'a> {
             // So every unlicensed element read disqualifies the array. The
             // direct bounded declared-field form was consumed by the
             // `PropertyGet` arm above; every other form still reaches here.
-            Expr::IndexGet { object, index, .. } => {
+            Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
                 if let Expr::LocalGet(id) = object.as_ref() {
                     self.disq(*id);
                 }
@@ -1639,7 +1677,7 @@ pub(super) fn element_read_seeds(
     walk_stmts(stmts, &mut |s| {
         if let Stmt::Let {
             id,
-            init: Some(Expr::IndexGet { .. } | Expr::LocalGet(_)),
+            init: Some(Expr::IndexGet { .. } | Expr::RegionOut { .. } | Expr::LocalGet(_)),
             ..
         } = s
         {

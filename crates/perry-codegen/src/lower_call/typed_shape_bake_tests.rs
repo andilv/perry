@@ -64,7 +64,6 @@ fn ir_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -107,6 +106,7 @@ fn ir_opts() -> CompileOptions {
 
 fn field(name: &str, ty: Type) -> ClassField {
     ClassField {
+        byte_offset: 0,
         origin: perry_hir::ClassFieldOrigin::Definition,
         name: name.to_string(),
         key_expr: None,
@@ -127,11 +127,13 @@ const I_ID: u32 = 7;
 /// is what makes the layout declarable at allocation at all (#7510).
 fn two_field_ctor(f0: &str, f1: &str, f1_ty: Type) -> Function {
     Function {
+        byte_offset: 0,
         id: 900,
         name: "constructor".to_string(),
         type_params: Vec::new(),
         params: vec![
             Param {
+                byte_offset: 0,
                 id: A_ID,
                 name: "a".to_string(),
                 ty: Type::Number,
@@ -141,6 +143,7 @@ fn two_field_ctor(f0: &str, f1: &str, f1_ty: Type) -> Function {
                 arguments_object: None,
             },
             Param {
+                byte_offset: 0,
                 id: B_ID,
                 name: "b".to_string(),
                 ty: f1_ty,
@@ -175,6 +178,7 @@ fn two_field_ctor(f0: &str, f1: &str, f1_ty: Type) -> Function {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }
 }
 
@@ -216,6 +220,7 @@ fn two_field_class(name: &str, f1_ty: Type) -> Class {
 /// keeps the runtime declare, by design.
 pub(super) fn loop_new_module(name: &str, f1_ty: Type, second: Expr) -> Module {
     let first = Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(Expr::LocalGet(I_ID)),
         right: Box::new(Expr::Integer(1)),
@@ -237,6 +242,7 @@ fn loop_new_module_with(name: &str, f1_ty: Type, first: Expr, second: Expr) -> M
     m.classes = vec![two_field_class(name, f1_ty)];
     m.init = vec![Stmt::For {
         init: Some(Box::new(Stmt::Let {
+            byte_offset: 0,
             id: I_ID,
             name: "i".to_string(),
             ty: Type::Any,
@@ -244,6 +250,7 @@ fn loop_new_module_with(name: &str, f1_ty: Type, first: Expr, second: Expr) -> M
             init: Some(Expr::Integer(0)),
         })),
         condition: Some(Expr::Compare {
+            byte_offset: 0,
             op: CompareOp::Lt,
             left: Box::new(Expr::LocalGet(I_ID)),
             right: Box::new(Expr::Integer(1000)),
@@ -255,6 +262,7 @@ fn loop_new_module_with(name: &str, f1_ty: Type, first: Expr, second: Expr) -> M
         }),
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 20,
                 name: "x".to_string(),
                 ty: Type::Named(name.to_string()),
@@ -283,10 +291,12 @@ fn loop_new_module_with(name: &str, f1_ty: Type, first: Expr, second: Expr) -> M
         ],
     }];
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 10,
         name: "sink".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: 30,
             name: "p".to_string(),
             ty: Type::Named(name.to_string()),
@@ -296,12 +306,15 @@ fn loop_new_module_with(name: &str, f1_ty: Type, first: Expr, second: Expr) -> M
             arguments_object: None,
         }],
         return_type: Type::Number,
-        body: vec![Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            object: Box::new(Expr::LocalGet(30)),
-            property: "a".to_string(),
-            byte_offset: 0,
-        }))],
+        body: vec![Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                object: Box::new(Expr::LocalGet(30)),
+                property: "a".to_string(),
+                byte_offset: 0,
+            }),
+            0,
+        )],
         is_async: false,
         is_generator: false,
         is_strict: false,
@@ -310,6 +323,7 @@ fn loop_new_module_with(name: &str, f1_ty: Type, first: Expr, second: Expr) -> M
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     m.init_kind = ModuleInitKind::Eager;
     m
@@ -322,6 +336,7 @@ pub(super) fn outlined_new_module(name: &str, f1_ty: Type, second: Expr) -> Modu
     let mut module = loop_new_module(name, f1_ty, second.clone());
     module.init = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 20,
             name: "x".to_string(),
             ty: Type::Named(name.to_string()),
@@ -513,6 +528,7 @@ fn a_local_class_shadowing_an_import_keeps_its_layout_proof() {
 fn imported_pointer_layout_does_not_invent_a_consumer_typed_shape_id() {
     let mut module = Module::new("imported_shape_consumer.ts");
     module.init = vec![Stmt::Let {
+        byte_offset: 0,
         id: 20,
         name: "instance".to_string(),
         ty: Type::Named("Remote".to_string()),
@@ -547,6 +563,7 @@ fn imported_length_only_arguments_capability_uses_scalar_direct_abi() {
     let mut module = Module::new("imported_arguments_length_consumer.ts");
     module.init = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 20,
             name: "instance".to_string(),
             ty: Type::Named("Remote".to_string()),
@@ -612,6 +629,7 @@ fn imported_stub_mints_with_the_drivers_static_id_and_registers_no_slots() {
     let module = || {
         let mut module = Module::new("imported_shape_slots.ts");
         module.init = vec![Stmt::Let {
+            byte_offset: 0,
             id: 20,
             name: "instance".to_string(),
             ty: Type::Named("Remote".to_string()),

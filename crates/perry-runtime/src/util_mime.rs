@@ -3,9 +3,8 @@
 use crate::array::{js_array_alloc, js_array_get_f64, js_array_length, js_array_push_f64};
 use crate::object::{
     js_object_alloc, js_object_get_field_by_name_f64, js_object_get_field_f64, js_object_keys,
-    js_object_set_field_by_name, js_object_set_field_f64, js_object_set_keys,
-    js_register_class_declaration, js_register_class_id, js_register_class_name,
-    set_builtin_property_attrs, ClassDeclaration, ClassMemberDecl, ObjectHeader, PropertyAttrs,
+    js_object_set_field_by_name, js_object_set_field_f64, js_register_class_declaration,
+    js_register_class_id, js_register_class_name, ClassDeclaration, ClassMemberDecl, ObjectHeader,
 };
 use crate::string::js_string_from_bytes;
 use crate::value::{js_jsvalue_to_string, js_nanbox_pointer, JSValue};
@@ -21,8 +20,8 @@ const MIME_TYPE_ESSENCE: u32 = 2;
 const MIME_TYPE_PARAMS: u32 = 3;
 const MIME_TYPE_FIELD_COUNT: u32 = 4;
 
-const MIME_PARAMS_ENTRIES: u32 = 0;
-const MIME_PARAMS_FIELD_COUNT: u32 = 1;
+/// The `[name, value]` pairs array, a private entry no own-key reader lists.
+const MIME_PARAMS_ENTRIES: &str = "[[MIMEParamsEntries]]";
 
 static INIT_MIME_CLASSES: Once = Once::new();
 
@@ -232,28 +231,22 @@ fn make_entries_array(entries: &[(String, String)]) -> *mut ArrayHeader {
 
 fn create_mime_params_object(entries: Vec<(String, String)>) -> *mut ObjectHeader {
     ensure_mime_classes();
-    let obj = js_object_alloc(CLASS_ID_MIME_PARAMS, MIME_PARAMS_FIELD_COUNT);
-    let mut keys = js_array_alloc(MIME_PARAMS_FIELD_COUNT);
-    keys = js_array_push_f64(keys, string_value("_entries"));
-    js_object_set_keys(obj, keys);
-    set_builtin_property_attrs(
-        obj as usize,
-        "_entries".to_string(),
-        PropertyAttrs::new(true, false, true),
-    );
-    js_object_set_field_f64(
-        obj,
-        MIME_PARAMS_ENTRIES,
-        ptr_value(make_entries_array(&entries)),
-    );
-    obj
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let obj = scope.root_nanbox_f64(ptr_value(js_object_alloc(CLASS_ID_MIME_PARAMS, 0)));
+    let entries = ptr_value(make_entries_array(&entries));
+    crate::object::intrinsic_private_add(obj.get_nanbox_f64(), MIME_PARAMS_ENTRIES, entries);
+    crate::value::js_nanbox_get_pointer(obj.get_nanbox_f64()) as *mut ObjectHeader
 }
 
 fn get_mime_params_entries(params: *mut ObjectHeader) -> Vec<(String, String)> {
     if params.is_null() {
         return Vec::new();
     }
-    let entries_value = js_object_get_field_f64(params, MIME_PARAMS_ENTRIES);
+    let Some(entries_value) =
+        crate::object::intrinsic_private_get(ptr_value(params), MIME_PARAMS_ENTRIES)
+    else {
+        return Vec::new();
+    };
     let entries = ptr_from_stored_array(entries_value);
     if entries.is_null() {
         return Vec::new();
@@ -276,11 +269,10 @@ fn set_mime_params_entries(params: *mut ObjectHeader, entries: Vec<(String, Stri
     if params.is_null() {
         return;
     }
-    js_object_set_field_f64(
-        params,
-        MIME_PARAMS_ENTRIES,
-        ptr_value(make_entries_array(&entries)),
-    );
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let params = scope.root_nanbox_f64(ptr_value(params));
+    let entries = ptr_value(make_entries_array(&entries));
+    crate::object::intrinsic_private_set(params.get_nanbox_f64(), MIME_PARAMS_ENTRIES, entries);
 }
 
 fn serialize_params(entries: &[(String, String)]) -> String {
@@ -289,6 +281,11 @@ fn serialize_params(entries: &[(String, String)]) -> String {
         .map(|(k, v)| format!("{k}={}", serialize_param_value(v)))
         .collect::<Vec<_>>()
         .join(";")
+}
+
+/// A parameter name as the entries store it: every lookup and insert folds ASCII case.
+fn param_name(value: f64) -> String {
+    value_to_string(value).to_ascii_lowercase()
 }
 
 fn mime_type_parts(this: *mut ObjectHeader) -> (String, String, *mut ObjectHeader) {
@@ -430,7 +427,7 @@ extern "C" fn mime_params_get_vtable(this: f64, name: f64) -> f64 {
     let Some(obj) = object_ptr_from_value(this) else {
         return null();
     };
-    let name = value_to_string(name);
+    let name = param_name(name);
     for (key, value) in get_mime_params_entries(obj) {
         if key == name {
             return string_value(&value);
@@ -443,7 +440,7 @@ extern "C" fn mime_params_has_vtable(this: f64, name: f64) -> f64 {
     let Some(obj) = object_ptr_from_value(this) else {
         return bool_value(false);
     };
-    let name = value_to_string(name);
+    let name = param_name(name);
     bool_value(
         get_mime_params_entries(obj)
             .iter()
@@ -455,7 +452,7 @@ extern "C" fn mime_params_set_vtable(this: f64, name: f64, value: f64) -> f64 {
     let Some(obj) = object_ptr_from_value(this) else {
         return undefined();
     };
-    let name = value_to_string(name);
+    let name = param_name(name);
     let value = value_to_string(value);
     validate_token("parameter name", &name, &name);
     validate_param_value(&value, &value);
@@ -473,7 +470,7 @@ extern "C" fn mime_params_delete_vtable(this: f64, name: f64) -> f64 {
     let Some(obj) = object_ptr_from_value(this) else {
         return undefined();
     };
-    let name = value_to_string(name);
+    let name = param_name(name);
     let mut entries = get_mime_params_entries(obj);
     entries.retain(|(key, _)| key != &name);
     set_mime_params_entries(obj, entries);
@@ -533,7 +530,7 @@ static MIME_TYPE_MEMBERS: [ClassMemberDecl; 8] = [
 static MIME_TYPE_DECLARATION: ClassDeclaration = ClassDeclaration::native(&MIME_TYPE_MEMBERS);
 
 /// `util.MIMEParams`'s ClassBody members.
-static MIME_PARAMS_MEMBERS: [ClassMemberDecl; 8] = [
+static MIME_PARAMS_MEMBERS: [ClassMemberDecl; 9] = [
     ClassMemberDecl::native_method("get", mime_params_get_vtable as *const u8, 1),
     ClassMemberDecl::native_method("has", mime_params_has_vtable as *const u8, 1),
     ClassMemberDecl::native_method("set", mime_params_set_vtable as *const u8, 2),
@@ -542,6 +539,7 @@ static MIME_PARAMS_MEMBERS: [ClassMemberDecl; 8] = [
     ClassMemberDecl::native_method("keys", mime_params_keys_vtable as *const u8, 0),
     ClassMemberDecl::native_method("values", mime_params_values_vtable as *const u8, 0),
     ClassMemberDecl::native_method("toString", mime_params_to_string_vtable as *const u8, 0),
+    ClassMemberDecl::native_method("toJSON", mime_params_to_string_vtable as *const u8, 0),
 ];
 static MIME_PARAMS_DECLARATION: ClassDeclaration = ClassDeclaration::native(&MIME_PARAMS_MEMBERS);
 
@@ -564,12 +562,12 @@ pub fn ensure_mime_classes() {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_util_mime_type_new(input: f64) -> f64 {
     ptr_value(create_mime_type_object(&value_to_string(input)))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_util_mime_params_new() -> f64 {
     ptr_value(create_mime_params_object(Vec::new()))
 }
@@ -604,7 +602,7 @@ fn optional_port(value: f64) -> Option<i64> {
     None
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_util_extend(target: f64, source: f64) -> f64 {
     let Some(source_obj) = object_ptr_from_value(source) else {
         return target;
@@ -635,7 +633,7 @@ pub extern "C" fn js_util_extend(target: f64, source: f64) -> f64 {
     target
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_util_errno_exception(err: f64, syscall: f64, original: f64) -> f64 {
     let code = crate::util_syserr::validate_system_error_code(err);
     let code_name = crate::util_syserr::system_error_name_for_code(code);
@@ -647,7 +645,7 @@ pub extern "C" fn js_util_errno_exception(err: f64, syscall: f64, original: f64)
     build_system_error(code, &syscall, message)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_util_exception_with_host_port(
     err: f64,
     syscall: f64,

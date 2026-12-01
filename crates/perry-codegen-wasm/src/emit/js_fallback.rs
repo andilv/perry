@@ -8,7 +8,8 @@ use super::*;
 
 impl WasmModuleEmitter {
     /// Generate JavaScript code for an async function body.
-    /// The generated function uses NaN-boxed f64 values and bridge helper functions.
+    /// The generated function uses NaN-boxed f64 values and bridge helper functions, and
+    /// returns a host value: its promise is read by host reactions as well as compiled ones.
     pub(super) fn emit_js_async_function(&self, func: &perry_hir::ir::Function) -> String {
         let params: Vec<String> = func
             .params
@@ -18,6 +19,7 @@ impl WasmModuleEmitter {
             .collect();
         let params_str = params.join(", ");
 
+        self.js_preallocated.borrow_mut().clear();
         let mut body = String::new();
         let scoped_names = scoped_js::scoped_js_names(&func.body);
         if !scoped_names.is_empty() {
@@ -30,6 +32,9 @@ impl WasmModuleEmitter {
         let mut local_names: BTreeMap<u32, String> = BTreeMap::new();
         for (i, param) in func.params.iter().enumerate() {
             local_names.insert(param.id, format!("__p{}", i));
+            if self.js_boxed(param.id) {
+                body.push_str(&format!("    __p{i} = {{ value: toJsValue(__p{i}) }};\n"));
+            }
         }
 
         for stmt in &func.body {
@@ -40,14 +45,12 @@ impl WasmModuleEmitter {
             "  __async_{name}: ({params}) => {{\n\
              \x20   const __p = (async () => {{\n\
              {body}\
-             \x20     return {undef};\n\
              \x20   }})();\n\
              \x20   return nanboxPointer(allocHandle(__p));\n\
              \x20 }},",
             name = func.name,
             params = params_str,
             body = body,
-            undef = "u64ToF64(TAG_UNDEFINED)",
         )
     }
 
@@ -58,6 +61,19 @@ impl WasmModuleEmitter {
         locals: &mut BTreeMap<u32, String>,
         indent: usize,
     ) {
+        self.emit_js_labeled_stmt(out, stmt, locals, indent, "");
+    }
+
+    /// `label` is `"name: "` on a loop whose label a `continue` may name; JS accepts
+    /// `continue name` only when `name` labels the iteration statement itself.
+    fn emit_js_labeled_stmt(
+        &self,
+        out: &mut String,
+        stmt: &Stmt,
+        locals: &mut BTreeMap<u32, String>,
+        indent: usize,
+        label: &str,
+    ) {
         let pad = "  ".repeat(indent);
         match stmt {
             // A HIR local lives for the whole function, as a WASM local does: the
@@ -67,23 +83,30 @@ impl WasmModuleEmitter {
             Stmt::Let { id, init, .. } => {
                 let name = format!("__l{}", id);
                 locals.insert(*id, name.clone());
-                if let Some(init_expr) = init {
-                    let val = self.emit_js_expr(init_expr, locals);
-                    out.push_str(&format!("{pad}    var {name} = {val};\n"));
+                let val = match init {
+                    Some(init_expr) => self.emit_js_expr(init_expr, locals),
+                    None => "u64ToF64(TAG_UNDEFINED)".to_string(),
+                };
+                if self.js_preallocated.borrow().contains(id) {
+                    out.push_str(&format!("{pad}    {name}.value = toJsValue({val});\n"));
+                } else if self.js_boxed(*id) {
+                    out.push_str(&format!(
+                        "{pad}    var {name} = {{ value: toJsValue({val}) }};\n"
+                    ));
                 } else {
-                    out.push_str(&format!("{pad}    var {name} = u64ToF64(TAG_UNDEFINED);\n"));
+                    out.push_str(&format!("{pad}    var {name} = {val};\n"));
                 }
             }
             Stmt::Expr(e) => {
                 let val = self.emit_js_expr(e, locals);
                 out.push_str(&format!("{pad}    {val};\n"));
             }
-            Stmt::Return(Some(e)) => {
+            Stmt::Return(Some(e), _) => {
                 let val = self.emit_js_expr(e, locals);
-                out.push_str(&format!("{pad}    return {val};\n"));
+                out.push_str(&format!("{pad}    return toJsValue({val});\n"));
             }
-            Stmt::Return(None) => {
-                out.push_str(&format!("{pad}    return u64ToF64(TAG_UNDEFINED);\n"));
+            Stmt::Return(None, _) => {
+                out.push_str(&format!("{pad}    return;\n"));
             }
             Stmt::If {
                 condition,
@@ -105,7 +128,7 @@ impl WasmModuleEmitter {
             }
             Stmt::While { condition, body } => {
                 let cond = self.emit_js_expr(condition, locals);
-                out.push_str(&format!("{pad}    while (toJsValue({cond})) {{\n"));
+                out.push_str(&format!("{pad}    {label}while (toJsValue({cond})) {{\n"));
                 for s in body {
                     self.emit_js_stmt(out, s, locals, indent + 1);
                 }
@@ -125,15 +148,40 @@ impl WasmModuleEmitter {
                     .as_ref()
                     .map(|c| self.emit_js_expr(c, locals))
                     .unwrap_or_else(|| "1".to_string());
-                out.push_str(&format!("{pad}      while (toJsValue({cond})) {{\n"));
+                // A JS `for` header, so a `continue` still runs the update.
+                let upd = update
+                    .as_ref()
+                    .map(|u| self.emit_js_expr(u, locals))
+                    .unwrap_or_default();
+                let release = |threw| {
+                    condition
+                        .as_ref()
+                        .and_then(|c| super::stmt::collection_cursor_release(c, threw))
+                };
+                let release =
+                    release(true)
+                        .zip(release(false))
+                        .map(|((_, on_throw), (_, on_exit))| {
+                            (
+                                self.emit_js_expr(&on_throw, locals),
+                                self.emit_js_expr(&on_exit, locals),
+                            )
+                        });
+                if release.is_some() {
+                    out.push_str(&format!("{pad}      try {{\n"));
+                }
+                out.push_str(&format!(
+                    "{pad}      {label}for (; toJsValue({cond}); {upd}) {{\n"
+                ));
                 for s in body {
                     self.emit_js_stmt(out, s, locals, indent + 2);
                 }
-                if let Some(upd) = update {
-                    let u = self.emit_js_expr(upd, locals);
-                    out.push_str(&format!("{pad}        {u};\n"));
-                }
                 out.push_str(&format!("{pad}      }}\n"));
+                if let Some((on_throw, on_exit)) = release {
+                    out.push_str(&format!(
+                        "{pad}      }} catch (__e) {{ {on_throw}; throw __e; }} finally {{ {on_exit}; }}\n"
+                    ));
+                }
                 out.push_str(&format!("{pad}    }}\n"));
             }
             Stmt::Try {
@@ -151,7 +199,12 @@ impl WasmModuleEmitter {
                         let name = format!("__l{}", param_id);
                         locals.insert(*param_id, name.clone());
                         out.push_str(&format!("{pad}    }} catch (__e) {{\n"));
-                        out.push_str(&format!("{pad}      let {name} = fromJsValue(__e);\n"));
+                        let value = if self.js_boxed(*param_id) {
+                            "{ value: __e }"
+                        } else {
+                            "fromJsValue(__e)"
+                        };
+                        out.push_str(&format!("{pad}      let {name} = {value};\n"));
                     } else {
                         out.push_str(&format!("{pad}    }} catch (__e) {{\n"));
                     }
@@ -184,12 +237,15 @@ impl WasmModuleEmitter {
                 out.push_str(&format!("{pad}    continue {};\n", label));
             }
             Stmt::DoWhile { body, condition } => {
-                out.push_str(&format!("{pad}    do {{\n"));
+                out.push_str(&format!("{pad}    {label}do {{\n"));
                 for s in body {
                     self.emit_js_stmt(out, s, locals, indent + 1);
                 }
                 let cond = self.emit_js_expr(condition, locals);
-                out.push_str(&format!("{pad}    }} while (isTruthy({cond}));\n"));
+                out.push_str(&format!("{pad}    }} while (toJsValue({cond}));\n"));
+            }
+            Stmt::Labeled { label: name, body } if labels_a_loop(body) => {
+                self.emit_js_labeled_stmt(out, body, locals, indent, &format!("{label}{name}: "));
             }
             Stmt::Labeled { label, body } => {
                 out.push_str(&format!("{pad}    {}: {{\n", label));
@@ -199,6 +255,7 @@ impl WasmModuleEmitter {
             Stmt::Switch {
                 discriminant,
                 cases,
+                ..
             } => {
                 let disc = self.emit_js_expr(discriminant, locals);
                 out.push_str(&format!("{pad}    switch (toJsValue({disc})) {{\n"));
@@ -215,15 +272,54 @@ impl WasmModuleEmitter {
                 }
                 out.push_str(&format!("{pad}    }}\n"));
             }
-            // Issue #569: PreallocateBoxes is a perry-codegen-only directive
-            // — JS hoisting handles forward refs natively, so the wasm/JS
-            // backend has no equivalent to emit.
-            Stmt::PreallocateBoxes(_) | Stmt::PreallocateTdzBoxes(_) | Stmt::ReleaseBoxes(_) => {}
+            // A closure created before its captured binding's `Let` shares the cell made
+            // here, as in the WASM arm; a TDZ cell starts as `undefined` there too.
+            Stmt::PreallocateBoxes(ids) | Stmt::PreallocateTdzBoxes(ids) => {
+                for id in ids.iter().filter(|id| self.js_boxed(**id)) {
+                    let name = format!("__l{}", id);
+                    locals.insert(*id, name.clone());
+                    out.push_str(&format!("{pad}    var {name} = {{ value: undefined }};\n"));
+                    self.js_preallocated.borrow_mut().insert(*id);
+                }
+            }
+            Stmt::ReleaseBoxes(_) => {}
+        }
+    }
+
+    /// JS for `emit_function_value`'s call.
+    pub(super) fn js_function_value(&self, func_idx: u32) -> String {
+        let table_idx = self
+            .func_to_table_idx
+            .get(&func_idx)
+            .copied()
+            .unwrap_or(func_idx);
+        format!(
+            "fromJsValue(__memDispatch.function_value({}, {}))",
+            table_idx,
+            self.js_fn_info(func_idx)
+        )
+    }
+
+    /// JS for function `func_idx`'s `__FnInfo` record, read from its exported global.
+    fn js_fn_info(&self, func_idx: u32) -> String {
+        match self.fn_info_globals.get(&func_idx) {
+            Some(gidx) => {
+                format!("toJsValue(u64ToF64(wasmInstance.exports.__wasm_global_{gidx}.value))")
+            }
+            None => "undefined".to_string(),
         }
     }
 
     pub(super) fn emit_js_expr(&self, expr: &Expr, locals: &BTreeMap<u32, String>) -> String {
+        if let Some((bridge, args)) = super::expr::reflection_bridge(expr) {
+            let args: Vec<String> = args.iter().map(|a| self.emit_js_expr(a, locals)).collect();
+            return format!("fromJsValue(__memDispatch.{bridge}({}))", host_args(&args));
+        }
         match expr {
+            // Rust spells an infinity `inf`, which is not a JS literal.
+            Expr::Number(n) if n.is_infinite() => {
+                if *n > 0.0 { "Infinity" } else { "(-Infinity)" }.to_string()
+            }
             Expr::Number(n) => format!("{}", n),
             Expr::Integer(i) => format!("{}", *i as f64),
             Expr::Bool(true) => "u64ToF64(TAG_TRUE)".to_string(),
@@ -249,6 +345,7 @@ impl WasmModuleEmitter {
             // A local the body does not bind is a module-level `let`, promoted to an
             // exported WASM global (`module_let_globals`); no JS binding exists for it.
             Expr::LocalGet(id) => match locals.get(id) {
+                Some(name) if self.js_boxed(*id) => format!("fromJsValue({name}.value)"),
                 Some(name) => name.clone(),
                 None => match self.module_let_globals.get(&(self.current_mod_idx, *id)) {
                     Some(&gidx) => {
@@ -287,6 +384,7 @@ impl WasmModuleEmitter {
             Expr::GlobalGet(id) if !self.global_map.contains_key(id) => {
                 "globalThisValue()".to_string()
             }
+            Expr::GlobalThisExpr => "globalThisValue()".to_string(),
             // A declared global lives in its WASM global, which the module exports by
             // index; no JS binding `__g{id}` exists.
             Expr::GlobalGet(id) => format!(
@@ -301,19 +399,42 @@ impl WasmModuleEmitter {
                 )
             }
             Expr::GlobalSet(_, val) => self.emit_js_expr(val, locals),
-            Expr::Binary { op, left, right } => {
+            Expr::Binary {
+                op, left, right, ..
+            } => {
                 let l = self.emit_js_expr(left, locals);
                 let r = self.emit_js_expr(right, locals);
-                match op {
-                    BinaryOp::Add => format!("fromJsValue(toJsValue({}) + toJsValue({}))", l, r),
-                    BinaryOp::Sub => format!("({} - {})", l, r),
-                    BinaryOp::Mul => format!("({} * {})", l, r),
-                    BinaryOp::Div => format!("({} / {})", l, r),
-                    BinaryOp::Mod => format!("({} % {})", l, r),
-                    _ => format!("fromJsValue(toJsValue({}) + toJsValue({}))", l, r),
-                }
+                // The operator runs on the decoded JS values, which applies ToNumber (or
+                // string concatenation for `+`) as the sync path does.
+                let js_op = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Mod => "%",
+                    BinaryOp::Pow => "**",
+                    BinaryOp::BitAnd => "&",
+                    BinaryOp::BitOr => "|",
+                    BinaryOp::BitXor => "^",
+                    BinaryOp::Shl => "<<",
+                    BinaryOp::Shr => ">>",
+                    BinaryOp::UShr => ">>>",
+                };
+                format!("fromJsValue(toJsValue({l}) {js_op} toJsValue({r}))")
             }
-            Expr::Compare { op, left, right } => {
+            // The same bridge as the WASM arm, so `in` agrees between sync and async bodies.
+            Expr::In { property, object } => {
+                let p = self.emit_js_expr(property, locals);
+                let o = self.emit_js_expr(object, locals);
+                // The property is evaluated before the object; both stay outside the arrow
+                // so an `await` in either remains inside the async body.
+                format!(
+                    "((__p, __o) => __memDispatch.object_has_property(toJsValue(__o), toJsValue(__p)) ? u64ToF64(TAG_TRUE) : u64ToF64(TAG_FALSE))({p}, {o})"
+                )
+            }
+            Expr::Compare {
+                op, left, right, ..
+            } => {
                 let l = self.emit_js_expr(left, locals);
                 let r = self.emit_js_expr(right, locals);
                 let js_op = match op {
@@ -331,7 +452,9 @@ impl WasmModuleEmitter {
                     l, js_op, r
                 )
             }
-            Expr::Logical { op, left, right } => {
+            Expr::Logical {
+                op, left, right, ..
+            } => {
                 let l = self.emit_js_expr(left, locals);
                 let r = self.emit_js_expr(right, locals);
                 // The left operand runs once: the arrow yields `[left]` when it is the
@@ -352,28 +475,55 @@ impl WasmModuleEmitter {
                         "(toJsValue({}) ? u64ToF64(TAG_FALSE) : u64ToF64(TAG_TRUE))",
                         o
                     ),
-                    _ => o,
+                    UnaryOp::BitNot => format!("fromJsValue(~toJsValue({}))", o),
+                    UnaryOp::Pos => format!("fromJsValue(+toJsValue({}))", o),
                 }
             }
-            Expr::Await(inner) => {
+            Expr::Await(inner, _) => {
                 let v = self.emit_js_expr(inner, locals);
                 // In JS async context, we can truly await
                 format!("fromJsValue(await toJsValue({}))", v)
             }
-            Expr::Call { callee, args, .. } => {
+            Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } => {
                 let args_js: Vec<String> =
                     args.iter().map(|a| self.emit_js_expr(a, locals)).collect();
+                let call_direct = |func_idx: u32| -> String {
+                    // An async function is its JS implementation here: WASM reaches it
+                    // through an import, which is not exported.
+                    if let Some((name, _, param_count)) = self
+                        .async_func_imports
+                        .iter()
+                        .find(|(_, idx, _)| *idx == func_idx)
+                    {
+                        let mut args: Vec<String> = self
+                            .with_rest_packed(Some(func_idx), args)
+                            .iter()
+                            .map(|a| self.emit_js_expr(a, locals))
+                            .collect();
+                        args.resize(
+                            args.len().max(*param_count),
+                            "u64ToF64(TAG_UNDEFINED)".to_string(),
+                        );
+                        return format!("__asyncFuncImpls.__async_{name}({})", args.join(", "));
+                    }
+                    // Call exported WASM function. WASM funcs use i64 params/result; one
+                    // with no result returns `undefined`. The callback boundary packs a
+                    // rest parameter's arguments, pads missing ones and rethrows an
+                    // exception left pending under an enclosing WASM `try`.
+                    let args_i64: Vec<String> =
+                        args_js.iter().map(|a| format!("f64ToU64({})", a)).collect();
+                    format!(
+                        "u64ToF64(__invokeWasmCallback({}) ?? TAG_UNDEFINED)",
+                        std::iter::once(format!("wasmInstance.exports.__wasm_func_{func_idx}"))
+                            .chain(args_i64)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 match callee.as_ref() {
                     Expr::FuncRef(id) => {
                         if let Some(&func_idx) = self.func_map.get(id) {
-                            // Call exported WASM function. WASM funcs use i64 params/result.
-                            let args_i64: Vec<String> =
-                                args_js.iter().map(|a| format!("f64ToU64({})", a)).collect();
-                            format!(
-                                "u64ToF64(wasmInstance.exports.__wasm_func_{}({}))",
-                                func_idx,
-                                args_i64.join(", ")
-                            )
+                            call_direct(func_idx)
                         } else {
                             "u64ToF64(TAG_UNDEFINED)".to_string()
                         }
@@ -387,15 +537,33 @@ impl WasmModuleEmitter {
                             .cloned()
                             .unwrap_or_else(|| "u64ToF64(TAG_UNDEFINED)".to_string())
                     }
+                    // The Set/Map `for...of` cursor calls the bridges the WASM arm calls.
+                    Expr::ExternFuncRef { name, .. }
+                        if matches!(
+                            name.as_str(),
+                            "js_set_cursor_next"
+                                | "js_map_cursor_next"
+                                | "js_set_compaction_epoch"
+                                | "js_map_compaction_epoch"
+                                | "js_collection_cursor_release"
+                        ) =>
+                    {
+                        let bridge = if name.ends_with("cursor_next") {
+                            "collection_cursor_next"
+                        } else if name.ends_with("cursor_release") {
+                            "collection_cursor_release"
+                        } else {
+                            "collection_cursor_epoch"
+                        };
+                        format!(
+                            "fromJsValue(__memDispatch.{}({}))",
+                            bridge,
+                            host_args(&args_js)
+                        )
+                    }
                     Expr::ExternFuncRef { name, .. } => {
                         if let Some(&func_idx) = self.func_name_map.get(name) {
-                            let args_i64: Vec<String> =
-                                args_js.iter().map(|a| format!("f64ToU64({})", a)).collect();
-                            format!(
-                                "u64ToF64(wasmInstance.exports.__wasm_func_{}({}))",
-                                func_idx,
-                                args_i64.join(", ")
-                            )
+                            call_direct(func_idx)
                         } else {
                             "u64ToF64(TAG_UNDEFINED)".to_string()
                         }
@@ -426,7 +594,8 @@ impl WasmModuleEmitter {
                             host_args(&args_js)
                         )
                     }
-                    Expr::IndexGet { object, index, .. } => {
+                    Expr::IndexGet { object, index, .. }
+                    | Expr::RegionOut { object, index, .. } => {
                         let obj = self.emit_js_expr(object, locals);
                         let key = self.emit_js_expr(index, locals);
                         format!(
@@ -443,6 +612,68 @@ impl WasmModuleEmitter {
                             "fromJsValue(__jsMethodInvoke({{ r: undefined, m: 'value', f: toJsValue({}) }}, [{}]))",
                             callee_js,
                             host_args(&args_js)
+                        )
+                    }
+                }
+            }
+            // `f(a, ...xs)` / `o.m(a, ...xs)`: a JS spread over the host values, then the
+            // same method lookup and invocation as `Expr::Call`.
+            Expr::CallSpread { callee, args, .. } => {
+                let list = args
+                    .iter()
+                    .map(|arg| match arg {
+                        CallArg::Expr(e) => format!("toJsValue({})", self.emit_js_expr(e, locals)),
+                        CallArg::Spread(e) => {
+                            format!("...toJsValue({})", self.emit_js_expr(e, locals))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let direct = match callee.as_ref() {
+                    Expr::FuncRef(id) => self.func_map.get(id).copied(),
+                    Expr::ExternFuncRef { name, .. } => self.func_name_map.get(name).copied(),
+                    _ => None,
+                };
+                // A compiled function takes NaN-boxed i64 arguments, one per parameter;
+                // a void export returns `undefined`.
+                if let Some(func_idx) = direct {
+                    return format!(
+                        "((__a) => u64ToF64(__invokeWasmCallback(wasmInstance.exports.__wasm_func_{func_idx}, ...__a.map((__v) => f64ToU64(fromJsValue(__v)))) ?? TAG_UNDEFINED))([{list}])"
+                    );
+                }
+                match callee.as_ref() {
+                    Expr::PropertyGet {
+                        object, property, ..
+                    } if matches!(object.as_ref(), Expr::GlobalGet(id) if !self.global_map.contains_key(id))
+                        && matches!(
+                            property.as_str(),
+                            "log" | "info" | "warn" | "error" | "debug"
+                        ) =>
+                    {
+                        format!("(console.{property}({list}), u64ToF64(TAG_UNDEFINED))")
+                    }
+                    Expr::PropertyGet {
+                        object, property, ..
+                    } => {
+                        let obj = self.emit_js_expr(object, locals);
+                        format!(
+                            "fromJsValue(__jsMethodInvoke(__jsMethodGet(toJsValue({}), {}), [{}]))",
+                            obj,
+                            js_string_literal(property),
+                            list
+                        )
+                    }
+                    Expr::IndexGet { object, index, .. } => {
+                        let obj = self.emit_js_expr(object, locals);
+                        let key = self.emit_js_expr(index, locals);
+                        format!(
+                            "fromJsValue(__jsMethodInvoke(__jsMethodGet(toJsValue({obj}), toJsValue({key})), [{list}]))"
+                        )
+                    }
+                    _ => {
+                        let callee_js = self.emit_js_expr(callee, locals);
+                        format!(
+                            "fromJsValue(__jsMethodInvoke({{ r: undefined, m: 'value', f: toJsValue({callee_js}) }}, [{list}]))"
                         )
                     }
                 }
@@ -515,6 +746,11 @@ impl WasmModuleEmitter {
             Expr::PropertyGet {
                 object, property, ..
             } => {
+                if let Expr::ExternFuncRef { name, .. } = object.as_ref() {
+                    if let Some(member) = self.js_namespace_member(name, property) {
+                        return member;
+                    }
+                }
                 let obj = self.emit_js_expr(object, locals);
                 format!(
                     "fromJsValue(toJsValue({})[{}])",
@@ -554,10 +790,48 @@ impl WasmModuleEmitter {
                     .collect();
                 format!("fromJsValue([{}])", elems.join(", "))
             }
+            // An array literal with a spread is a JS array literal: a spread element expands
+            // any iterable, and a hole stays a hole. Each element ends in a comma, so a
+            // trailing hole still counts toward the length.
+            Expr::ArraySpread(elements) => {
+                let elems: String = elements
+                    .iter()
+                    .map(|el| match el {
+                        ArrayElement::Expr(e) => {
+                            format!("toJsValue({}),", self.emit_js_expr(e, locals))
+                        }
+                        ArrayElement::Spread(e) => {
+                            format!("...toJsValue({}),", self.emit_js_expr(e, locals))
+                        }
+                        ArrayElement::Hole => ",".to_string(),
+                    })
+                    .collect();
+                format!("fromJsValue([{}])", elems)
+            }
+            // `Array.from` calls the bridges its WASM arms call (`emit/expr/arrays.rs`).
+            Expr::ArrayFrom(value, _) => self.emit_js_bridge_call("array_from", &[value], locals),
+            Expr::ArrayFromMapped {
+                iterable,
+                map_fn,
+                this_arg,
+            } => {
+                let this_arg = this_arg.as_deref().unwrap_or(&Expr::Undefined);
+                self.emit_js_bridge_call("array_from_mapped", &[iterable, map_fn, this_arg], locals)
+            }
+            Expr::ArrayKeys(a) | Expr::ArrayValues(a) | Expr::ArrayEntries(a) => {
+                let method = match expr {
+                    Expr::ArrayKeys(_) => "keys",
+                    Expr::ArrayValues(_) => "values",
+                    _ => "entries",
+                };
+                let v = self.emit_js_expr(a, locals);
+                format!("fromJsValue(toJsValue({}).{}())", v, method)
+            }
             Expr::Conditional {
                 condition,
                 then_expr,
                 else_expr,
+                ..
             } => {
                 let c = self.emit_js_expr(condition, locals);
                 let t = self.emit_js_expr(then_expr, locals);
@@ -570,6 +844,7 @@ impl WasmModuleEmitter {
                 object,
                 args,
                 class_name,
+                ..
             } => {
                 let normalized = module.strip_prefix("node:").unwrap_or(module);
                 match normalized {
@@ -649,6 +924,21 @@ impl WasmModuleEmitter {
                     }
                 }
             }
+            Expr::SetValueAt { set: coll, idx }
+            | Expr::MapEntryKeyAt { map: coll, idx }
+            | Expr::MapEntryValueAt { map: coll, idx } => {
+                let bridge = match expr {
+                    Expr::SetValueAt { .. } => "set_value_at",
+                    Expr::MapEntryKeyAt { .. } => "map_entry_key_at",
+                    _ => "map_entry_value_at",
+                };
+                format!(
+                    "fromJsValue(__memDispatch.{}(toJsValue({}), toJsValue({})))",
+                    bridge,
+                    self.emit_js_expr(coll, locals),
+                    self.emit_js_expr(idx, locals)
+                )
+            }
             Expr::ArrayJoin { array, separator } => {
                 let a = self.emit_js_expr(array, locals);
                 let sep = separator
@@ -656,6 +946,28 @@ impl WasmModuleEmitter {
                     .map(|sep| format!("toJsValue({})", self.emit_js_expr(sep, locals)))
                     .unwrap_or_default();
                 format!("fromJsValue(toJsValue({}).join({}))", a, sep)
+            }
+            Expr::ObjectGetPrototypeOf(o) => {
+                let o = self.emit_js_expr(o, locals);
+                format!(
+                    "fromJsValue(__memDispatch.object_get_prototype_of(toJsValue({})))",
+                    o
+                )
+            }
+            Expr::ReflectGetPrototypeOf(o) => {
+                let o = self.emit_js_expr(o, locals);
+                format!(
+                    "fromJsValue(__memDispatch.reflect_get_prototype_of(toJsValue({})))",
+                    o
+                )
+            }
+            Expr::ObjectIs(a, b) => {
+                let a = self.emit_js_expr(a, locals);
+                let b = self.emit_js_expr(b, locals);
+                format!(
+                    "fromJsValue(__memDispatch.object_is(toJsValue({}), toJsValue({})))",
+                    a, b
+                )
             }
             Expr::ObjectKeys(o) => {
                 let o = self.emit_js_expr(o, locals);
@@ -665,9 +977,45 @@ impl WasmModuleEmitter {
                 let o = self.emit_js_expr(o, locals);
                 format!("fromJsValue(Object.values(toJsValue({})))", o)
             }
+            Expr::ObjectCreate(proto, props) => {
+                let proto = self.emit_js_expr(proto, locals);
+                let props = props.as_ref().map_or_else(
+                    || "undefined".to_string(),
+                    |p| format!("toJsValue({})", self.emit_js_expr(p, locals)),
+                );
+                format!("fromJsValue(__memDispatch.object_create(toJsValue({proto}), {props}))")
+            }
+            Expr::ObjectDefineProperty(obj, key, desc) => {
+                let (obj, key, desc) = (
+                    self.emit_js_expr(obj, locals),
+                    self.emit_js_expr(key, locals),
+                    self.emit_js_expr(desc, locals),
+                );
+                format!("fromJsValue(__memDispatch.object_define_property(toJsValue({obj}), toJsValue({key}), toJsValue({desc})))")
+            }
+            Expr::ObjectDefineProperties(obj, props) => {
+                let (obj, props) = (self.emit_js_expr(obj, locals), self.emit_js_expr(props, locals));
+                format!("fromJsValue(__memDispatch.object_define_properties(toJsValue({obj}), toJsValue({props})))")
+            }
             Expr::ObjectEntries(o) => {
                 let o = self.emit_js_expr(o, locals);
                 format!("fromJsValue(Object.entries(toJsValue({})))", o)
+            }
+            // The same bridge as the WASM arm, so `for...in` agrees between sync and async bodies.
+            Expr::ForInKeys(o) => {
+                let o = self.emit_js_expr(o, locals);
+                format!("fromJsValue(__memDispatch.for_in_keys(toJsValue({o})))")
+            }
+            Expr::ObjectRest {
+                object,
+                exclude_keys,
+            } => {
+                let keys: Vec<String> = exclude_keys.iter().map(|k| js_string_literal(k)).collect();
+                format!(
+                    "fromJsValue(__memDispatch.object_rest(toJsValue({}), [{}]))",
+                    self.emit_js_expr(object, locals),
+                    keys.join(", ")
+                )
             }
             Expr::ErrorNew(msg) => {
                 if let Some(m) = msg {
@@ -765,10 +1113,10 @@ impl WasmModuleEmitter {
                 )
             }
             Expr::This => "__this".to_string(),
-            Expr::IndexGet { object, index, .. } => {
+            Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
                 let obj = self.emit_js_expr(object, locals);
                 let idx = self.emit_js_expr(index, locals);
-                format!("fromJsValue(toJsValue({})[toJsValue({})])", obj, idx)
+                format!("fromJsValue(toJsValue({})[__hostKey(toJsValue({}))])", obj, idx)
             }
             Expr::IndexSet {
                 object,
@@ -780,7 +1128,7 @@ impl WasmModuleEmitter {
                 let idx = self.emit_js_expr(index, locals);
                 let val = self.emit_js_expr(value, locals);
                 format!(
-                    "(toJsValue({})[toJsValue({})] = toJsValue({}), {})",
+                    "(toJsValue({})[__hostKey(toJsValue({}))] = toJsValue({}), {})",
                     obj, idx, val, val
                 )
             }
@@ -794,17 +1142,14 @@ impl WasmModuleEmitter {
                 let val = self.emit_js_expr(value, locals);
                 // Target, key, then value, each evaluated once (see PropertySet).
                 format!(
-                    "((__o, __k, __v) => (toJsValue(__o)[toJsValue(__k)] = toJsValue(__v), __v))({}, {}, {})",
+                    "((__o, __k, __v) => (toJsValue(__o)[__hostKey(toJsValue(__k))] = toJsValue(__v), __v))({}, {}, {})",
                     obj, k, val
                 )
             }
             Expr::ArrayPush {
                 array_id, value, ..
             } => {
-                let arr = locals
-                    .get(array_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("__l{}", array_id));
+                let arr = self.emit_js_expr(&Expr::LocalGet(*array_id), locals);
                 let val = self.emit_js_expr(value, locals);
                 format!("fromJsValue(toJsValue({}).push(toJsValue({})))", arr, val)
             }
@@ -819,6 +1164,20 @@ impl WasmModuleEmitter {
             Expr::ObjectCoerce(val) => {
                 let v = self.emit_js_expr(val, locals);
                 format!("fromJsValue(Object(toJsValue({})))", v)
+            }
+            // `Math.max` / `Math.min` convert every argument with ToNumber after evaluating
+            // them all, as the JS builtins do.
+            Expr::MathMax(args) | Expr::MathMin(args) => {
+                let name = if matches!(expr, Expr::MathMax(_)) {
+                    "max"
+                } else {
+                    "min"
+                };
+                let args_js: Vec<String> = args
+                    .iter()
+                    .map(|a| format!("toJsValue({})", self.emit_js_expr(a, locals)))
+                    .collect();
+                format!("Math.{}({})", name, args_js.join(", "))
             }
             Expr::MathFloor(x) => {
                 let v = self.emit_js_expr(x, locals);
@@ -844,8 +1203,123 @@ impl WasmModuleEmitter {
                 let v = self.emit_js_expr(x, locals);
                 format!("Math.abs({})", v)
             }
+            Expr::MathMinSpread(src) => {
+                let v = self.emit_js_expr(src, locals);
+                format!("Math.min(...toJsValue({}))", v)
+            }
+            Expr::MathMaxSpread(src) => {
+                let v = self.emit_js_expr(src, locals);
+                format!("Math.max(...toJsValue({}))", v)
+            }
+            // `parseInt` / `parseFloat` call the bridges their WASM arms call
+            // (`emit/expr/regex_globals.rs`); an omitted radix is `undefined`.
+            Expr::ParseInt { string, radix } => self.emit_js_bridge_call(
+                "parse_int",
+                &[string, radix.as_deref().unwrap_or(&Expr::Undefined)],
+                locals,
+            ),
+            Expr::ParseFloat(val) => self.emit_js_bridge_call("parse_float", &[val], locals),
             Expr::MathRandom => "Math.random()".to_string(),
             Expr::DateNow => "Date.now()".to_string(),
+            Expr::DateNew(args) => {
+                let operands: Vec<&Expr> = args.iter().collect();
+                self.emit_js_bridge_call("date_new_val", &operands, locals)
+            }
+            Expr::DateToUTCString(d) => {
+                self.emit_js_bridge_call("date_to_utc_string", &[d], locals)
+            }
+            Expr::CryptoRandomUUID => self.emit_js_bridge_call("crypto_random_uuid", &[], locals),
+            // A typed array is made, read and written as its WASM arm does it
+            // (`emit/expr/buffers.rs`).
+            Expr::Uint8ArrayNew(arg) => {
+                let arg = arg.as_deref().unwrap_or(&Expr::Undefined);
+                self.emit_js_bridge_call("uint8array_new", &[arg], locals)
+            }
+            Expr::Uint8ArrayFrom(a) => self.emit_js_bridge_call("uint8array_from", &[a], locals),
+            Expr::Uint8ArrayLength(a) => {
+                self.emit_js_bridge_call("uint8array_length", &[a], locals)
+            }
+            Expr::Uint8ArrayGet { array, index } => {
+                self.emit_js_bridge_call("uint8array_get", &[array, index], locals)
+            }
+            Expr::Uint8ArraySet {
+                array,
+                index,
+                value,
+            } => format!(
+                "(__memDispatch.uint8array_set({}), u64ToF64(TAG_UNDEFINED))",
+                host_args(&[array, index, value].map(|e| self.emit_js_expr(e, locals)))
+            ),
+            Expr::TypedArrayNew { kind, arg } => {
+                match super::expr::typed_array_new(*kind, arg.as_deref()) {
+                    Some(new) => self.emit_js_expr(&new, locals),
+                    None => "u64ToF64(TAG_UNDEFINED)".to_string(),
+                }
+            }
+            // `new` on a constructor value (`new Map<K, V>([...])` among others) and the Map and
+            // Set nodes call the bridges their WASM arms call (`emit/expr/classes.rs`,
+            // `emit/expr/map_set.rs`).
+            Expr::NewDynamic { callee, args, .. } => {
+                let operands: Vec<&Expr> = std::iter::once(&**callee).chain(args).collect();
+                self.emit_js_bridge_call("new_dynamic", &operands, locals)
+            }
+            Expr::MapNew => self.emit_js_bridge_call("map_new", &[], locals),
+            Expr::SetNew => self.emit_js_bridge_call("set_new", &[], locals),
+            Expr::SetNewFromArray(a) => self.emit_js_bridge_call("set_new_from_array", &[a], locals),
+            Expr::MapSize(a) => self.emit_js_bridge_call("map_size", &[a], locals),
+            Expr::SetSize(a) => self.emit_js_bridge_call("set_size", &[a], locals),
+            Expr::MapEntries(a) => self.emit_js_bridge_call("map_entries", &[a], locals),
+            Expr::MapKeys(a) => self.emit_js_bridge_call("map_keys", &[a], locals),
+            Expr::MapValues(a) => self.emit_js_bridge_call("map_values", &[a], locals),
+            Expr::SetValues(a) => self.emit_js_bridge_call("set_values", &[a], locals),
+            Expr::MapClear(a) => self.emit_js_bridge_call("map_clear", &[a], locals),
+            Expr::SetClear(a) => self.emit_js_bridge_call("set_clear", &[a], locals),
+            // The WeakRef and FinalizationRegistry nodes call the bridges their WASM arms
+            // call (`emit/expr/url_process_path.rs`).
+            Expr::WeakRefNew(a) => self.emit_js_bridge_call("weakref_new", &[a], locals),
+            Expr::WeakRefDeref(a) => self.emit_js_bridge_call("weakref_deref", &[a], locals),
+            Expr::FinalizationRegistryNew(a) => {
+                self.emit_js_bridge_call("finreg_new", &[a], locals)
+            }
+            Expr::FinalizationRegistryRegister {
+                registry,
+                target,
+                held,
+                token,
+            } => {
+                let mut operands: Vec<&Expr> = vec![registry, target, held];
+                operands.extend(token.as_deref());
+                self.emit_js_bridge_call("finreg_register", &operands, locals)
+            }
+            Expr::FinalizationRegistryUnregister { registry, token } => {
+                self.emit_js_bridge_call("finreg_unregister", &[registry, token], locals)
+            }
+            Expr::MapGet { map, key } => self.emit_js_bridge_call("map_get", &[map, key], locals),
+            // The `has` and `delete` bridges answer 1/0 and nothing, for their WASM callers;
+            // JS wants the boolean, and `delete` says whether the entry was there.
+            Expr::MapHas { map: c, key: k } | Expr::SetHas { set: c, value: k } => format!(
+                "fromJsValue(((c, k) => (c instanceof Map || c instanceof Set) && c.has(k))(toJsValue({}), toJsValue({})))",
+                self.emit_js_expr(c, locals),
+                self.emit_js_expr(k, locals)
+            ),
+            Expr::MapDelete { map: c, key: k } | Expr::SetDelete { set: c, value: k } => format!(
+                "fromJsValue(((c, k) => (c instanceof Map || c instanceof Set) && c.delete(k))(toJsValue({}), toJsValue({})))",
+                self.emit_js_expr(c, locals),
+                self.emit_js_expr(k, locals)
+            ),
+            // `set` and `add` yield the collection. The operands are the arrow's arguments,
+            // so each is evaluated once, in source order, and an `await` stays in the async body.
+            Expr::MapSet { map, key, value } => format!(
+                "((m, k, v) => (__memDispatch.map_set(toJsValue(m), toJsValue(k), toJsValue(v)), m))({}, {}, {})",
+                self.emit_js_expr(map, locals),
+                self.emit_js_expr(key, locals),
+                self.emit_js_expr(value, locals)
+            ),
+            Expr::SetAdd { set_id, value } => format!(
+                "((s, v) => (__memDispatch.set_add(toJsValue(s), toJsValue(v)), s))({}, {})",
+                self.emit_js_expr(&Expr::LocalGet(*set_id), locals),
+                self.emit_js_expr(value, locals)
+            ),
             Expr::Sequence(exprs) => {
                 if exprs.is_empty() {
                     "u64ToF64(TAG_UNDEFINED)".to_string()
@@ -855,6 +1329,9 @@ impl WasmModuleEmitter {
                     format!("({})", parts.join(", "))
                 }
             }
+            Expr::ExternFuncRef { name, .. } if self.namespace_import(name).is_some() => self
+                .js_namespace_value(name)
+                .unwrap_or_else(|| "u64ToF64(TAG_UNDEFINED)".to_string()),
             Expr::ExternFuncRef { name, .. } => {
                 // Issue #1071: prefer imported-variable global over a like-named
                 // function. In JS context the WASM exports include a getter for
@@ -868,21 +1345,77 @@ impl WasmModuleEmitter {
                         "u64ToF64(wasmInstance.exports.__wasm_global_{}.value)",
                         gidx
                     )
-                } else if let Some(&func_idx) = self.func_name_map.get(name) {
-                    format!("fromJsValue(wasmInstance.exports.__wasm_func_{})", func_idx)
+                } else if let Some(&func_idx) = self
+                    .imported_func_indices
+                    .get(&mod_key)
+                    .or_else(|| self.func_name_map.get(name))
+                {
+                    // The function's one value, as the WASM arm in `emit/expr/classes.rs`
+                    // makes it: the raw export takes i64 parameters, so a JS caller
+                    // cannot pass it numbers. Consumer import table first — bare names
+                    // collide.
+                    self.js_function_value(func_idx)
                 } else {
                     "u64ToF64(TAG_UNDEFINED)".to_string()
                 }
             }
-            Expr::FuncRef(id) => {
-                if let Some(&func_idx) = self.func_map.get(id) {
-                    format!("fromJsValue(wasmInstance.exports.__wasm_func_{})", func_idx)
-                } else {
-                    "u64ToF64(TAG_UNDEFINED)".to_string()
+            // The same `closure_new` / `closure_set_capture` sequence as the WASM arm in
+            // `emit/expr/classes.rs`. The body is a module function, so a captured `this`
+            // is undefined.
+            Expr::Closure {
+                func_id,
+                body,
+                captures,
+                mutable_captures,
+                captures_this,
+                is_arrow,
+                ..
+            } => {
+                let Some(&func_idx) = self.func_map.get(func_id) else {
+                    return "u64ToF64(TAG_UNDEFINED)".to_string();
+                };
+                let table_idx = self
+                    .func_to_table_idx
+                    .get(&func_idx)
+                    .copied()
+                    .unwrap_or(func_idx);
+                let this = closure_this(*captures_this, *is_arrow, body);
+                let mut closure = format!(
+                    "__memDispatch.closure_new({}, {}, {}, {})",
+                    table_idx,
+                    captures.len(),
+                    u8::from(this == ClosureThis::Receiver),
+                    self.js_fn_info(func_idx)
+                );
+                let mut values: Vec<String> = captures
+                    .iter()
+                    .chain(mutable_captures.iter())
+                    .map(|id| match locals.get(id) {
+                        Some(cell) if self.js_boxed(*id) => cell.clone(),
+                        _ => format!("toJsValue({})", self.emit_js_expr(&Expr::LocalGet(*id), locals)),
+                    })
+                    .collect();
+                if this == ClosureThis::Captured {
+                    values.push("undefined".to_string());
                 }
+                for (i, value) in values.iter().enumerate() {
+                    closure = format!("__memDispatch.closure_set_capture({closure}, {i}, {value})");
+                }
+                format!("fromJsValue({closure})")
+            }
+            // The function's one value, as the WASM arm in `emit/expr/classes.rs` makes it:
+            // the raw export takes i64 parameters, so a JS caller cannot pass it numbers.
+            Expr::FuncRef(id) => {
+                let Some(&func_idx) = self.func_map.get(id) else {
+                    return "u64ToF64(TAG_UNDEFINED)".to_string();
+                };
+                self.js_function_value(func_idx)
             }
             Expr::New {
-                class_name, args, ..
+                class_name,
+                args,
+                cap_args_appended,
+                ..
             } => {
                 let args_js: Vec<String> =
                     args.iter().map(|a| self.emit_js_expr(a, locals)).collect();
@@ -910,20 +1443,15 @@ impl WasmModuleEmitter {
                 };
                 let mut call_args = vec![format!("f64ToU64({})", instance)];
                 call_args.extend(args_js.iter().map(|a| format!("f64ToU64({})", a)));
-                // A WASM i64 parameter rejects a missing (undefined) argument, so pad
-                // to the constructor's arity. Excess arguments are still evaluated and
-                // the export ignores them.
-                if let Some(&expected) = self.func_param_counts.get(&ctor_idx) {
-                    while call_args.len() < expected {
-                        call_args.push("TAG_UNDEFINED".to_string());
-                    }
-                }
-                // Through the callback boundary: an exception the constructor raised
+                // Through the callback boundary, which packs a rest parameter's arguments
+                // and pads missing ones to the constructor's arity (excess ones are still
+                // evaluated, and the export ignores them): an exception the constructor raised
                 // under an enclosing WASM `try` is left pending, and this rethrows it
                 // here instead of handing back `this` as if it had succeeded.
                 format!(
-                    "u64ToF64(__invokeWasmCallback(wasmInstance.exports.__wasm_func_{}, {}))",
+                    "u64ToF64(__invokeConstructor(wasmInstance.exports.__wasm_func_{}, {}, {}))",
                     ctor_idx,
+                    cap_args_appended,
                     call_args.join(", ")
                 )
             }
@@ -943,10 +1471,23 @@ impl WasmModuleEmitter {
                 let v = self.emit_js_expr(e, locals);
                 format!("({}, u64ToF64(TAG_UNDEFINED))", v)
             }
-            Expr::Delete(e) => {
-                let v = self.emit_js_expr(e, locals);
-                format!("(delete toJsValue({}), u64ToF64(TAG_TRUE))", v)
-            }
+            // `delete` reaches the property reference, not the value read through it, so a
+            // nullish receiver throws; any other operand is still evaluated.
+            Expr::Delete(e) => match e.as_ref() {
+                Expr::PropertyGet {
+                    object, property, ..
+                } => format!(
+                    "fromJsValue(delete toJsValue({})[{}])",
+                    self.emit_js_expr(object, locals),
+                    js_string_literal(property)
+                ),
+                Expr::IndexGet { object, index, .. } => format!(
+                    "fromJsValue(delete toJsValue({})[__hostKey(toJsValue({}))])",
+                    self.emit_js_expr(object, locals),
+                    self.emit_js_expr(index, locals)
+                ),
+                other => format!("({}, u64ToF64(TAG_TRUE))", self.emit_js_expr(other, locals)),
+            },
             // The iteration nodes beside the iterator-record intrinsics call the bridges
             // their WASM arms in `emit/expr/iterator_records.rs` call.
             Expr::GetIterator(value) => format!(
@@ -960,7 +1501,49 @@ impl WasmModuleEmitter {
             Expr::ArrayIterationPatched => {
                 "fromJsValue(__memDispatch.rt_arrayIterationPatched())".to_string()
             }
+            // The array method nodes `folded_call` does not name.
+            Expr::ArrayPop(id) => {
+                let array = self.emit_js_expr(&Expr::LocalGet(*id), locals);
+                format!("fromJsValue(__jsMethodInvoke(__jsMethodGet(toJsValue({array}), \"pop\"), []))")
+            }
+            Expr::ArrayLikeMethod {
+                method,
+                receiver,
+                args,
+                source,
+            } => {
+                let receiver = self.emit_js_expr(receiver, locals);
+                let args_js: Vec<String> = args.iter().map(|a| self.emit_js_expr(a, locals)).collect();
+                let method = js_string_literal(method);
+                let lookup = match source {
+                    perry_hir::ir::ArrayLikeSource::Receiver => {
+                        format!("__jsMethodGet(toJsValue({receiver}), {method})")
+                    }
+                    _ => format!(
+                        "{{ r: toJsValue({receiver}), m: {method}, f: Array.prototype[{method}] }}"
+                    ),
+                };
+                format!("fromJsValue(__jsMethodInvoke({lookup}, [{}]))", host_args(&args_js))
+            }
             _ => {
+                // A folded builtin-method node (`a.map(f)`, `m.get(k)`, ...) is the call
+                // `receiver.method(...args)`, made as an unfolded method call is.
+                if let Some(call) = perry_hir::folded_call::folded_call(expr) {
+                    let receiver = match call.receiver {
+                        perry_hir::folded_call::Receiver::Expr(e) => self.emit_js_expr(e, locals),
+                        perry_hir::folded_call::Receiver::Local(id) => {
+                            self.emit_js_expr(&Expr::LocalGet(id), locals)
+                        }
+                    };
+                    let args_js: Vec<String> =
+                        call.args.iter().map(|a| self.emit_js_expr(a, locals)).collect();
+                    return format!(
+                        "fromJsValue(__jsMethodInvoke(__jsMethodGet(toJsValue({}), {}), [{}]))",
+                        receiver,
+                        js_string_literal(call.method),
+                        host_args(&args_js)
+                    );
+                }
                 // Fallback: return undefined for unhandled expressions
                 "u64ToF64(TAG_UNDEFINED)".to_string()
             }
@@ -1034,6 +1617,26 @@ impl WasmModuleEmitter {
         }
     }
 
+    /// JS that calls `__memDispatch.<bridge>` on `operands` and NaN-boxes its result.
+    fn emit_js_bridge_call(
+        &self,
+        bridge: &str,
+        operands: &[&Expr],
+        locals: &BTreeMap<u32, String>,
+    ) -> String {
+        let args: Vec<String> = operands
+            .iter()
+            .map(|e| self.emit_js_expr(e, locals))
+            .collect();
+        format!("fromJsValue(__memDispatch.{bridge}({}))", host_args(&args))
+    }
+
+    /// A local a closure assigns lives in a `{ value }` cell, the object `box_new` makes
+    /// for the WASM arm, so the closure body's `box_get` / `box_set` share it.
+    fn js_boxed(&self, id: LocalId) -> bool {
+        self.boxed_locals.contains(&(self.current_mod_idx, id))
+    }
+
     /// JS that stores `value` in local `id` and yields it. A local the body does not bind
     /// is a module-level `let` held in its exported WASM global.
     fn emit_js_local_set(
@@ -1043,6 +1646,9 @@ impl WasmModuleEmitter {
         locals: &BTreeMap<u32, String>,
     ) -> String {
         match locals.get(&id) {
+            Some(name) if self.js_boxed(id) => {
+                format!("((__v) => ({name}.value = toJsValue(__v), __v))({value})")
+            }
             Some(name) => format!("({} = {})", name, value),
             None => match self.module_let_globals.get(&(self.current_mod_idx, id)) {
                 Some(&gidx) => format!(
@@ -1065,11 +1671,20 @@ fn host_args(args_js: &[String]) -> String {
 }
 
 /// A double-quoted JS string literal holding exactly `s`.
-fn js_string_literal(s: &str) -> String {
+pub(super) fn js_string_literal(s: &str) -> String {
     let escaped = s
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
         .replace('\r', "\\r");
     format!("\"{}\"", escaped)
+}
+
+/// Whether a label chain ending in `stmt` labels an iteration statement.
+fn labels_a_loop(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. } => true,
+        Stmt::Labeled { body, .. } => labels_a_loop(body),
+        _ => false,
+    }
 }

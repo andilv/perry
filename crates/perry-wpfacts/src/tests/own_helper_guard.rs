@@ -88,6 +88,7 @@ fn helper_summary_body_site_proven() {
         None,
         None,
         None,
+        crate::Hold::Midway,
         std::time::Instant::now(),
     );
     let get =
@@ -255,10 +256,22 @@ fn helper_parameter_reassigned_unproven() {
     );
 }
 
+/// The delete after the test makes the tested key absent: the guard proves
+/// nothing, and the read holds `undefined` beside `Sym` (DELSEED1: a delete
+/// gives the key no other value, so the site may be judged per receiver,
+/// the `undefined` one a TypeError).
 #[test]
 fn helper_after_test_side_effect_unproven() {
-    verdict(&source("function guard(map: any, key: any) { const yes = h.call(map, key); delete map[key]; return yes; }",
-        "total += guard(dict, k) ? dict[k].size() : 0;"), false);
+    let pf = facts(&source("function guard(map: any, key: any) { const yes = h.call(map, key); delete map[key]; return yes; }",
+        "total += guard(dict, k) ? dict[k].size() : 0;"));
+    let s: Vec<_> = pf.sites.iter().filter(|s| s.key == "size" && s.is_call).collect();
+    assert_eq!(s.len(), 1, "size must name one live site");
+    assert!(
+        s[0].receivers.iter().any(|r| r.contains("undefined")),
+        "the deleted key reads undefined, not the guarded Sym alone: {:?} {:?}",
+        s[0].verdict,
+        s[0].receivers
+    );
 }
 
 #[test]
@@ -442,7 +455,7 @@ fn helper_tdz_different_binding_unproven() {
         .iter_mut()
         .find(|f| f.name == "guard")
         .unwrap();
-    let [Stmt::Return(Some(Expr::Sequence(parts)))] = f.body.as_mut_slice() else {
+    let [Stmt::Return(Some(Expr::Sequence(parts)), _)] = f.body.as_mut_slice() else {
         panic!("expected the lowering's lifted return check: {:?}", f.body);
     };
     let [Expr::Call { args, .. }, Expr::Call { callee, .. }] = parts.as_mut_slice() else {

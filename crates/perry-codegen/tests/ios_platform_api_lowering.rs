@@ -37,7 +37,6 @@ fn options(target: Option<&str>) -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: Default::default(),
         imported_func_has_rest: Default::default(),
@@ -81,6 +80,7 @@ fn options(target: Option<&str>) -> CompileOptions {
 
 fn call(method: &str, args: Vec<Expr>) -> Stmt {
     Stmt::Expr(Expr::NativeMethodCall {
+        byte_offset: 0,
         module: "perry/ios".to_string(),
         class_name: None,
         object: None,
@@ -92,6 +92,7 @@ fn call(method: &str, args: Vec<Expr>) -> Stmt {
 fn module(body: Vec<Stmt>) -> Module {
     let mut module = Module::new("ios_platform_api_probe");
     module.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".to_string(),
         type_params: Vec::new(),
@@ -106,6 +107,7 @@ fn module(body: Vec<Stmt>) -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     module
 }

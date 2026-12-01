@@ -117,8 +117,10 @@ pub(crate) fn define_all(
 /// has the other kind) and the booleans `writable`, `enumerable`,
 /// `configurable`. The caller adds `undefined` to the result when the
 /// property may be absent (20.1.2.8 step 4).
-pub(crate) fn own_descriptor(m: &mut Model, o: NodeId, vals: NodeId, t: Tok) {
-    m.cons(o, Cons::OwnDescValues { dst: vals });
+/// `key`: the key node when it decides the one property (a for-in run's
+/// key, `Cons::OwnDescValues`), else `NO_NODE`.
+pub(crate) fn own_descriptor(m: &mut Model, o: NodeId, key: NodeId, vals: NodeId, t: Tok) {
+    m.cons(o, Cons::OwnDescValues { dst: vals, key });
     let value = m.atom("value");
     let fv = m.field(t, value);
     m.edge(vals, fv);
@@ -174,6 +176,7 @@ pub(crate) fn group_by(m: &mut Model, k: NodeId, group: NodeId, t: Tok) {
         Cons::Implicit {
             reason: why,
             proto: Protocol::ToPrimitive,
+            region: m.thrown,
         },
     );
     let fa = m.field_any(t);
@@ -264,6 +267,7 @@ fn define_computed(m: &mut Model, call: CallId, o: NodeId, desc: NodeId, r: u32)
             key: Key::any(),
             src: v,
             site,
+            region: m.thrown,
         },
     );
     for (f, setter) in [(dget, false), (dset, true)] {
@@ -275,6 +279,33 @@ fn define_computed(m: &mut Model, call: CallId, o: NodeId, desc: NodeId, r: u32)
                 setter,
             },
         );
+    }
+}
+
+/// `defineProperty(o, k, desc)` called as a value (lowering keeps a dynamic
+/// call where `Object` may have been replaced; this call is the intrinsic
+/// one): the direct call's steps (ECMA-262 20.1.2.4), decided as the key
+/// grows (`Cons::DefineAnyKey` with `desc`, `Model::define_computed_key`).
+/// A key of finitely many String constants defines each of them by name,
+/// as `Expr::ObjectDefineProperty` with a constant key does
+/// (`Cons::DefineDesc`); any other key takes the computed-key path
+/// (`define_any_old`), as `define_computed` did.
+fn define_value_call(m: &mut Model, call: CallId, o: NodeId, k: NodeId, desc: NodeId, r: u32) {
+    let [value, get, set] = descriptor_reads(m, desc, |m| node(m, call, "b-desc"));
+    let site = m.anon_post_site("defineProperty (value call)");
+    let c = Cons::DefineAnyKey {
+        o,
+        key: k,
+        value,
+        get,
+        set,
+        site,
+        reason: r,
+        accessor: false,
+        desc,
+    };
+    for n in [o, k, set] {
+        m.cons(n, c);
     }
 }
 
@@ -335,9 +366,10 @@ pub(super) fn value_call(m: &mut Model, ns: BuiltinNs, name: &str, call: CallId)
                 Cons::Implicit {
                     reason: r,
                     proto: Protocol::ToPrimitive,
+                    region: m.thrown,
                 },
             );
-            define_computed(m, call, o, d, r);
+            define_value_call(m, call, o, k, d, r);
             m.edge(o, ret);
         }
         (BuiltinNs::Object, "defineProperties") => {
@@ -362,11 +394,12 @@ pub(super) fn value_call(m: &mut Model, ns: BuiltinNs, name: &str, call: CallId)
                 Cons::Implicit {
                     reason: r,
                     proto: Protocol::ToPrimitive,
+                    region: m.thrown,
                 },
             );
             let t = site_tmpl(m, call, "descriptor");
             let vals = node(m, call, "b-load");
-            own_descriptor(m, o, vals, t);
+            own_descriptor(m, o, NO_NODE, vals, t);
             ret_tok(m, call, t);
             // 20.1.2.8 step 4: an absent property gives `undefined`.
             ret_prim(m, call, prim::UNDEF);
@@ -377,7 +410,7 @@ pub(super) fn value_call(m: &mut Model, ns: BuiltinNs, name: &str, call: CallId)
             };
             let td = site_tmpl(m, call, "descriptor");
             let vals = node(m, call, "b-load");
-            own_descriptor(m, o, vals, td);
+            own_descriptor(m, o, NO_NODE, vals, td);
             let t = site_tmpl(m, call, "descriptors");
             let fa = m.field_any(t);
             m.add_tok(fa, td);

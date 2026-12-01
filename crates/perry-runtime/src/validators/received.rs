@@ -423,10 +423,9 @@ pub(crate) fn received_native_fallback(value: f64) -> Option<*mut StringHeader> 
                 received_property(descriptor.get_nanbox_f64(), "value")
             },
         );
-        let builtin = scope.root_nanbox_f64(crate::object::js_get_global_this_builtin_value(
-            brand.as_ptr(),
-            brand.len(),
-        ));
+        // The realm's original constructor: node's inspect never reads the
+        // global binding.
+        let builtin = scope.root_nanbox_f64(crate::object::builtin_constructor_value(brand));
         let changed = constructor.get_nanbox_u64() != builtin.get_nanbox_u64();
         if !custom && changed {
             return Some(received_text(&if length == 0 {
@@ -455,9 +454,10 @@ fn received_has_enumerable_own_keys(value: f64) -> bool {
     let symbols = scope.root_raw_const_ptr(unsafe {
         crate::symbol::js_object_get_own_property_symbols(value.get_nanbox_f64())
     } as *const crate::array::ArrayHeader);
-    let count = crate::array::js_array_length(symbols.get_raw_const_ptr());
+    let count = symbols.with_const_ptr(|symbols_ptr| crate::array::js_array_length(symbols_ptr));
     (0..count).any(|i| {
-        let key = crate::array::js_array_get_f64(symbols.get_raw_const_ptr(), i);
+        let key =
+            symbols.with_const_ptr(|symbols_ptr| crate::array::js_array_get_f64(symbols_ptr, i));
         crate::object::js_object_property_is_enumerable(value.get_nanbox_f64(), key).to_bits()
             == crate::value::TAG_TRUE
     })
@@ -594,7 +594,7 @@ pub fn throw_type_error_with_code(message: &str, code: &'static str) -> ! {
 ///
 /// `name_ptr`/`name_len` must describe a valid UTF-8 byte range (typically a
 /// `&'static str`). Callers pass `"listener"`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_validate_event_listener(
     listener_bits: i64,
     name_ptr: *const u8,
@@ -620,29 +620,16 @@ pub unsafe extern "C" fn js_validate_event_listener(
     );
 }
 
-/// Render an `f64` the way Node prints it in a `Received …` clause for
-/// value errors (`ERR_OUT_OF_RANGE` / `ERR_INVALID_ARG_VALUE`): integers
-/// without a fractional part, and `NaN`/`Infinity`/`-Infinity` spelled out
-/// (Rust's `Display` would print `inf`/`NaN`). Shared by the `net`/`fs`/
-/// `buffer` validators and the `process` exit/cpuUsage validators
-/// (#3039-#3049).
+/// Render an `f64` as `util.inspect` prints a Number in a `Received …`
+/// clause: JS `String(n)` (exponent form at 1e21 and below 1e-6), except
+/// that `-0` keeps its sign.
 pub fn format_received_number(n: f64) -> String {
-    if n.is_nan() {
-        return "NaN".to_string();
+    if n == 0.0 && n.is_sign_negative() {
+        return "-0".to_string();
     }
-    if n.is_infinite() {
-        return if n.is_sign_negative() {
-            "-Infinity"
-        } else {
-            "Infinity"
-        }
-        .to_string();
-    }
-    if n.fract() == 0.0 && n.abs() < 1e21 {
-        format!("{}", n as i64)
-    } else {
-        format!("{}", n)
-    }
+    let mut buf = [0u8; 32];
+    let len = crate::string::concat::format_number_into(n, &mut buf);
+    String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
 pub fn throw_range_error_with_code(message: &str) -> ! {

@@ -80,7 +80,7 @@ fn invalid_node_named_imports_are_rejected() {
         ),
         (
             "crypto",
-            r#"import { sha256, randomUUIDv7 } from "node:crypto"; console.log(sha256, randomUUIDv7);"#,
+            r#"import { sha256, md5 } from "node:crypto"; console.log(sha256, md5);"#,
         ),
     ];
 
@@ -157,6 +157,8 @@ fn valid_node_named_imports_keep_compiling() {
         r#"import { default as pathDefault } from "node:path"; console.log(pathDefault.join("a", "b"));"#,
         r#"import { Readable, Writable, compose, default as streamDefault } from "node:stream"; console.log(Readable, Writable, compose, streamDefault);"#,
         r#"import { randomBytes, randomUUID, createHash } from "node:crypto"; console.log(randomBytes, randomUUID, createHash);"#,
+        // Node 26 (the `.node-version` pin) exports `randomUUIDv7`.
+        r#"import { randomUUIDv7 } from "crypto"; console.log(randomUUIDv7());"#,
     ];
 
     let mut failures = Vec::new();
@@ -232,22 +234,22 @@ fn bundled_package_named_reexports_lower_to_synthetic_native_imports() {
 /// cannot tell a node-core-scoped existence check apart from an
 /// unconditional one. `bcrypt` IS a
 /// recognized `NATIVE_MODULES` entry (a real bundled native wrapper, not a
-/// Node builtin) with manifest rows for `hash`/`compare` only — real
-/// `bcrypt` also exports `genSalt`, `hashSync`, `compareSync`, `getRounds`,
-/// none of which are in the manifest at all, so
-/// `module_has_public_named_export("bcrypt", "genSalt")` is `false`. Before
+/// Node builtin) whose manifest rows cover `hash`/`compare`, the sync forms
+/// and `genSalt`/`genSaltSync` — real `bcrypt` also exports `getRounds`,
+/// which is not in the manifest at all, so
+/// `module_has_public_named_export("bcrypt", "getRounds")` is `false`. Before
 /// this fix, `is_native_module` gated straight into that existence check for
 /// every native module (not just node-core ones), so this exact re-export
-/// hit `lower_bail!` and failed to compile even though `bcrypt.genSalt` is a
-/// real export. Scoping the existence check to `is_node_core_module` — this
+/// hit `lower_bail!` and failed to compile even though `bcrypt.getRounds` is
+/// a real export. Scoping the existence check to `is_node_core_module` — this
 /// PR's only remaining delta from what `origin/main`'s independent #11044
 /// fix (b8c2457e4) already landed — skips that check for `bcrypt` and falls
 /// through to the same permissive synthetic-import treatment `hash` gets.
 #[test]
 fn native_npm_package_export_missing_from_manifest_reexports_lower_to_synthetic_import() {
-    let module = lower_result(r#"export { genSalt } from "bcrypt";"#).expect(
-        "bcrypt.genSalt is a real export of the bcrypt package but has no \
-         perry-api-manifest row (only hash/compare are documented); its \
+    let module = lower_result(r#"export { getRounds } from "bcrypt";"#).expect(
+        "bcrypt.getRounds is a real export of the bcrypt package but has no \
+         perry-api-manifest row; its \
          existence cannot be checked from the manifest, so lowering must \
          fall back to the permissive synthetic-import treatment instead of \
          lower_bail!-ing on a false negative",
@@ -259,7 +261,7 @@ fn native_npm_package_export_missing_from_manifest_reexports_lower_to_synthetic_
             && matches!(
                 import.specifiers.as_slice(),
                 [perry_hir::ImportSpecifier::Named { imported, local }]
-                    if imported == "genSalt"
+                    if imported == "getRounds"
                         && local.starts_with("__perry_builtin_reexport_")
             )
     }));
@@ -268,7 +270,7 @@ fn native_npm_package_export_missing_from_manifest_reexports_lower_to_synthetic_
             export,
             perry_hir::Export::Named { local, exported }
                 if local.starts_with("__perry_builtin_reexport_")
-                    && exported == "genSalt"
+                    && exported == "getRounds"
         )
     }));
 }
@@ -382,7 +384,7 @@ fn imported_worker_messaging_constructors_keep_worker_threads_routing() {
     };
     assert!(
         matches!(initializer("a"), Some(Expr::NativeMethodCall {
-            module, class_name: None, object: None, method, args,
+            module, class_name: None, object: None, method, args, ..
         }) if module == "worker_threads" && method == "MessageChannel" && args.is_empty()),
         "MessageChannel should call the worker_threads native factory: {module:#?}"
     );
@@ -457,4 +459,26 @@ fn unknown_named_import_used_as_a_value_is_still_rejected() {
         err.contains("does not provide an export named 'definitelyNotAnExport'"),
         "expected the U006 export diagnostic, got: {err}"
     );
+}
+
+/// `typeof` of a deferred non-export is a value use too: Node rejects the
+/// import at instantiation, so it must not fold to the undeclared-global read
+/// nor, under a builtin's name, to that builtin's constant `typeof`.
+#[test]
+fn unknown_named_import_under_typeof_is_rejected() {
+    for src in [
+        r#"import { notAThing } from "node:path"; console.log(typeof notAThing);"#,
+        r#"import { notAThing } from "node:path"; console.log(typeof (notAThing));"#,
+        r#"import { notAThing as Function } from "node:path"; console.log(typeof Function);"#,
+        r#"import { notAThing as Iterator } from "node:path"; console.log(typeof Iterator);"#,
+        r#"import { notAThing as setTimeout } from "node:path"; console.log(typeof setTimeout);"#,
+    ] {
+        let err = lower_result(src).expect_err("typeof of a non-export must be rejected");
+        assert!(
+            err.contains(
+                "The requested module 'node:path' does not provide an export named 'notAThing'"
+            ),
+            "expected the U006 export diagnostic, got: {err}"
+        );
+    }
 }

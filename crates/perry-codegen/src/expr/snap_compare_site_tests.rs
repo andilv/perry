@@ -26,6 +26,7 @@ fn ir_of(m: &Module) -> String {
 
 fn local(id: u32, ty: Type, init: Expr) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: format!("k2c_{id}"),
         ty,
@@ -36,6 +37,7 @@ fn local(id: u32, ty: Type, init: Expr) -> Stmt {
 
 fn cmp(op: CompareOp, left: Expr, right: Expr) -> Expr {
     Expr::Compare {
+        byte_offset: 0,
         op,
         left: Box::new(left),
         right: Box::new(right),
@@ -51,7 +53,7 @@ fn hooks(ir: &str) -> usize {
 /// is dropped so its nodes reuse A's freed addresses.
 #[test]
 fn compare_literal_hook_never_crosses_compares() {
-    std::env::set_var("PERRY_SNAP_CENSUS", "1");
+    unsafe { std::env::set_var("PERRY_SNAP_CENSUS", "1") };
     for round in 0..8 {
         let mut a = Module::new("k2c_a");
         a.init.push(local(0, Type::Any, Expr::Undefined));
@@ -74,6 +76,7 @@ fn compare_literal_hook_never_crosses_compares() {
         b.init.push(local(1, Type::Any, Expr::Undefined));
         for i in 0..96u32 {
             let sum = Expr::Binary {
+                byte_offset: 0,
                 op: BinaryOp::Add,
                 left: Box::new(Expr::LocalGet(0)),
                 right: Box::new(Expr::LocalGet(1)),
@@ -100,7 +103,7 @@ fn compare_literal_hook_never_crosses_compares() {
         ),
     ));
     let ir_c = ir_of(&c);
-    std::env::remove_var("PERRY_SNAP_CENSUS");
+    unsafe { std::env::remove_var("PERRY_SNAP_CENSUS") };
     assert_eq!(hooks(&ir_c), 1, "{ir_c}");
     let call = ir_c
         .lines()

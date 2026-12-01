@@ -35,7 +35,6 @@ fn empty_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -79,17 +78,19 @@ fn empty_opts() -> CompileOptions {
 
 fn static_method(id: u32, value: f64) -> Function {
     Function {
+        byte_offset: 0,
         id,
         name: "lex".to_string(),
         type_params: Vec::new(),
         params: Vec::new(),
         return_type: Type::Number,
-        body: vec![Stmt::Return(Some(Expr::Number(value)))],
+        body: vec![Stmt::Return(Some(Expr::Number(value)), 0)],
         is_async: false,
         is_generator: false,
         is_strict: true,
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
         is_exported: false,
         captures: Vec::new(),
         decorators: Vec::new(),
@@ -98,17 +99,19 @@ fn static_method(id: u32, value: f64) -> Function {
 
 fn instance_method(id: u32, value: f64) -> Function {
     Function {
+        byte_offset: 0,
         id,
         name: "lex".to_string(),
         type_params: Vec::new(),
         params: Vec::new(),
         return_type: Type::Number,
-        body: vec![Stmt::Return(Some(Expr::Number(value)))],
+        body: vec![Stmt::Return(Some(Expr::Number(value)), 0)],
         is_async: false,
         is_generator: false,
         is_strict: true,
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
         is_exported: false,
         captures: Vec::new(),
         decorators: Vec::new(),
@@ -147,6 +150,7 @@ fn class_with_static(id: u32, value: f64) -> Class {
 
 fn duplicate_static_module() -> Module {
     Module {
+        byte_offset: 0,
         name: "marked_symbol_hygiene.ts".to_string(),
         imports: Vec::new(),
         requested_modules: Vec::new(),
@@ -194,6 +198,7 @@ fn class_with_instance_and_static_method() -> Module {
     class.methods.push(instance_method(301, 1.0));
 
     Module {
+        byte_offset: 0,
         name: "static_instance_symbol_hygiene.ts".to_string(),
         imports: Vec::new(),
         requested_modules: Vec::new(),

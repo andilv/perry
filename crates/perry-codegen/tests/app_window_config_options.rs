@@ -45,7 +45,6 @@ fn empty_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -89,6 +88,7 @@ fn empty_opts() -> CompileOptions {
 
 fn module(name: &str, body: Vec<Stmt>) -> Module {
     Module {
+        byte_offset: 0,
         name: name.to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -98,6 +98,7 @@ fn module(name: &str, body: Vec<Stmt>) -> Module {
         enums: Vec::new(),
         globals: Vec::new(),
         functions: vec![Function {
+            byte_offset: 0,
             id: 1,
             name: "probe".to_string(),
             type_params: Vec::new(),
@@ -112,6 +113,7 @@ fn module(name: &str, body: Vec<Stmt>) -> Module {
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         }],
         init_is_strict: false,
         init: Vec::new(),
@@ -148,6 +150,7 @@ fn module(name: &str, body: Vec<Stmt>) -> Module {
 
 fn app_call(config: Vec<(&str, Expr)>) -> Stmt {
     Stmt::Expr(Expr::NativeMethodCall {
+        byte_offset: 0,
         module: "perry/ui".to_string(),
         class_name: None,
         object: None,
@@ -163,6 +166,7 @@ fn app_call(config: Vec<(&str, Expr)>) -> Stmt {
 
 fn text_call(second_arg: Expr) -> Stmt {
     Stmt::Expr(Expr::NativeMethodCall {
+        byte_offset: 0,
         module: "perry/ui".to_string(),
         class_name: None,
         object: None,

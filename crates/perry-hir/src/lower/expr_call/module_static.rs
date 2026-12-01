@@ -95,6 +95,7 @@ pub(super) fn try_module_static_methods(
                             | "fileURLToPath"
                     ) {
                         return Ok(Ok(Expr::NativeMethodCall {
+                            byte_offset: crate::lower::call_token(call),
                             module: "bun".to_string(),
                             class_name: None,
                             object: None,
@@ -105,6 +106,7 @@ pub(super) fn try_module_static_methods(
 
                     let mut sequence = args;
                     sequence.push(Expr::NativeMethodCall {
+                        byte_offset: crate::lower::call_token(call),
                         module: "bun".to_string(),
                         class_name: None,
                         object: None,
@@ -275,12 +277,7 @@ pub(super) fn try_module_static_methods(
                                     args.into_iter().next().unwrap(),
                                 ))));
                             }
-                            let mut iter = args.into_iter();
-                            let mut result = iter.next().unwrap();
-                            for next_arg in iter {
-                                result = Expr::PathJoin(Box::new(result), Box::new(next_arg));
-                            }
-                            return Ok(Ok(result));
+                            return Ok(Ok(Expr::PathJoin(args)));
                         }
                         "dirname" if !args.is_empty() => {
                             return Ok(Ok(Expr::PathDirname(Box::new(
@@ -498,49 +495,11 @@ pub(super) fn try_module_static_methods(
                 }
             }
 
-            // Check for the W3C User Timing methods on `performance`. They
-            // lower to a receiver-less NativeMethodCall on the perf_hooks
-            // module, which the codegen dispatches to the `js_perf_*` runtime
-            // helpers. This applies only to the unshadowed global. Imports and
-            // local objects use normal receiver dispatch, preserving their
-            // actual methods.
-            //
-            // `performance.now()` is NOT folded: harnesses and polyfills
-            // replace it (`Object.defineProperty(performance, "now", …)`,
-            // `performance.now = fake`), from any module, so the call must read
-            // the property. The ordinary method call does, and still reaches
-            // the native clock when nothing replaced it.
-            if obj_ident.sym.as_ref() == "performance"
-                && !ctx.shadows_unqualified_global("performance")
-            {
-                if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                    let m = method_ident.sym.as_ref();
-                    if matches!(
-                        m,
-                        "mark"
-                            | "measure"
-                            | "getEntries"
-                            | "getEntriesByName"
-                            | "getEntriesByType"
-                            | "clearMarks"
-                            | "clearMeasures"
-                            | "eventLoopUtilization"
-                            | "toJSON"
-                            | "clearResourceTimings"
-                            | "setResourceTimingBufferSize"
-                            | "markResourceTiming"
-                            | "timerify"
-                    ) {
-                        return Ok(Ok(Expr::NativeMethodCall {
-                            module: "perf_hooks".to_string(),
-                            class_name: None,
-                            object: None,
-                            method: m.to_string(),
-                            args,
-                        }));
-                    }
-                }
-            }
+            // The W3C User Timing calls on the global `performance`
+            // (`performance.mark(..)`) are ordinary method calls: they read
+            // the property, so a program or polyfill that replaced
+            // `performance` or one of its members runs its own function,
+            // and the realm object reaches the runtime method otherwise.
 
             // node:events module-level static helpers via `import * as events
             // from "node:events"; events.once(em, name)` (and `on`,
@@ -570,6 +529,7 @@ pub(super) fn try_module_static_methods(
                             | "addAbortListener"
                     ) {
                         return Ok(Ok(Expr::NativeMethodCall {
+                            byte_offset: crate::lower::call_token(call),
                             module: "events".to_string(),
                             class_name: None,
                             object: None,
@@ -589,6 +549,7 @@ pub(super) fn try_module_static_methods(
                         "json" | "redirect" | "error" => {
                             ctx.uses_fetch = true;
                             return Ok(Ok(Expr::NativeMethodCall {
+                                byte_offset: crate::lower::call_token(call),
                                 module: "fetch".to_string(),
                                 class_name: Some("Response".to_string()),
                                 object: None,
@@ -676,12 +637,13 @@ pub(super) fn try_module_static_methods(
                         {
                             let math = Expr::PropertyGet {
                                 byte_end: 0,
-                                byte_offset: 0,
+                                byte_offset: call.span.lo.0,
                                 object: Box::new(Expr::GlobalThisExpr),
                                 property: "Math".to_string(),
                             };
                             return Ok(Ok(super::patched_builtin_call::dynamic_member_call(
                                 call,
+                                member,
                                 math,
                                 method_name.to_string(),
                                 a,
@@ -708,6 +670,7 @@ pub(super) fn try_module_static_methods(
                     if method_name == "isView" {
                         let arg = args.into_iter().next().unwrap_or(Expr::Undefined);
                         return Ok(Ok(Expr::NativeMethodCall {
+                            byte_offset: crate::lower::call_token(call),
                             module: "util/types".to_string(),
                             class_name: None,
                             object: None,
@@ -737,6 +700,7 @@ pub(super) fn try_module_static_methods(
                         let bits = it.next().unwrap_or(Expr::Undefined);
                         let value = it.next().unwrap_or(Expr::Undefined);
                         return Ok(Ok(Expr::NativeMethodCall {
+                            byte_offset: crate::lower::call_token(call),
                             module: "bigint".to_string(),
                             class_name: None,
                             object: None,
@@ -835,6 +799,7 @@ pub(super) fn try_module_static_methods(
                                     Expr::StringFromCharCode(Box::new(iter.next().unwrap()));
                                 for arg in iter {
                                     acc = Expr::Binary {
+                                        byte_offset: call.span.lo.0,
                                         op: crate::ir::BinaryOp::Add,
                                         left: Box::new(acc),
                                         right: Box::new(Expr::StringFromCharCode(Box::new(arg))),
@@ -858,6 +823,7 @@ pub(super) fn try_module_static_methods(
                                     Expr::StringFromCodePoint(Box::new(iter.next().unwrap()));
                                 for arg in iter {
                                     acc = Expr::Binary {
+                                        byte_offset: call.span.lo.0,
                                         op: crate::ir::BinaryOp::Add,
                                         left: Box::new(acc),
                                         right: Box::new(Expr::StringFromCodePoint(Box::new(arg))),
@@ -914,6 +880,7 @@ pub(super) fn try_module_static_methods(
                         if let Some(expr) = super::crypto::lower_crypto_passthrough(
                             method_name,
                             std::mem::take(&mut args),
+                            call.span.lo.0,
                         ) {
                             return Ok(Ok(expr));
                         }
@@ -1011,6 +978,7 @@ pub(super) fn try_module_static_methods(
                         }
                         "getPriority" | "setPriority" => {
                             return Ok(Ok(Expr::NativeMethodCall {
+                                byte_offset: crate::lower::call_token(call),
                                 module: "os".to_string(),
                                 class_name: None,
                                 object: None,
@@ -1075,6 +1043,7 @@ pub(super) fn try_module_static_methods(
                         }
                         "allocUnsafeSlow" => {
                             return Ok(Ok(Expr::NativeMethodCall {
+                                byte_offset: crate::lower::call_token(call),
                                 module: "buffer".to_string(),
                                 class_name: None,
                                 object: None,
@@ -1095,6 +1064,7 @@ pub(super) fn try_module_static_methods(
                         }
                         "copyBytesFrom" => {
                             return Ok(Ok(Expr::NativeMethodCall {
+                                byte_offset: crate::lower::call_token(call),
                                 module: "buffer".to_string(),
                                 class_name: None,
                                 object: None,
@@ -1140,13 +1110,13 @@ pub(super) fn try_module_static_methods(
                                 byte_end: 0,
                                 callee: Box::new(Expr::PropertyGet {
                                     byte_end: 0,
-                                    byte_offset: 0,
+                                    byte_offset: crate::lower::call_token(call),
                                     object: Box::new(a),
                                     property: "compare".to_string(),
                                 }),
                                 args: vec![b],
                                 type_args: vec![],
-                                byte_offset: 0,
+                                byte_offset: crate::lower::call_token(call),
                             }));
                         }
                         _ => {} // Fall through to generic handling
@@ -1163,6 +1133,7 @@ pub(super) fn try_module_static_methods(
                     let method_name = method_ident.sym.as_ref();
                     if matches!(method_name, "fromBase64" | "fromHex") {
                         return Ok(Ok(Expr::NativeMethodCall {
+                            byte_offset: crate::lower::call_token(call),
                             module: "buffer".to_string(),
                             class_name: None,
                             object: None,
@@ -1360,6 +1331,7 @@ pub(super) fn try_module_static_methods(
                     let method_name = method_ident.sym.as_ref();
                     if matches!(method_name, "timeout" | "abort" | "any") {
                         return Ok(Ok(Expr::StaticMethodCall {
+                            byte_offset: crate::lower::call_token(call),
                             class_name: "AbortSignal".to_string(),
                             method_name: method_name.to_string(),
                             args,
@@ -1433,6 +1405,7 @@ pub(super) fn try_module_static_methods(
                     // native dispatch table picks them up.
                     if method_name == "createObjectURL" {
                         return Ok(Ok(Expr::NativeMethodCall {
+                            byte_offset: crate::lower::call_token(call),
                             module: "url".to_string(),
                             class_name: None,
                             object: None,
@@ -1442,6 +1415,7 @@ pub(super) fn try_module_static_methods(
                     }
                     if method_name == "revokeObjectURL" {
                         return Ok(Ok(Expr::NativeMethodCall {
+                            byte_offset: crate::lower::call_token(call),
                             module: "url".to_string(),
                             class_name: None,
                             object: None,

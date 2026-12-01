@@ -213,7 +213,7 @@ pub(crate) fn build_stream_prototype(constructor: f64, kind: StreamProto) -> f64
     // SAFETY: a node prototype descriptor of this runtime.
     let layout = unsafe { layouts::NodePrototype::of(kind.layout()) };
     let proto = scope.root_raw_mut_ptr(unsafe { layout.birth() });
-    let p = || proto.get_raw_mut_ptr::<ObjectHeader>();
+    let p = || proto.with_mut_ptr::<ObjectHeader, _>(|p| p);
     // SAFETY (every fill below): the fresh prototype born on `layout`, not yet
     // reachable by program code.
     unsafe { layout.data(p(), b"constructor", constructor.get_nanbox_f64()) };
@@ -411,7 +411,7 @@ pub(crate) fn build_passthrough_prototype(constructor: f64) -> f64 {
     // SAFETY: a node prototype descriptor of this runtime.
     let layout = unsafe { layouts::NodePrototype::of(layouts::PASSTHROUGH_PROTOTYPE::desc()) };
     let proto = scope.root_raw_mut_ptr(unsafe { layout.birth() });
-    let p = || proto.get_raw_mut_ptr::<ObjectHeader>();
+    let p = || proto.with_mut_ptr::<ObjectHeader, _>(|p| p);
     let transform = proto_closure(&scope, &NS_PASSTHROUGH_TRANSFORM_INFO);
     // SAFETY: the fresh prototype born on `layout`, not yet reachable by
     // program code; populated before it is sealed.
@@ -574,10 +574,10 @@ extern "C" fn ns_base_write3(
     record.with_mut_ptr::<ObjectHeader, _>(|r| {
         js_object_set_field_by_name(r, hidden_key(b"encoding"), encoding.get_nanbox_f64())
     });
-    let list = crate::array::js_array_push_f64(
-        crate::array::js_array_alloc(0),
-        box_pointer(record.get_raw_mut_ptr::<ObjectHeader>() as *const u8),
-    );
+    let list = crate::array::js_array_alloc(0);
+    // Read after the allocation, which can move the record.
+    let record_value = record.with_mut_ptr::<ObjectHeader, _>(|r| box_pointer(r as *const u8));
+    let list = crate::array::js_array_push_f64(list, record_value);
     let args = [box_pointer(list as *const u8), callback.get_nanbox_f64()];
     unsafe {
         crate::closure::native_call_value_this(
@@ -735,7 +735,7 @@ extern "C" fn ns_transform_write3(
     let args = [
         chunk.get_nanbox_f64(),
         encoding.get_nanbox_f64(),
-        box_pointer(done.get_raw_mut_ptr::<ClosureHeader>() as *const u8),
+        done.with_mut_ptr::<ClosureHeader, _>(|d| box_pointer(d as *const u8)),
     ];
     unsafe {
         crate::closure::native_call_value_this(
@@ -803,7 +803,7 @@ extern "C" fn ns_transform_final1(
         js_closure_set_capture_f64(d, 0, stream.get_nanbox_f64());
         js_closure_set_capture_f64(d, 1, callback.get_nanbox_f64());
     });
-    let done_value = box_pointer(done.get_raw_mut_ptr::<ClosureHeader>() as *const u8);
+    let done_value = done.with_mut_ptr::<ClosureHeader, _>(|d| box_pointer(d as *const u8));
     if is_callable_value(flush.get_nanbox_f64()) && !stream_destroyed(stream.get_nanbox_f64()) {
         unsafe {
             crate::closure::native_call_value_this(
@@ -815,12 +815,14 @@ extern "C" fn ns_transform_final1(
         }
     } else {
         let undefined = f64::from_bits(TAG_UNDEFINED);
-        ns_transform_final_done(
-            done.get_raw_mut_ptr::<ClosureHeader>(),
-            crate::closure::JsThis::from_f64(stream.get_nanbox_f64()),
-            undefined,
-            undefined,
-        );
+        done.with_mut_ptr::<ClosureHeader, _>(|d| {
+            ns_transform_final_done(
+                d,
+                crate::closure::JsThis::from_f64(stream.get_nanbox_f64()),
+                undefined,
+                undefined,
+            )
+        });
     }
     f64::from_bits(TAG_UNDEFINED)
 }
@@ -972,27 +974,24 @@ extern "C" fn stream_property_set(
 fn install_prop(layout: &layouts::NodePrototype, proto: *mut ObjectHeader, name: &str, prop: Prop) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let proto = scope.root_raw_mut_ptr(proto);
-    let get = scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(#[realm(realm_decl! { "node:stream.Duplex.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writable.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableBuffer.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableCorked.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableEnded.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableFinished.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableLength.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableNeedDrain.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableObjectMode.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.closed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.errored.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readable.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableAborted.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableBuffer.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableDidRead.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableEncoding.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableEnded.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableFlowing.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableLength.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableObjectMode.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.closed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.errored.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writable.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableAborted.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableBuffer.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableCorked.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableEnded.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableFinished.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableLength.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableNeedDrain.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableObjectMode.<get>", provider = closure, capture = enum_property(Prop); })] export crate::node_stream::proto_methods::stream_property_get, 0), 1));
+    let get = scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(#[realm(realm_decl! { "node:stream.Duplex.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writable.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableBuffer.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableCorked.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableEnded.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableFinished.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableLength.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableNeedDrain.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableObjectMode.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.closed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.errored.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readable.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableAborted.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableBuffer.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableDidRead.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableEncoding.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableEnded.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableFlowing.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableLength.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableObjectMode.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.closed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.errored.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writable.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableAborted.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableBuffer.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableCorked.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableEnded.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableFinished.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableLength.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableNeedDrain.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableObjectMode.<get>", provider = closure, capture = enum_property(Prop); })] export crate::node_stream::proto_methods::stream_property_get, 0; with_flags(crate::closure::FN_NON_CONSTRUCTOR)), 1));
     get.with_mut_ptr::<ClosureHeader, _>(|c| js_closure_set_capture_f64(c, 0, prop as u8 as f64));
     let set_bits = if prop.settable().is_some() {
         let set =
-            scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(#[realm(realm_decl! { "node:stream.Duplex.prototype.destroyed.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writable.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.destroyed.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readable.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableFlowing.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.destroyed.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writable.<set>", provider = closure, capture = enum_property(Prop); })] export crate::node_stream::proto_methods::stream_property_set, 1), 1));
+            scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(#[realm(realm_decl! { "node:stream.Duplex.prototype.destroyed.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writable.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.destroyed.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readable.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableFlowing.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.destroyed.<set>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writable.<set>", provider = closure, capture = enum_property(Prop); })] export crate::node_stream::proto_methods::stream_property_set, 1; with_flags(crate::closure::FN_NON_CONSTRUCTOR)), 1));
         set.with_mut_ptr::<ClosureHeader, _>(|c| {
             js_closure_set_capture_f64(c, 0, prop as u8 as f64)
         });
-        box_pointer(set.get_raw_mut_ptr::<ClosureHeader>().cast()).to_bits()
+        set.with_mut_ptr::<ClosureHeader, _>(|s| box_pointer(s.cast()).to_bits())
     } else {
         0
     };
-    let get_bits = box_pointer(get.get_raw_mut_ptr::<ClosureHeader>().cast()).to_bits();
+    let get_bits = get.with_mut_ptr::<ClosureHeader, _>(|g| box_pointer(g.cast()).to_bits());
     // SAFETY: the fresh prototype born on `layout`; the key is its accessor.
     unsafe {
-        layout.accessor(
-            proto.get_raw_mut_ptr::<ObjectHeader>(),
-            name.as_bytes(),
-            get_bits,
-            set_bits,
-        )
+        proto.with_mut_ptr::<ObjectHeader, _>(|proto| {
+            layout.accessor(proto, name.as_bytes(), get_bits, set_bits)
+        })
     };
 }
 
@@ -1009,7 +1008,7 @@ pub(crate) fn build_legacy_stream_prototype(constructor: f64) -> f64 {
     // SAFETY: a node prototype descriptor of this runtime.
     let layout = unsafe { layouts::NodePrototype::of(layouts::STREAM_PROTOTYPE::desc()) };
     let proto = scope.root_raw_mut_ptr(unsafe { layout.birth() });
-    let p = || proto.get_raw_mut_ptr::<ObjectHeader>();
+    let p = || proto.with_mut_ptr::<ObjectHeader, _>(|p| p);
     let pipe = proto_closure(&scope, &NS_LEGACY_PIPE_INFO);
     let event_names = proto_closure(
         &scope,

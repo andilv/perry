@@ -18,7 +18,7 @@ use super::*;
 fn one(src: &str) -> ProgramFacts {
     let path = "t.ts".to_string();
     let module = perry_parser::parse_typescript(src, &path).expect("parses");
-    let hir = perry_hir::lower_module(&module, "t", &path).expect("lowers");
+    let hir = super::foreign_code(perry_hir::lower_module(&module, "t", &path).expect("lowers"));
     crate::compute(&[(path, &hir)], &FactsConfig::default())
 }
 
@@ -173,8 +173,25 @@ fn control_unknown_receiver_does_not_throw() {
     }
 }
 
+/// The chain's `u == null` guard narrows the body's own local `u`
+/// (`narrow_enter_body`), so the guarded member call sees no value.
 #[test]
 fn control_optional_chain_does_not_throw() {
+    let pf = one(&format!(
+        "{C}function h() {{\nlet u: any = undefined;\nconsole.log(u?.view, u?.go(1));\n}}\nh();\n"
+    ));
+    let r = at(&pf, "view", false);
+    let k = at(&pf, "go", true);
+    assert!(
+        r.iter().chain(k.iter()).all(|v| v != "Throws"),
+        "{r:?} {k:?}"
+    );
+}
+
+/// The same chain in a module's top-level body (`narrow_enter_top`): the
+/// top-level `u` no function writes is the body's own.
+#[test]
+fn control_top_level_optional_chain_does_not_throw() {
     let pf = one(&format!(
         "{C}let u: any = undefined;\nconsole.log(u?.view, u?.go(1));\n"
     ));
@@ -184,6 +201,17 @@ fn control_optional_chain_does_not_throw() {
         r.iter().chain(k.iter()).all(|v| v != "Throws"),
         "{r:?} {k:?}"
     );
+}
+
+/// A top-level `u` a module function writes is not the body's own: its
+/// guard narrows nothing, and the guarded read keeps the TypeError arm.
+#[test]
+fn top_level_local_a_function_writes_is_not_narrowed() {
+    let pf = one(&format!(
+        "{C}let u: any = undefined;\nfunction w() {{ u = undefined; }}\nw();\nconsole.log(u?.view);\n"
+    ));
+    let r = at(&pf, "view", false);
+    assert!(r.iter().all(|v| v == "Throws"), "{r:?}");
 }
 
 /// PRIMRECV2 step 2: an undeclared global reads `undefined` (rule G), also
@@ -316,10 +344,13 @@ fn a_length_of_a_number_or_boolean_is_absent() {
     assert!(all(&at(&pf, "length", false), "OwnDataOrAbsent"));
 }
 
+/// K8 (owner 2026-11-23, f0d8455cfb): a call of an unknown value holds the
+/// realm only where code beside the program may name it (`realm_nameable`),
+/// so this control runs beside an unseen module (`import "unseen-host"`).
 #[test]
 fn control_absent_key_held_realm() {
     let pf = one(&format!(
-        "{C}{HOLD}const s: any = c ? \"a\" : \"b\";\nconsole.log(s.isStackTrace);\n"
+        "import \"unseen-host\";\n{C}{HOLD}const s: any = c ? \"a\" : \"b\";\nconsole.log(s.isStackTrace);\n"
     ));
     assert!(none(&at(&pf, "isStackTrace", false), "OwnDataOrAbsent"));
 }

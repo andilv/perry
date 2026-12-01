@@ -7,7 +7,11 @@ use crate::{
     js_string_from_bytes, ArrayHeader, JSValue, ObjectHeader, StringHeader,
 };
 #[cfg(test)]
+mod birth_tests;
+#[cfg(test)]
 mod broadcast_channel_tests;
+pub(crate) mod close_event;
+pub(crate) mod error_event;
 pub(crate) mod message_event;
 #[cfg(test)]
 mod message_event_tests;
@@ -201,31 +205,47 @@ fn construct_event(
     type_value: f64,
     options: f64,
     class_id: u32,
-    constructor_name: &[u8],
     detail: Option<f64>,
 ) -> *mut ObjectHeader {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let type_value = scope.root_nanbox_f64(type_value);
     let options = scope.root_nanbox_f64(options);
     let detail = match detail {
         Some(value) => Some(scope.root_nanbox_f64(value)),
         None => None,
     };
     note_constructed();
-    let event = scope.root_raw_mut_ptr(js_object_alloc(class_id, 0));
-    let (_, result) = event.across_mut(|| {
-        event.with_mut_ptr(|ptr| state::link(ptr, std::str::from_utf8(constructor_name).unwrap()));
-        event.with_mut_ptr(|ptr| {
-            init_event_fields(
-                ptr,
-                type_value.get_nanbox_f64(),
-                options.get_nanbox_f64(),
-                constructor_name,
-                detail.map(|v| v.get_nanbox_f64()),
+    // The constructor's reads, in node's order, before the birth: the type
+    // string, then the three flags.
+    let type_string = scope.root_string_ptr(string_from_value(type_value));
+    let flag = |name: &[u8]| bool_value(unsafe { option_bool(options.get_nanbox_f64(), name) });
+    let bubbles = flag(b"bubbles").to_bits();
+    let cancelable = flag(b"cancelable").to_bits();
+    let composed = flag(b"composed").to_bits();
+    let birth = if class_id == CLASS_ID_CUSTOM_EVENT {
+        &state::CUSTOM_EVENT_BIRTH
+    } else {
+        &state::EVENT_BIRTH
+    };
+    // Born on the family's declared layout; the two pointer slots are stored
+    // through the barriered slot store once it carries its shape.
+    let event = state::born_with(
+        birth,
+        &[crate::value::TAG_UNDEFINED, bubbles, cancelable, composed],
+    );
+    unsafe {
+        let type_bits = type_string
+            .with_const_ptr::<StringHeader, _>(|p| crate::value::js_nanbox_string(p as i64))
+            .to_bits();
+        crate::object::store_object_field_slot(event, state::EVENT_TYPE_SLOT, type_bits);
+        if let Some(detail) = detail {
+            crate::object::store_object_field_slot(
+                event,
+                state::EVENT_DETAIL_SLOT,
+                detail.get_nanbox_u64(),
             );
-        });
-    });
-    result
+        }
+    }
+    event
 }
 
 /// Shared Event field/method initialization, applied either to a freshly
@@ -284,7 +304,7 @@ fn init_event_fields(
 /// Event. The subclass's own class id stays on the header — the
 /// `Subclass → Event` registry edge registered at class-definition time
 /// keeps `instanceof Event` and dispatch acceptance working.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_event_subclass_init(
     this_value: f64,
     type_value: f64,
@@ -341,7 +361,7 @@ static KEEP_JS_EVENT_SUBCLASS_INIT: extern "C" fn(f64, f64, f64, u32, u32) -> f6
 /// DOMException surface onto `this`: `message`, `name` (default `"Error"`,
 /// matching `js_dom_exception_new`), and the legacy numeric `code` for that
 /// name.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_dom_exception_subclass_init(this_value: f64, message: f64, name: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let exception = scope.root_nanbox_f64(this_value);
@@ -404,16 +424,16 @@ fn is_event_instance(event: *const ObjectHeader) -> bool {
 }
 
 /// `new Event(type, options?)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_event_new(type_value: f64, options: f64, argc: u32) -> *mut ObjectHeader {
     if argc == 0 {
         throw_missing_arg("type");
     }
-    construct_event(type_value, options, CLASS_ID_EVENT, b"Event", None)
+    construct_event(type_value, options, CLASS_ID_EVENT, None)
 }
 
 /// `new CustomEvent(type, options?)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_custom_event_new(
     type_value: f64,
     options: f64,
@@ -430,7 +450,6 @@ pub extern "C" fn js_custom_event_new(
         type_value.get_nanbox_f64(),
         options.get_nanbox_f64(),
         CLASS_ID_CUSTOM_EVENT,
-        b"CustomEvent",
         Some(detail),
     )
 }
@@ -468,7 +487,7 @@ fn dom_exception_code(name: &str) -> f64 {
 }
 
 /// `new DOMException(message?, name?)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_dom_exception_new(message: f64, name: f64) -> *mut crate::error::ErrorHeader {
     let scope = crate::gc::RuntimeHandleScope::new();
     let name = scope.root_nanbox_f64(name);
@@ -722,17 +741,15 @@ extern "C" fn event_target_abort_remove_listener(
 /// `construct_event`'s `CLASS_ID_EVENT`), so `t instanceof EventTarget` holds
 /// for the base the same way it holds for a subclass through the registered
 /// parent edge. Internal listener state is traced through the instance's symbol properties.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_event_target_new() -> *mut ObjectHeader {
     let _gc = crate::gc::GcSuppressScope::new();
     note_constructed();
-    let target = js_object_alloc(CLASS_ID_EVENT_TARGET, 0);
-    state::initialize_target(target, false);
-    state::link(target, "EventTarget")
+    state::born(&state::EVENT_TARGET_BIRTH)
 }
 
 /// `target.addEventListener(type, listener)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_add_event_listener(
     target: *mut ObjectHeader,
     event_name_ptr: *const StringHeader,
@@ -747,7 +764,7 @@ pub unsafe extern "C" fn js_event_target_add_event_listener(
 }
 
 /// `target.addEventListener(type, listener, options)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_add_event_listener_with_options(
     target: *mut ObjectHeader,
     event_name_ptr: *const StringHeader,
@@ -766,10 +783,9 @@ pub unsafe extern "C" fn js_event_target_add_event_listener_with_options(
     let once = listener_option_bool(options_h.get_nanbox_f64(), b"once");
     let signal = listener_signal(options_h.get_nanbox_f64());
     let signal_h = signal.map(|signal| scope.root_raw_mut_ptr(signal));
-    if signal_h
-        .as_ref()
-        .is_some_and(|signal| crate::url::js_abort_signal_is_aborted(signal.get_raw_mut_ptr()) != 0)
-    {
+    if signal_h.as_ref().is_some_and(|signal| {
+        signal.with_mut_ptr(|signal_ptr| crate::url::js_abort_signal_is_aborted(signal_ptr)) != 0
+    }) {
         return;
     }
     // Only private storage operations follow; option getters have already run.
@@ -819,7 +835,7 @@ pub unsafe extern "C" fn js_event_target_add_event_listener_with_options(
 }
 
 /// `target.removeEventListener(type, listener)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_remove_event_listener(
     target: *mut ObjectHeader,
     event_name_ptr: *const StringHeader,
@@ -834,7 +850,7 @@ pub unsafe extern "C" fn js_event_target_remove_event_listener(
 }
 
 /// `target.removeEventListener(type, listener, options)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_remove_event_listener_with_options(
     target: *mut ObjectHeader,
     event_name_ptr: *const StringHeader,
@@ -847,12 +863,18 @@ pub unsafe extern "C" fn js_event_target_remove_event_listener_with_options(
     let callback = scope.root_raw_mut_ptr(callback_ptr as *mut crate::closure::ClosureHeader);
     let capture = listener_capture(options);
     let _gc = crate::gc::GcSuppressScope::new();
-    remove_event_listener_with_capture(
-        target.get_raw_mut_ptr(),
-        name.get_raw_const_ptr(),
-        callback.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64,
-        capture,
-    );
+    target.with_mut_ptr(|target_ptr| {
+        name.with_const_ptr(|name_ptr| {
+            callback.with_mut_ptr::<crate::closure::ClosureHeader, _>(|callback_ptr| {
+                remove_event_listener_with_capture(
+                    target_ptr,
+                    name_ptr,
+                    callback_ptr as i64,
+                    capture,
+                )
+            })
+        })
+    });
 }
 
 fn event_type_ptr(event: f64) -> Option<*const StringHeader> {
@@ -890,7 +912,7 @@ unsafe fn compact_removed_listeners(target: *mut ObjectHeader, name: *const Stri
 }
 
 /// `target.dispatchEvent(event)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_dispatch_event(
     target: *mut ObjectHeader,
     event: f64,
@@ -925,7 +947,7 @@ pub unsafe extern "C" fn js_event_target_dispatch_event(
     set_event_field(
         crate::value::js_nanbox_get_pointer(event_h.get_nanbox_f64()) as *mut ObjectHeader,
         state::TARGET,
-        boxed_ptr(target_h.get_raw_mut_ptr::<ObjectHeader>()),
+        target_h.with_mut_ptr::<ObjectHeader, _>(|target_h_ptr| boxed_ptr(target_h_ptr)),
     );
     set_event_field(
         crate::value::js_nanbox_get_pointer(event_h.get_nanbox_f64()) as *mut ObjectHeader,
@@ -939,13 +961,12 @@ pub unsafe extern "C" fn js_event_target_dispatch_event(
             let callbacks = {
                 let _gc = crate::gc::GcSuppressScope::new();
                 let mut callbacks = Vec::new();
-                let bag = value_as_ptr::<ObjectHeader>(state::get(
-                    target_h.get_raw_mut_ptr::<ObjectHeader>(),
-                    state::LISTENERS,
+                let bag = value_as_ptr::<ObjectHeader>(target_h.with_mut_ptr::<ObjectHeader, _>(
+                    |target_h_ptr| state::get(target_h_ptr, state::LISTENERS),
                 ));
-                if let Some(arr) =
-                    bag.and_then(|bag| event_array(bag, name_h.get_raw_const_ptr(), false))
-                {
+                if let Some(arr) = bag.and_then(|bag| {
+                    name_h.with_const_ptr(|name_h_ptr| event_array(bag, name_h_ptr, false))
+                }) {
                     for i in 0..js_array_length(arr) {
                         let record = f64::from_bits(js_array_get(arr, i).bits());
                         if !listener_record_removed(record) {
@@ -975,7 +996,9 @@ pub unsafe extern "C" fn js_event_target_dispatch_event(
                     let (function, receiver) = if crate::proxy::is_callable_function(listener) {
                         (
                             listener,
-                            boxed_ptr(target_h.get_raw_mut_ptr::<ObjectHeader>()),
+                            target_h.with_mut_ptr::<ObjectHeader, _>(|target_h_ptr| {
+                                boxed_ptr(target_h_ptr)
+                            }),
                         )
                     } else if value_as_ptr::<ObjectHeader>(listener).is_some() {
                         let name = key(b"handleEvent");
@@ -1044,7 +1067,7 @@ pub unsafe extern "C" fn js_event_target_dispatch_event(
 }
 
 /// Runtime predicate used by the Node `events` module helpers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_is_event_target(target: *const ObjectHeader) -> i32 {
     if is_event_target(target) {
         1
@@ -1054,7 +1077,7 @@ pub unsafe extern "C" fn js_event_target_is_event_target(target: *const ObjectHe
 }
 
 /// `events.getEventListeners(target, type)` for EventTarget receivers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_get_event_listeners(
     target: *mut ObjectHeader,
     event_name_ptr: *const StringHeader,
@@ -1084,7 +1107,7 @@ pub unsafe extern "C" fn js_event_target_get_event_listeners(
 }
 
 /// `events.getMaxListeners(target)` for EventTarget receivers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_get_max_listeners(target: *mut ObjectHeader) -> f64 {
     if !is_event_target(target) {
         return 10.0;
@@ -1098,7 +1121,7 @@ pub unsafe extern "C" fn js_event_target_get_max_listeners(target: *mut ObjectHe
 }
 
 /// `events.setMaxListeners(n, target)` for EventTarget receivers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_set_max_listeners(
     target: *mut ObjectHeader,
     n: f64,
@@ -1335,7 +1358,7 @@ pub(crate) mod honest_tests;
 
 /// Initialize the native base through super(), retaining the derived shape
 /// and prototype. Merely creating a class host does not run this constructor.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_event_target_subclass_init(this: f64, kind: u32) -> f64 {
     if kind == 2 {
         prototype::throw_receiver("AbortSignal");

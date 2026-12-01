@@ -8,6 +8,8 @@
 //! entry body runs. Without it the cut returns at once. No other binary
 //! reaches this code: the calls are emitted only for the knob.
 
+// The compiler includes this file through `#[path]`; each side uses part of it.
+#[allow(dead_code)]
 pub mod format;
 #[cfg(test)]
 mod format_read;
@@ -34,6 +36,7 @@ unsafe extern "C" {
 
 /// What `begin` saw: the writable data and the main thread's TLS block, and
 /// the program's TLS slot ranges (data begin/end, bss begin/end).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 pub(crate) struct Baseline {
     data: (usize, Vec<u8>),
     tls: (usize, Vec<u8>),
@@ -55,8 +58,10 @@ pub(crate) struct Baseline {
     canon: crate::object::canonical_keys::snap_image::CanonBaseline,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 static BASELINE: AtomicPtr<Baseline> = AtomicPtr::new(std::ptr::null_mut());
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn copy(lo: usize, hi: usize) -> (usize, Vec<u8>) {
     // SAFETY: `[lo, hi)` is mapped writable memory of this process.
     (
@@ -68,7 +73,7 @@ fn copy(lo: usize, hi: usize) -> (usize, Vec<u8>) {
 /// Size of the executable's static TLS block (x86-64 variant II: the block
 /// ends at the thread pointer). Only the Linux x86-64 capture calls it, and the
 /// `dl_iterate_phdr` family it uses is missing from `libc` on tvOS and watchOS.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn executable_tls_size() -> (usize, usize) {
     unsafe extern "C" fn each(
         info: *mut libc::dl_phdr_info,
@@ -90,8 +95,8 @@ fn executable_tls_size() -> (usize, usize) {
     size
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[no_mangle]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_snap_image_begin(
     _tls_data_lo: usize,
     _tls_data_hi: usize,
@@ -122,29 +127,11 @@ pub extern "C" fn js_snap_image_begin(
     BASELINE.store(Box::into_raw(b), Relaxed);
 }
 
-/// x86-64 Linux gnu: the cut entry offers its caller's frame to the walk, as
-/// `gc()` does — same naked trampoline (`gc/policy.rs::js_gc_collect`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 #[unsafe(naked)]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_snap_image_cut() {
     crate::gc::offering_entry_asm!(0, js_snap_image_cut_from)
-}
-
-/// x86-64 Linux non-gnu (musl): the offering trampoline is gnu-only (the
-/// macro is written against the gnu unwinder's table shapes), so the cut
-/// runs without the frame offer, exactly like `js_gc_collect`'s fallback:
-/// the baseline buffers are captured and the image written, with no walk
-/// origin for the entry frame.
-#[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "gnu")))]
-#[no_mangle]
-pub extern "C" fn js_snap_image_cut() {
-    let p = BASELINE.load(Relaxed);
-    if !p.is_null() {
-        // SAFETY: leaked in `begin`, never freed; one cut per process.
-        take_pre(unsafe { &mut *p });
-    }
-    cut_body();
 }
 
 /// The cut entry offers its caller's frame to the root walk, as `gc()` does.
@@ -162,7 +149,7 @@ extern "C" fn js_snap_image_cut_from(pc: usize, sp: usize, fp: usize) {
     cut_body();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn cut_body() {
     let p = BASELINE.load(Relaxed);
     if p.is_null() {
@@ -182,6 +169,7 @@ fn cut_body() {
 }
 
 /// Copy the data range and the TLS block into the buffers `begin` made.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn take_pre(b: &mut Baseline) {
     b.claims = crate::tls_hot::claims_in_order(b.claims_from);
     for (lo, buf) in [(b.data.0, &mut b.pre_data), (b.tls.0, &mut b.pre_tls)] {
@@ -191,6 +179,10 @@ fn take_pre(b: &mut Baseline) {
 }
 
 /// A GC type with no image form: a native payload (inventory `form`).
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn no_form(t: u8) -> bool {
     use crate::gc::*;
     matches!(
@@ -210,6 +202,10 @@ fn no_form(t: u8) -> bool {
 }
 
 /// Where an address lies, for classifying a word.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 struct Where {
     /// (user address, header address, size), sorted by address.
     cells: Vec<(usize, usize, usize)>,
@@ -222,7 +218,15 @@ struct Where {
     sym: (usize, usize),
 }
 
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 impl Where {
+    #[cfg(any(
+        test,
+        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+    ))]
     fn val(&self, bits: u64) -> Result<Val, u64> {
         use crate::value::{BIGINT_TAG, POINTER_MASK, POINTER_TAG, STRING_TAG, TAG_MASK};
         let tag = bits & TAG_MASK;
@@ -298,6 +302,10 @@ impl Where {
 }
 
 /// Header addresses of every cell the allocators hold.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn cell_headers() -> Vec<usize> {
     use crate::gc::*;
     let free: std::collections::HashSet<usize> = ARENA_FREE_LIST
@@ -334,6 +342,7 @@ fn cell_headers() -> Vec<usize> {
 
 /// The image of the heap now and, with a baseline, of the root words that
 /// changed since `begin`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 pub(crate) fn build(base: Option<&Baseline>, pre: Vec<(usize, usize)>, live: bool) -> Image {
     use crate::gc::{GcHeader, GC_HEADER_SIZE};
     let mut headers = cell_headers();
@@ -574,6 +583,7 @@ pub(crate) fn build(base: Option<&Baseline>, pre: Vec<(usize, usize)>, live: boo
 }
 
 /// The address ranges of `/proc/self/maps` now.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn read_maps() -> Vec<(usize, usize)> {
     // A plain path, not OsStr::from_bytes: that is Unix-only and broke the Windows build.
     // Where the file does not exist (macOS, Windows) the result is empty, as before.
@@ -581,6 +591,10 @@ fn read_maps() -> Vec<(usize, usize)> {
     parse_maps(&text)
 }
 
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn parse_maps(text: &[u8]) -> Vec<(usize, usize)> {
     let hex = |s: &[u8]| {
         s.iter().try_fold(0usize, |a, &c| {
@@ -603,6 +617,10 @@ fn parse_maps(text: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// Sorted ranges with overlapping or touching ones joined.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn merged(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     v.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::new();
@@ -618,6 +636,10 @@ fn merged(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// The headers among `headers` (sorted) that `roots` reach through the traced
 /// slots: a read-only mark into a local flag per header, dropped on return.
 /// Nothing is swept, moved, promoted or counted.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn mark_live(headers: Vec<usize>, roots: impl FnOnce(&mut dyn FnMut(u64))) -> Vec<usize> {
     use crate::gc::{GcHeader, GC_HEADER_SIZE};
     use crate::value::{BIGINT_TAG, POINTER_MASK, POINTER_TAG, STRING_TAG, TAG_MASK};
@@ -664,6 +686,7 @@ fn mark_live(headers: Vec<usize>, roots: impl FnOnce(&mut dyn FnMut(u64))) -> Ve
 }
 
 /// The words a mint record references: its key list and the content of its prototype slot.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn mint_roots(recs: &[format::MintRec], v: &mut dyn FnMut(u64)) {
     for r in recs {
         if r.keys != 0 {
@@ -678,6 +701,7 @@ fn mint_roots(recs: &[format::MintRec], v: &mut dyn FnMut(u64)) {
 
 /// The canonical-keys record is written and read back: the stop that reports its size and
 /// node counts.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn canon_stop(c: &format::CanonRec) -> Stop {
     let blob = format::canon_blob(c);
     let same = format::parse_canon_blob(&blob)
@@ -693,6 +717,7 @@ fn canon_stop(c: &format::CanonRec) -> Stop {
 
 /// The canonical-keys record as the file holds it, replayed into a trie rebuilt from the
 /// baseline and compared with the trie at the cut: the stop that reports the outcome.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn canon_replay_stop(
     b: &crate::object::canonical_keys::snap_image::CanonBaseline,
     c: &format::CanonRec,
@@ -734,6 +759,10 @@ fn canon_replay_stop(
 /// The mint record of the shape records minted since the baseline is written (as the file
 /// holds it) and a table rebuilt from it is compared with the live one: the stop that
 /// reports its size, or the first record whose rebuilt form differs.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn mint_stop(
     delta: &crate::object::shapes::SnapShapeDelta,
     recs: &[format::MintRec],
@@ -781,6 +810,10 @@ fn mint_stop(
 /// A reference to a word that is valid in the relinked binary: an image cell or binary data. A scalar
 /// is accepted when it is zero, or when `scalar_any` (a word that is not an address, such as a tagged
 /// null prototype); a heap or stack address that is not a cell is not a reference.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn mint_ref(w: &Where, bits: u64, scalar_any: bool) -> Option<Val> {
     match w.val(bits) {
         Ok(Val::Scalar(x)) if scalar_any || x == 0 => Some(Val::Scalar(x)),
@@ -792,6 +825,10 @@ fn mint_ref(w: &Where, bits: u64, scalar_any: bool) -> Option<Val> {
 /// The runtime layout descriptors whose `shape_id` word changed to `id` between the baseline copy `was`
 /// and the cut copy `now` of the data window, and whose `layout_id` is `word`: how many, and the offset
 /// of the last from the window start.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn mint_desc_matches(was: &[u8], now: &[u8], id: u32, word: u32) -> (u32, u64) {
     use crate::object::layout_desc::PerryLayoutDesc;
     let (so, lo) = (
@@ -827,6 +864,10 @@ fn mint_desc_matches(was: &[u8], now: &[u8], id: u32, word: u32) -> (u32, u64) {
 /// family's serial word changed from 0 between the baseline copy `was` and the cut copy `now` of
 /// the data window (which starts at `data_lo`), and no record earlier in mint order drew it
 /// (`families`). 0 when the birth drew none.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn mint_fam_serial(
     was: &[u8],
     now: &[u8],
@@ -858,18 +899,21 @@ fn mint_fam_serial(
     new
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn mint_bump(c: &mut [u64], k: usize) {
     if let Some(x) = c.get_mut(k) {
         *x += 1;
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn mint_set(c: &mut [u64], k: usize, v: u64) {
     if let Some(x) = c.get_mut(k) {
         *x = v;
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn mint_note(n: &mut [u32], first: &mut [usize], k: usize, i: usize) {
     if let (Some(c), Some(f)) = (n.get_mut(k), first.get_mut(k)) {
         if *c == 0 {
@@ -883,6 +927,7 @@ fn mint_note(n: &mut [u32], first: &mut [usize], k: usize, i: usize) {
 /// prototype word, a runtime layout's descriptor cell), a stop per reason replay cannot rebuild a record
 /// through the normal mint path (the first record and how many), and the census stops. `was` and `now`
 /// are the data window at the baseline and at the cut.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn mint_capture(
     w: &Where,
     recs: &mut [format::MintRec],
@@ -1017,6 +1062,10 @@ fn mint_capture(
 /// Which forms the image still lacks, and why it stops: a shape minted between the
 /// baseline and the cut (the shape slab has no form), more than the primary's
 /// class-template token. The atom table has no run-time counter: its bit stays set.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn completeness(
     shapes: crate::object::shapes::SnapShapeDelta,
     tok0: u64,
@@ -1067,6 +1116,7 @@ fn completeness(
 /// derived (zeroed, named by a `Derived` slot); any other untraced word that holds an
 /// address outside the binary's own sections stops the image.
 #[allow(clippy::too_many_arguments)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn cell_forms(
     w: &Where,
     headers: &[usize],
@@ -1168,6 +1218,7 @@ fn cell_forms(
 }
 
 /// The module-path registry entries the module inits added, as a replay record.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn registry_record(w: &Where, stops: &mut Vec<Stop>) -> Vec<format::RegRec> {
     let mut out = Vec::new();
     for (key, init, status, exports, factory) in crate::module_require::snap_image_registry() {
@@ -1214,7 +1265,10 @@ fn registry_record(w: &Where, stops: &mut Vec<Stop>) -> Vec<format::RegRec> {
 /// The executable's own TLS block: variant II places it at
 /// `[fs - roundup(memsz, align), + memsz)`; the gap above it up to `fs` holds
 /// the C library's blocks (errno among them), so it is not part of the window.
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 fn tls_window(fs: usize, memsz: usize, align: usize) -> (usize, usize) {
     let lo = fs.saturating_sub(memsz.div_ceil(align.max(1)) * align.max(1));
     (lo, memsz.min(fs - lo))

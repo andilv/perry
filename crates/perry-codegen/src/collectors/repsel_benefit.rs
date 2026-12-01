@@ -2,7 +2,7 @@
 //! proven-receiver clone (#7142).
 //!
 //! The canonical-i32 profitability term that used to live here (#7128, the
-//! `15_mandelbrot` refusal) is gone (representation RFC §10.8, P5): whether a
+//! `15_mandelbrot` refusal) is gone (`internals/representation.md` §8, P5): whether a
 //! local is worth an i32 slot is the whole-program facts' int demand
 //! (`codegen/facts_rep.rs`), a property of the value and not of one body.
 
@@ -66,7 +66,7 @@ fn proven_receiver_clone_benefit_sites(
                 matches!(target.as_ref(), Expr::This)
                     && matches!(key.as_ref(), Expr::String(k) if chain_fields.contains(k.as_str()))
             }
-            Expr::Call { callee, .. } => matches!(
+            Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } => matches!(
                 callee.as_ref(),
                 Expr::PropertyGet { object, property, .. }
                     if matches!(object.as_ref(), Expr::This)

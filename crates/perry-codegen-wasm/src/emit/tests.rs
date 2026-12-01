@@ -25,12 +25,16 @@ const WIDGET_DOM: &str = r#"
 class FakeElement {
   constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.style = {}; this.listeners = {}; this.text = ""; }
   appendChild(child) { this.children.push(child); return child; }
+  insertBefore(child, next) { this.children.splice(this.children.indexOf(next), 0, child); return child; }
+  removeChild(child) { this.children.splice(this.children.indexOf(child), 1); return child; }
+  contains(child) { return this === child || this.descendants().includes(child); }
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
   dispatch(type) { for (const fn of this.listeners[type] ?? []) fn({ type, target: this }); }
   get textContent() { return this.text + this.children.map(c => c.textContent).join(""); }
   set textContent(value) { this.text = String(value); this.children = []; }
   set innerHTML(value) { this.text = ""; this.children = []; }
   setAttribute(name, value) { this[name] = String(value); }
+  hasAttribute(name) { return Object.hasOwn(this, name); }
   descendants() { return this.children.flatMap(c => [c, ...c.descendants()]); }
   querySelector(selector) {
     let found = this;
@@ -51,13 +55,30 @@ fn run_web_ui_source_then(source: &str, after_boot: &str) -> String {
 }
 
 fn run_web_source_with_dom(source: &str, dom: &str, after_boot: &str) -> String {
-    let ast = perry_parser::parse_typescript(source, "splice.ts").unwrap();
-    let mut module = perry_hir::lower::lower_module(&ast, "splice", "splice.ts").unwrap();
-    // The HIR transforms `perry --target web` runs before wasm emission.
-    perry_transform::inline_finally_into_returns(&mut module);
-    perry_transform::transform_generators_without_private_frames(&mut module);
-    let html =
-        crate::compile_modules_to_wasm_html(&[("splice".into(), module)], "splice", false).unwrap();
+    run_web_modules_with_dom(&[("splice", source)], dom, after_boot)
+}
+
+/// Compiles `(name, source)` modules, importable as `./<name>`, into one program
+/// whose entry is the last module, and runs it as `run_web_source` does.
+fn run_web_modules(modules: &[(&str, &str)]) -> String {
+    run_web_modules_with_dom(modules, STUB_DOM, "")
+}
+
+fn run_web_modules_with_dom(modules: &[(&str, &str)], dom: &str, after_boot: &str) -> String {
+    let modules: Vec<_> = modules
+        .iter()
+        .map(|(name, source)| {
+            let path = format!("{name}.ts");
+            let ast = perry_parser::parse_typescript(source, &path).unwrap();
+            let mut module = perry_hir::lower::lower_module(&ast, name, &path).unwrap();
+            // The HIR transforms `perry --target web` runs before wasm emission.
+            perry_transform::inline_finally_into_returns(&mut module);
+            perry_transform::transform_generators_without_private_frames(&mut module);
+            (path, module)
+        })
+        .collect();
+    let entry = modules.last().unwrap().1.name.clone();
+    let html = crate::compile_modules_to_wasm_html(&modules, &entry, false).unwrap();
     let runtime = html
         .split("<script>")
         .nth(1)
@@ -110,7 +131,9 @@ await bootPerryWasm("{b64}");
 #[test]
 fn splice_inserts_and_evaluates_item_side_effects() {
     assert_eq!(
-        run_web_source("const a = [1, 2]; let n = 0; a.splice(1, 0, ++n); console.log(a.join(',')); console.log(n);"),
+        run_web_source(
+            "const a = [1, 2]; let n = 0; a.splice(1, 0, ++n); console.log(a.join(',')); console.log(n);"
+        ),
         "1,1,2\n1"
     );
 }
@@ -222,6 +245,28 @@ console.log(isFinite(n) + " " + isFinite(s) + " " + isFinite(Infinity) + " " + i
 "#
         ),
         "true false true true false\ntrue false false true"
+    );
+}
+
+// `push` with two or more arguments appends every one in order and returns the new length,
+// on a typed and on an `any` receiver. Expected output is Node's.
+#[test]
+fn push_with_several_arguments_appends_every_one() {
+    assert_eq!(
+        run_web_source(
+            r#"
+const a: number[] = [1, 2, 3];
+const n = a.push(4, 5);
+console.log(n + " " + a.join(","));
+const b: any = [1];
+let k = 0;
+console.log(b.push("x", ++k, "z", ++k) + " " + b.join(","));
+const c: number[] = [];
+c.push(7);
+console.log(c.length + " " + c.join(","));
+"#
+        ),
+        "5 1,2,3,4,5\n5 1,x,1,z,2\n1 7"
     );
 }
 
@@ -391,6 +436,23 @@ console.log(inner());
 "#
         ),
         "2 2 true\n3 true\n1"
+    );
+}
+
+// A spread takes any iterable, and `forEach`, which is dispatched by name, runs over a
+// Set or a Map as well as an array. Expected output is Node's.
+#[test]
+fn spread_and_for_each_visit_a_set_or_a_maps_entries() {
+    assert_eq!(
+        run_web_source(
+            r#"
+function spreads() { const s = new Set<number>([1, 2, 3]); const a: any = new Set(["x"]); const m = new Map<string, number>([["a", 1], ["b", 2]]); return [...s].join(",") + " " + [0, ...a].join(",") + " " + [...m].map((e) => e[0] + e[1]).join(",") + " " + [...m.keys()].join(",") + [...m.values()].join(","); }
+function each() { const out: string[] = []; const s = new Set<string>(["x", "y"]); s.forEach((v, k, set) => out.push(v + k + set.size)); const m: any = new Map([["a", 1], ["b", 2]]); m.forEach((v: number, k: string) => out.push(k + "=" + v)); return out.join(","); }
+const big = new Set<number>(); for (let i = 0; i < 200000; i++) big.add(i);
+console.log(spreads() + " | " + each() + " | " + [..."ab"].join("-") + " | " + [...big].length);
+"#
+        ),
+        "1,2,3 0,x a1,b2 a,b1,2 | xx2,yy2,a=1,b=2 | a-b | 200000"
     );
 }
 
@@ -824,6 +886,231 @@ console.log(table.querySelector("thead tr").textContent + " " + rows.length + " 
     );
 }
 
+// The router reads the current route from `location`, pushes navigations onto
+// `history`, and notifies its listeners on navigate, a same-origin Link click and
+// popstate; a Link to another origin keeps the browser's default.
+#[test]
+fn link_and_router_follow_the_location_and_history() {
+    let dom = format!(
+        "{WIDGET_DOM}{}",
+        r#"
+globalThis.location = { pathname: "/directory/42", search: "?x=1", hash: "", href: "http://h.test/directory/42?x=1", origin: "http://h.test" };
+globalThis.history = { pushState(_state, _title, path) {
+  const u = new URL(path, location.href);
+  Object.assign(location, { pathname: u.pathname, search: u.search, hash: u.hash, href: u.href });
+  console.log("push " + path);
+} };
+const winListeners = {};
+globalThis.addEventListener = (type, fn) => { (winListeners[type] ??= []).push(fn); };
+"#
+    );
+    assert_eq!(
+        run_web_source_with_dom(
+            r#"
+import { Link, routerCurrentPath, routerNavigate, routerOnChange } from "perry/ui";
+console.log("start " + routerCurrentPath());
+routerOnChange((path: string) => { console.log("route " + path); });
+Link("Helpers", "/helpers");
+Link("Elsewhere", "https://other.example/x");
+routerNavigate("/requests");
+"#,
+            &dom,
+            r#"
+for (const a of [...uiHandles.values()].filter(e => e.tagName === "A")) {
+  const e = { button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  a.listeners.click[0](e);
+  console.log(a.textContent + " " + a.href + " prevented=" + e.defaultPrevented);
+}
+Object.assign(location, { pathname: "/requests", search: "", hash: "" });
+winListeners.popstate.forEach(fn => fn({}));
+"#
+        ),
+        concat!(
+            "start /directory/42?x=1\npush http://h.test/requests\nroute /requests\n",
+            "push http://h.test/helpers\nroute /helpers\nHelpers /helpers prevented=true\n",
+            "Elsewhere https://other.example/x prevented=false\nroute /requests"
+        )
+    );
+}
+
+// A listener that navigates (a redirect) leaves every listener on the new route, a
+// navigation to the current URL adds no history entry, and a path starting with "//"
+// reaches the history as this page's, not as another host's.
+#[test]
+fn router_listeners_end_on_the_current_route_and_links_push_their_own_url() {
+    let dom = format!(
+        "{WIDGET_DOM}{}",
+        r#"
+globalThis.location = { pathname: "/a", search: "", hash: "", href: "http://h.test/a", origin: "http://h.test" };
+globalThis.history = { pushState(_state, _title, path) {
+  const u = new URL(path, location.href);
+  Object.assign(location, { pathname: u.pathname, search: u.search, hash: u.hash, href: u.href });
+  console.log("push " + u.pathname + u.search);
+} };
+"#
+    );
+    assert_eq!(
+        run_web_source_with_dom(
+            r#"
+import { Link, routerNavigate, routerOnChange } from "perry/ui";
+routerOnChange((path: string) => { if (path === "/private") routerNavigate("/login"); });
+routerOnChange((path: string) => { console.log("route " + path); });
+routerNavigate("/private");
+routerNavigate("?x=1");
+routerNavigate("?x=1");
+Link("slashes", "http://h.test//h.test/next");
+"#,
+            &dom,
+            r#"
+const a = [...uiHandles.values()].find(e => e.tagName === "A");
+a.listeners.click[0]({ button: 0, defaultPrevented: false, preventDefault() {} });
+"#
+        ),
+        concat!(
+            "push /private\npush /login\nroute /login\nroute /login\n",
+            "push /login?x=1\nroute /login?x=1\nroute /login?x=1\n",
+            "push //h.test/next\nroute //h.test/next"
+        )
+    );
+}
+
+// A notification reaches the listeners registered when it starts.
+#[test]
+fn a_route_listener_that_registers_itself_is_called_once_per_navigation() {
+    let dom = format!(
+        "{WIDGET_DOM}{}",
+        r#"
+globalThis.location = { pathname: "/a", search: "", hash: "", href: "http://h.test/a", origin: "http://h.test" };
+globalThis.history = { pushState(_state, _title, path) {
+  const u = new URL(path, location.href);
+  Object.assign(location, { pathname: u.pathname, search: u.search, hash: u.hash, href: u.href });
+} };
+"#
+    );
+    assert_eq!(
+        run_web_source_with_dom(
+            r#"
+import { routerNavigate, routerOnChange } from "perry/ui";
+let calls = 0;
+const self = (path: string) => {
+  console.log("self " + path);
+  calls = calls + 1;
+  if (calls < 5) routerOnChange(self);
+};
+routerOnChange(self);
+routerNavigate("/b");
+routerNavigate("/c");
+"#,
+            &dom,
+            ""
+        ),
+        "self /b\nself /c\nself /c"
+    );
+}
+
+// A `javascript:` href, however it is spelled, leaves the Link as its text.
+#[test]
+fn a_javascript_link_has_no_href_and_does_not_navigate() {
+    let dom = format!(
+        "{WIDGET_DOM}{}",
+        r#"
+globalThis.location = { pathname: "/a", search: "", hash: "", href: "http://h.test/a", origin: "http://h.test" };
+globalThis.history = { pushState() { console.log("push"); } };
+"#
+    );
+    assert_eq!(
+        run_web_source_with_dom(
+            r#"
+import { Link, routerOnChange } from "perry/ui";
+routerOnChange((path: string) => { console.log("route " + path); });
+Link("plain", "javascript:alert(1)");
+Link("spaced", " \t JaVaScRiPt:alert(1)");
+Link("split", "java\nscr\tipt:alert(1)");
+Link("control", String.fromCharCode(1) + "javascript:alert(1)");
+Link("path", "/javascript:alert(1)");
+Link("data", "data:text/plain,x");
+Link("bad", "http://[");
+"#,
+            &dom,
+            r#"
+for (const a of [...uiHandles.values()].filter(e => e.tagName === "A")) {
+  const e = { button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  if (!a.hasAttribute("href")) for (const fn of a.listeners.click ?? []) fn(e);
+  console.log(a.textContent + " " + a.href + " prevented=" + e.defaultPrevented);
+}
+"#
+        ),
+        concat!(
+            "plain undefined prevented=false\nspaced undefined prevented=false\n",
+            "split undefined prevented=false\ncontrol undefined prevented=false\n",
+            "path /javascript:alert(1) prevented=false\ndata data:text/plain,x prevented=false\n",
+            "bad http://[ prevented=false"
+        )
+    );
+}
+
+// Where the router cannot take a click, the browser must: another scheme, a file://
+// page (whose origin is "null"), a fragment of the current page, a modified or middle
+// click, a target, a download, and a pushState that throws.
+#[test]
+fn link_leaves_the_browser_every_click_the_router_cannot_take() {
+    let run = |page: &str, push: &str| {
+        let dom = format!(
+            "{WIDGET_DOM}{}",
+            r#"
+const page = new URL("PAGE");
+globalThis.location = { pathname: page.pathname, search: page.search, hash: page.hash, href: page.href, origin: page.origin, protocol: page.protocol };
+globalThis.history = { pushState(_state, _title, path) { PUSH } };
+"#
+            .replace("PAGE", page)
+            .replace("PUSH", push)
+        );
+        run_web_source_with_dom(
+            r#"
+import { Link, routerOnChange } from "perry/ui";
+routerOnChange((path: string) => { console.log("route " + path); });
+Link("next", "/next");
+Link("mail", "mailto:a@b.test");
+Link("tel", "tel:+34600000000");
+Link("file", "file:///next");
+Link("frag", '#part');
+Link("top", '#');
+"#,
+            &dom,
+            r#"
+const links = Object.fromEntries([...uiHandles.values()].filter(e => e.tagName === "A").map(a => [a.textContent, a]));
+const click = (name, init) => {
+  const e = { button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...init };
+  links[name].listeners.click[0](e);
+  return name + "=" + e.defaultPrevented;
+};
+console.log(Object.keys(links).map(name => click(name)).join(" "));
+console.log(["ctrlKey", "metaKey", "shiftKey", "altKey"].map(key => click("next", { [key]: true })).concat(click("next", { button: 1 })).join(" "));
+links.next.target = "_blank";
+console.log(click("next"));
+links.next.target = "_self";
+console.log(click("next"));
+links.next.setAttribute("download", "");
+console.log(click("next"));
+"#,
+        )
+    };
+    let modified = "next=false next=false next=false next=false next=false\nnext=false\n";
+    assert_eq!(
+        run("http://h.test/a", "console.log('push ' + path);"),
+        format!("push http://h.test/next\nroute /a\nnext=true mail=false tel=false file=false frag=false top=false\n{modified}push http://h.test/next\nroute /a\nnext=true\nnext=false")
+    );
+    for (page, push) in [
+        ("file:///a/index.html", "console.log('push ' + path);"),
+        ("http://h.test/a", "throw new Error('SecurityError');"),
+    ] {
+        assert_eq!(
+            run(page, push),
+            format!("next=false mail=false tel=false file=false frag=false top=false\n{modified}next=false\nnext=false")
+        );
+    }
+}
+
 #[test]
 fn closures_share_the_variables_they_mutate() {
     assert_eq!(
@@ -852,8 +1139,43 @@ console.log(bump(5) + " " + total);
     );
 }
 
+// A call through a closure or function value runs the callee with every argument, for any
+// argument count, evaluates each argument once, and a void callee yields `undefined`.
+// Expected output is Node's.
+#[test]
+fn a_dynamic_call_passes_every_argument_once() {
+    assert_eq!(
+        run_web_source(
+            r#"
+const f4: any = (a: number, b: number, c: number, d: number) => "" + a + b + c + d;
+const f5: any = (a: number, b: number, c: number, d: number, e: number) => "" + a + b + c + d + e;
+function g4(a: number, b: number, c: number, d: number) { return "" + a + b + c + d; }
+const gv: any = g4;
+function viaParam(fn: (a: number, b: number, c: number, d: number) => number) { return fn(1, 2, 3, 4); }
+console.log("label: " + f4(1, 2, 3, 4) + " " + f5(1, 2, 3, 4, 5) + " " + gv(5, 6, 7, 8) + " " + viaParam((a, b, c, d) => a + b + c + d));
+let n = 0;
+function tick(): number { n++; return n; }
+const a1: any = (x: number) => x;
+const a2: any = (x: number, y: number) => x + y;
+const t1: (x: number) => number = (x) => x;
+const counts: number[] = [];
+n = 0; a1(tick()); counts.push(n);
+n = 0; a2(tick(), tick()); counts.push(n);
+n = 0; f4(tick(), 0, 0, 0); counts.push(n);
+n = 0; t1(tick()); counts.push(n);
+console.log(counts.join(","));
+let sunk = 0;
+function sink(a: number, b?: number, c?: number, d?: number): void { sunk += a; }
+const sv: any = sink;
+console.log(sv(1) + " " + sv(1, 2, 3, 4) + " " + sunk);
+"#
+        ),
+        "label: 1234 12345 5678 10\n1,2,1,1\nundefined undefined 2"
+    );
+}
+
 // `Image(url, alt?)` and `Image({url, alt?})` keep the alt text; `Image({systemName})`
-// is a symbol, as `ImageSymbol(name)` is.
+// is a symbol, as `ImageSymbol(name)` is, drawn from `symbols/<name>.svg`.
 #[test]
 fn image_keeps_alt_text_in_both_forms() {
     assert_eq!(
@@ -865,10 +1187,10 @@ Image({ url: "y.png", alt: "avatar" });
 Image({ systemName: "gear" });
 "#,
             r#"
-for (const e of uiHandles.values()) console.log(e.src !== undefined ? e.src + " " + e.alt : e.textContent);
+for (const e of uiHandles.values()) console.log(e.src !== undefined ? e.src + " " + e.alt : e.style.maskImage);
 "#
         ),
-        "x.png photo\ny.png avatar\n\u{2b1c} gear"
+        "x.png photo\ny.png avatar\nurl(\"symbols/gear.svg\")"
     );
 }
 
@@ -911,6 +1233,67 @@ console.log(fieldset.children.map(c => c.tagName + ":" + c.textContent).join(" "
 "#
         ),
         "LEGEND:Contact SPAN:phone SPAN:email"
+    );
+}
+
+#[test]
+fn disclosure_is_details_with_the_title_as_summary() {
+    assert_eq!(
+        run_web_ui_source_then(
+            r#"
+import { Disclosure, Text, widgetAddChild } from "perry/ui";
+const more = Disclosure("More details");
+widgetAddChild(more, Text("gloves"));
+widgetAddChild(more, Text("raincoat"));
+"#,
+            r#"
+const details = [...uiHandles.values()].find(e => e.tagName === "DETAILS");
+console.log(details.children.map(c => c.tagName + ":" + c.textContent).join(" "));
+"#
+        ),
+        "SUMMARY:More details SPAN:gloves SPAN:raincoat"
+    );
+}
+
+// The title of a Section or a Disclosure is not one of its children: indices start at
+// the first child, and clearing the children keeps the title.
+#[test]
+fn a_section_or_disclosure_title_is_not_a_child() {
+    assert_eq!(
+        run_web_ui_source_then(
+            r#"
+import { Disclosure, Section, Text, widgetAddChild, widgetClearChildren, widgetRemoveChild, widgetReorderChild } from "perry/ui";
+for (const make of [(t: string) => Section(t), (t: string) => Disclosure(t)]) {
+  const box = (title: string) => {
+    const w = make(title);
+    for (const t of ["a", "b", "c"]) widgetAddChild(w, Text(t));
+    return w;
+  };
+  widgetReorderChild(box("0 to 1"), 0, 1);
+  widgetReorderChild(box("2 to 0"), 2, 0);
+  widgetReorderChild(box("0 to 9"), 0, 9);
+  widgetReorderChild(box("3 to 0"), 3, 0);
+  const removed = make("removed");
+  const gone = Text("a");
+  widgetAddChild(removed, gone);
+  widgetAddChild(removed, Text("b"));
+  widgetRemoveChild(removed, gone);
+  widgetClearChildren(box("cleared"));
+  const refilled = box("refilled");
+  widgetClearChildren(refilled);
+  widgetAddChild(refilled, Text("d"));
+}
+"#,
+            r#"
+for (const tag of ["FIELDSET", "DETAILS"]) {
+  const boxes = [...uiHandles.values()].filter(e => e.tagName === tag);
+  console.log(boxes.map(e => e.children.map(c => c.textContent).join(" ")).join(", "));
+}
+"#
+        ),
+        ["0 to 1 b a c, 2 to 0 c a b, 0 to 9 b c a, 3 to 0 a b c, removed b, cleared, refilled d";
+            2]
+            .join("\n")
     );
 }
 
@@ -960,6 +1343,34 @@ select.dispatch("change");
 "#
         ),
         "picker 1"
+    );
+}
+
+// The web DatePicker reports the ISO `yyyy-MM-dd` string the native backends report;
+// an out-of-range year or month falls back to 2026-01, and a day past the month's end
+// is the month's last.
+#[test]
+fn date_picker_reports_and_sets_an_iso_date() {
+    assert_eq!(
+        run_web_ui_source_then(
+            r#"
+import { DatePicker, datePickerGetSelectedDate, datePickerSetDate } from "perry/ui";
+const picker = DatePicker(2026, 11, (iso: string) => { console.log("changed " + iso + " " + typeof iso); });
+console.log(datePickerGetSelectedDate(picker));
+datePickerSetDate(picker, 2027, 2, 9);
+console.log(datePickerGetSelectedDate(picker));
+datePickerSetDate(picker, 2028, 2, 31);
+console.log(datePickerGetSelectedDate(picker));
+const fallback = DatePicker(0, 13, (iso: string) => {});
+console.log(datePickerGetSelectedDate(fallback));
+"#,
+            r#"
+const input = [...uiHandles.values()].find(e => e.tagName === "INPUT" && e.type === "date");
+input.value = "2026-11-12";
+input.dispatch("change");
+"#
+        ),
+        "2026-11-01\n2027-02-09\n2028-02-29\n2026-01-01\nchanged 2026-11-12 string"
     );
 }
 
@@ -1064,6 +1475,27 @@ console.log(new B().m());
     );
 }
 
+// `super.x` in a static method reads the parent's static methods, as `Parent.x`
+// does, and keeps the subclass as `this`. Expected output is Node's.
+#[test]
+fn super_in_a_static_method_reaches_the_parents_static_methods() {
+    assert_eq!(
+        run_web_source(
+            r#"
+class A { static f() { return "f"; } static g() { return "g:" + this.name; } }
+class B extends A { static h() { return super.f() + "h"; } static i() { return super.g(); } }
+class C extends B {}
+console.log("B.f(): " + B.f());
+console.log("C.f(): " + C.f());
+console.log("B.h() (super.f()): " + B.h());
+console.log("B.i() (super.g() keeps this): " + B.i());
+console.log("C.h(): " + C.h());
+"#
+        ),
+        "B.f(): f\nC.f(): f\nB.h() (super.f()): fh\nB.i() (super.g() keeps this): g:B\nC.h(): fh"
+    );
+}
+
 // A getter that returns a non-callable makes `super.m()` throw a TypeError.
 #[test]
 fn a_super_method_call_of_a_non_callable_getter_result_throws_type_error() {
@@ -1084,1099 +1516,6 @@ console.log(new B().run());
 
 // An assignment-pattern default applies to `undefined` (a missing element, a
 // missing property) and never to `null` or a falsy value.
-#[test]
-fn assignment_pattern_defaults_apply_to_undefined() {
-    assert_eq!(
-        run_web_source(
-            r#"
-let x: any, y: any, p: any;
-[x = 5] = [];
-console.log(x);
-[x = 5, y = 6] = [undefined, null];
-console.log(x, y);
-[x = 5] = [0];
-console.log(x);
-({ a: p = 8 } = {} as any);
-console.log(p);
-[[x = 1], { b: y = 2 }] = [[], {}] as any;
-console.log(x, y);
-for ([x = 10] of [[], [7]] as any[]) console.log(x);
-"#
-        ),
-        "5\n5 null\n0\n8\n1 2\n10\n7"
-    );
-}
 
-/// #14734: a bridge call stores its arguments only into the frame it opened.
-/// A slot above the open frame is where the next nested frame is written, so
-/// the calls overwrote each other's arguments (`join` on an `any` receiver, and
-/// the `class_call_method` fallback that a value-position `o.list.push(v)` takes).
-#[test]
-fn bridge_calls_store_only_into_the_frame_they_open() {
-    assert_eq!(
-        run_web_source(
-            r#"
-function f(s: any) { return s.join(","); }
-function g(s: any, t: any) { return s.join("-") + "|" + t.join("+"); }
-console.log(f([1, 2]));
-console.log("pair", g([1, 2], [3, 4]), g(["a"], ["b", "c"]));
-const o = { list: [] as number[] };
-console.log("push", o.list.push(7), o.list.push(8), o.list.join(","));
-"#
-        ),
-        "1,2\npair 1-2|3+4 a|b+c\npush 1 2 7,8"
-    );
-}
-
-// A tagged template calls its tag with the call site's strings array, whose `raw`
-// holds the unescaped text and which is the same object on every evaluation, through
-// a static method, an instance method or a function.
-#[test]
-fn a_tagged_template_passes_its_strings_array_to_any_tag() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class T { static tag(s: string[], a: any, b: any) { return s.join("|") + "/" + a + "," + b; } }
-console.log(T.tag`a${1}b${2}c`);
-class K { m = "M"; tag(s: any, v: any) { return this.m + s[0] + v + s[1]; } }
-console.log(new K().tag`v=${3}!`);
-function raw(s: TemplateStringsArray) { return s.raw[0] + "|" + s.raw.length + "|" + s[0]; }
-console.log(raw`a\nb`);
-function anyRaw(s: any) { return s.raw[0] + "," + s.raw[1]; }
-console.log(anyRaw`x\ty${0}z`);
-function id(s: any) { return s; }
-function site() { return id`q`; }
-const a = site();
-console.log(a === site(), a === id`q`, Array.isArray(a), a.length);
-"#
-        ),
-        "a|b|c/1,2\nMv=3!\na\\nb|1|a\nb\nx\\ty,z\ntrue false true 1"
-    );
-}
-
-/// #14733: every object pattern opens with RequireObjectCoercible on its
-/// source, which hands the source through or throws a TypeError for a nullish one.
-#[test]
-fn object_patterns_bind_from_their_source_and_reject_nullish() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const arr = [{ k: 1 }, { k: 2 }];
-for (const { k } of arr) console.log("k", k);
-const v: any = { a: 3, b: { c: 4 } };
-const { a, b: { c } } = v;
-console.log("decl", a, c);
-let reads = 0;
-function src(): any { reads++; return { x: 5 }; }
-const { x } = src();
-console.log("once", x, reads);
-function nullish(o: any): string {
-  try { const { y } = o; return "no throw " + y; } catch (e) { return "caught " + (e instanceof TypeError); }
-}
-console.log(nullish(null), nullish(undefined), nullish({ y: 6 }));
-"#
-        ),
-        "k 1\nk 2\ndecl 3 4\nonce 5 1\ncaught true caught true no throw 6"
-    );
-}
-
-// `.message` is an ordinary property read: only an Error's message comes from the
-// Error itself.
-#[test]
-fn message_reads_the_property_of_any_object() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const o: any = JSON.parse('{"message":"hi","phone":"p"}');
-const lit: any = { message: "lit" };
-class G { get message(): string { return "getter"; } }
-class F { message: string; constructor() { this.message = "field"; } }
-const none: any = {};
-console.log(o.message + " " + o.phone + " " + lit.message + " " + new G().message + " " + new F().message + " " + none.message);
-try { throw { message: "thrown" }; } catch (e: any) { console.log(e.message); }
-const err = new Error("boom");
-const empty = new Error();
-console.log(err.message + " [" + empty.message + "]");
-try { JSON.parse("{bad"); } catch (e: any) { console.log(e.message.length > 0); }
-"#
-        ),
-        "hi p lit getter field undefined\nthrown\nboom []\ntrue"
-    );
-}
-
-#[test]
-fn an_error_subclass_takes_its_message_from_super() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class MyErr extends Error { constructor(m?: string) { super(m); this.name = "MyErr"; } }
-class Coded extends Error { code: number; constructor(m: string, c: number) { super(m); this.code = c; } }
-class Bare extends Error {}
-class Deep extends Bare { constructor() { super("deep"); } }
-class Ranged extends RangeError { constructor(m: string) { super(m); } }
-class Fielded extends Error { code = 5; }
-const c = new Coded("coded", 7);
-console.log(new MyErr("sub").message + " [" + new MyErr().message + "] " + c.message + " " + c.code);
-console.log(new Bare("bare").message + " " + new Deep().message + " " + new Ranged("ranged").message + " [" + new Fielded().message + "]");
-try { throw new MyErr("caught"); } catch (e: any) { console.log(e.message + " " + (e instanceof Error)); }
-console.log(JSON.stringify(new MyErr("hidden")) + " " + Object.keys(new Bare("k")).length);
-"#
-        ),
-        "sub [] coded 7\nbare deep ranged []\ncaught true\n{\"name\":\"MyErr\"} 0"
-    );
-}
-
-// `textSetFontWeight(widget, size, weight)` sets both; the weight is the native
-// 0..1 scale, mapped onto CSS 100..900 and clamped.
-#[test]
-fn text_set_font_weight_applies_the_size_and_the_weight() {
-    assert_eq!(
-        run_web_ui_source_then(
-            r#"
-import { Text, textSetFontWeight } from "perry/ui";
-const a = Text("A");
-textSetFontWeight(a, 28, 1.0);
-const b = Text("B");
-textSetFontWeight(b, 16, 0.5);
-const c = Text("C");
-textSetFontWeight(c, 12, 700);
-"#,
-            r#"
-for (const label of ["A", "B", "C"]) {
-  const el = [...uiHandles.values()].find(e => e.textContent === label);
-  console.log(label + " " + el.style.fontSize + " " + el.style.fontWeight);
-}
-"#
-        ),
-        "A 28px 900\nB 16px 500\nC 12px 900"
-    );
-}
-
-// A class used as a value is a constructor: `new` on it runs the class's constructor
-// and field initializers, and the instance keeps its methods and its class.
-#[test]
-fn a_class_used_as_a_value_constructs_its_instances() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class K { v = 3; constructor(x?: number) { if (x !== undefined) this.v = x; } twice() { return this.v * 2; } }
-class Bare { w = 4; }
-const KK: any = K;
-const kk = new KK(7);
-console.log(typeof KK + " " + kk.v + " " + kk.twice() + " " + (kk instanceof K) + " " + new KK().v);
-const r = { K, Bare };
-console.log(typeof r.K + " " + new r.K(9).twice() + " " + new r.Bare().w + " " + (KK === r.K));
-"#
-        ),
-        "function 7 14 true 3\nfunction 18 4 true"
-    );
-}
-
-// `new` on a class value hands its arguments to the compiled constructor as Perry
-// values: a closure argument stays a closure the array bridges can call.
-#[test]
-fn a_class_value_constructor_receives_a_closure_argument() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class M { out: number[]; constructor(cb: (n: number) => number) { this.out = [1, 2].map(cb); } }
-const MM: any = M;
-console.log(new MM((n: number) => n * 10).out.join(","));
-"#
-        ),
-        "10,20"
-    );
-}
-
-// Host `instanceof` on a class value walks the class table, as compiled `instanceof` does.
-#[test]
-fn host_instanceof_on_a_class_value_walks_the_class_chain() {
-    assert_eq!(
-        run_web_source_then(
-            r#"
-class P { }
-class Q extends P { }
-const refs: any[] = [P, Q];
-console.log(refs.length);
-"#,
-            r#"
-const P = __classRef("P", -1), Q = __classRef("Q", -1);
-console.log([__classInstance("Q") instanceof P, __classInstance("Q") instanceof Q,
-  __classInstance("P") instanceof Q, ({}) instanceof P, 1 instanceof P].join(" "));
-"#
-        ),
-        "2\ntrue true false false false"
-    );
-}
-
-// `new` on a class value yields what [[Construct]] yields: the instance, unless the
-// constructor returns an object. A bare `return;` keeps the initialized instance.
-#[test]
-fn a_class_value_constructor_returning_no_object_yields_the_instance() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class E { v = 1; constructor(x: number) { if (x > 0) return; this.v = 2; } get() { return this.v; } }
-class O { v = 1; constructor() { return { v: 5 } as any; } }
-const EE: any = E, OO: any = O;
-const e = new EE(1);
-console.log(e.v + " " + e.get() + " " + (e instanceof E) + " " + new EE(0).v + " " + new OO().v + " " + (new OO() instanceof O));
-"#
-        ),
-        "1 1 true 2 5 false"
-    );
-}
-
-// `fetchWithAuth` / `fetchPostWithAuth` build their headers object between
-// evaluating their arguments; the bridge must receive each argument in its own
-// slot, evaluated in source order, and the module must validate at all.
-#[test]
-fn fetch_with_auth_passes_url_method_body_and_authorization() {
-    assert_eq!(
-        run_web_source_with_dom(
-            r#"
-function base(): string { return "http://h/" + String(6 * 7); }
-function tok(): string { return "Bearer " + base().length; }
-function arg(label: string, v: string): string { console.log(label); return v; }
-fetchWithAuth(arg("url", base() + "/g"), arg("auth", `${tok()}-g`))
-  .then(() => fetchPostWithAuth(arg("url", base() + "/p"), arg("auth", tok()), arg("body", JSON.stringify({ n: tok() }))))
-  .then(() => console.log("done"));
-"#,
-            &format!(
-                "{STUB_DOM}{}",
-                r#"globalThis.fetch = (url, opts) => {
-  console.log(JSON.stringify([url, opts]));
-  return Promise.resolve({ text: () => Promise.resolve("ok") });
-};"#
-            ),
-            ""
-        ),
-        concat!(
-            "url\nauth\n",
-            r#"["http://h/42/g",{"headers":{"Authorization":"Bearer 11-g"}}]"#,
-            "\nurl\nauth\nbody\n",
-            r#"["http://h/42/p",{"method":"POST","body":"{\"n\":\"Bearer 11\"}","headers":{"Authorization":"Bearer 11"}}]"#,
-            "\ndone"
-        )
-    );
-}
-
-#[test]
-fn property_update_stores_and_returns_the_old_or_new_value() {
-    assert_eq!(
-        run_web_source(
-            "class P { x: number; constructor(x: number) { this.x = x } }
-             const r = new P(5); const a = r.x++; console.log(a, r.x);
-             const o: any = { x: 5 };
-             const b = o.x++; console.log(b, o.x);
-             const d = ++o.x; console.log(d, o.x);
-             o.x--; console.log(o.x);
-             const e = --o.x; console.log(e, o.x);
-             o.x++; console.log(o.x);"
-        ),
-        "5 6\n5 6\n7 7\n6\n5 5\n6"
-    );
-}
-
-#[test]
-fn member_update_on_this_computed_keys_and_elements() {
-    assert_eq!(
-        run_web_source(
-            "class C {
-               n = 0; items: number[] = [0, 0];
-               inc(): number { return this.n++; }
-               pre(): number { return ++this.n; }
-               bump(): number { this.n++; return this.items[1]++; }
-             }
-             const c = new C();
-             console.log(c.inc(), c.n); console.log(c.pre(), c.n);
-             console.log(c.bump(), c.n);
-             console.log(c.items.join(','));
-             const o: any = { y: 10 }; const k = 'y';
-             const a = o[k]++; console.log(a, o.y);
-             const b = ++o[k]; console.log(b, o.y);"
-        ),
-        "0 1\n2 2\n0 3\n0,1\n10 11\n12 12"
-    );
-}
-
-#[test]
-fn member_update_evaluates_base_and_key_once() {
-    assert_eq!(
-        run_web_source(
-            "let calls = 0; const o: any = { x: 1 };
-             function get(): any { calls++; return o; }
-             const a = get().x++; console.log(a, o.x, calls);
-             const b = ++get().x; console.log(b, o.x, calls);
-             const arr = [5, 6]; let i = 0;
-             const c = arr[i++]++; console.log(c, arr.join(','), i);"
-        ),
-        "1 2 1\n3 3 2\n5 6,6 1"
-    );
-}
-
-#[test]
-fn member_update_converts_the_old_value_to_a_number() {
-    assert_eq!(
-        run_web_source(
-            "const o: any = { x: null, b: true, s: '5' };
-             const a = o.x++; console.log(a, o.x);
-             const b = o.b++; console.log(b, o.b);
-             const c = ++o.s; console.log(c, o.s);
-             const arr: any[] = [null]; const d = arr[0]--; console.log(d, arr[0]);"
-        ),
-        "0 1\n1 2\n6 6\n0 -1"
-    );
-}
-
-// An async body is emitted as JS, which must lower `Object.keys/values/entries` itself
-// rather than read them as undefined (#14633).
-#[test]
-fn async_body_lists_an_objects_keys_values_and_entries() {
-    assert_eq!(
-        run_web_source(
-            r#"
-async function f(): Promise<string> {
-  const o: any = { a: 1, b: 2 };
-  return Object.keys(o).join("|") + " " + Object.values(o).join("|") + " " + Object.entries(o).join("|");
-}
-f().then((v) => console.log(v)).catch((e) => console.log("threw " + e));
-"#
-        ),
-        "a|b 1|2 a,1|b,2"
-    );
-}
-
-// `for...of` over an array and `i++` / `k--` in an async body: the array check of the
-// for-of lowering and the update expression both reach the JS emitter (#14595).
-#[test]
-fn async_body_runs_for_of_over_an_array_and_update_expressions() {
-    assert_eq!(
-        run_web_source(
-            r#"
-async function f(xs: string[]): Promise<string> {
-  let s = "";
-  for (const p of xs) s = s + p;
-  let n = 0;
-  // The `n < 100` bound ends the loop even where `i++` does nothing.
-  for (let i = 0; i < 3 && n < 100; i++) n = n + i + 1;
-  let k = 5;
-  const before = k--;
-  return s + " " + n + " " + before + " " + k + " " + (++k);
-}
-f(["a", "b"]).then((v) => console.log(v)).catch((e) => console.log("threw " + e));
-"#
-        ),
-        "ab 6 5 4 5"
-    );
-}
-
-// Every binding pattern lowers through the iterator-record intrinsics, which the JS
-// emitter runs as the WASM emitter does (#15011). Expected output is Node's.
-#[test]
-fn async_body_runs_array_and_object_patterns() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const pairs: [string, number][] = [["a", 1], ["b", 2]];
-async function forOfArray() { const out: string[] = []; for (const [k, v] of pairs) out.push(k + v); return out.join(","); }
-async function constArray() { const [x, y] = [1, 2]; return x + y; }
-async function forOfObject() { const out: number[] = []; for (const { n } of [{ n: 1 }, { n: 2 }]) out.push(n); return out.join(","); }
-async function forOfEntries() { const out: string[] = []; for (const [k, v] of Object.entries({ a: 1 })) out.push(k + v); return out.join(","); }
-async function forOfPlain() { let s = 0; for (const v of [1, 2, 3]) s += v; return s; }
-function* g() { yield 1; yield 2; yield 3; }
-let closed = 0;
-function* h() { try { yield 1; yield 2; yield 3; } finally { closed++; } }
-async function restFromGenerator() { const [a, ...rest] = g(); return a + "|" + rest.join(","); }
-async function defaults() { const [p = 5, q = 6] = [1]; return p + "," + q; }
-async function closesAfterPattern() { const before = closed; const [a] = h(); return a + " closed " + (closed - before); }
-async function breakCloses() { const before = closed; for (const v of h()) { if (v === 2) break; } return "closed " + (closed - before); }
-async function throwCloses() { const before = closed; try { for (const v of h()) { throw new Error("boom " + v); } } catch (e: any) { return e.message + ", closed " + (closed - before); } return "no throw"; }
-async function fromGenerator() { const [a, b] = g(); return a + "," + b; }
-function syncForOfArray() { const out: string[] = []; for (const [k, v] of pairs) out.push(k + v); return out.join(","); }
-const cases: [string, () => any][] = [["for-of [k, v]", forOfArray], ["const [x, y] =", constArray], ["for-of { n }", forOfObject], ["for-of [k, v] of Object.entries", forOfEntries], ["for-of v (no pattern)", forOfPlain], ["const [a, b] = generator", fromGenerator], ["sync for-of [k, v]", syncForOfArray], ["const [a, ...rest] = generator", restFromGenerator], ["const [p = 5, q = 6] =", defaults], ["const [a] = generator closes", closesAfterPattern], ["break closes", breakCloses], ["throw closes", throwCloses]];
-async function main() { for (let i = 0; i < cases.length; i++) { const c = cases[i]; try { console.log(c[0] + ": " + (await c[1]())); } catch (e: any) { console.log(c[0] + ": threw " + e.message); } } }
-main();
-"#
-        ),
-        "for-of [k, v]: a1,b2\nconst [x, y] =: 3\nfor-of { n }: 1,2\nfor-of [k, v] of Object.entries: a1\nfor-of v (no pattern): 6\nconst [a, b] = generator: 1,2\nsync for-of [k, v]: a1,b2\nconst [a, ...rest] = generator: 1|2,3\nconst [p = 5, q = 6] =: 1,6\nconst [a] = generator closes: 1 closed 1\nbreak closes: closed 1\nthrow closes: boom 1, closed 1"
-    );
-}
-
-// The `try` lowering declares a flag inside the `try` block and reads it in the `catch`;
-// the JS body must declare it where both can see it (#14595).
-#[test]
-fn async_body_catch_reads_a_local_the_try_block_declared() {
-    assert_eq!(
-        run_web_source(
-            r#"
-async function f(): Promise<string> {
-  try {
-    throw new Error("boom");
-  } catch (e) {
-    return "caught " + (e as Error).message;
-  }
-}
-f().then((v) => console.log(v)).catch((e) => console.log("threw " + e));
-"#
-        ),
-        "caught boom"
-    );
-}
-
-// An expression the JS emitter has no arm for must reject, not run on with `undefined`:
-// `new Set([...])` has no arm, so iterating it throws.
-#[test]
-fn async_body_rejects_iteration_it_cannot_emit() {
-    let out = run_web_source(
-        r#"
-async function each(): Promise<string> {
-  let s = "";
-  for (const v of new Set(["x", "y"])) s = s + v;
-  return s;
-}
-each().then((v) => console.log(v)).catch((e) => console.log("threw " + e.name));
-"#,
-    );
-    assert_eq!(out, "threw TypeError");
-}
-
-// A logical operator in an async body evaluates its left operand once, and an `await`
-// in its right operand still runs in the async body.
-#[test]
-fn async_body_logical_operators_evaluate_the_left_operand_once() {
-    assert_eq!(
-        run_web_source(
-            r#"
-async function f(): Promise<string> {
-  let i = 1;
-  const a = i++ || 0;
-  let j = 0;
-  const b = j++ && 9;
-  let k: any = 4;
-  const c = k ?? 0;
-  const d = (i > 100) || (await Promise.resolve(7));
-  return i + "," + a + " " + j + "," + b + " " + c + " " + d;
-}
-f().then((v) => console.log(v)).catch((e) => console.log("threw " + e));
-"#
-        ),
-        "2,1 1,0 4 7"
-    );
-}
-
-#[test]
-fn a_join_inside_a_call_argument_keeps_the_other_arguments() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class Box { items: number[] = [1, 2, 3]; }
-const inst = new Box();
-const n = 7;
-console.log(n, inst.items.join(","));
-console.log(inst.items.join("-"), inst instanceof Box);
-console.log(n, inst.items.join());
-const lit = { out: ["x", "y"] };
-console.log(lit.out.join(","), lit instanceof Object);
-"#
-        ),
-        "7 1,2,3\n1-2-3 true\n7 1,2,3\nx,y true"
-    );
-}
-
-#[test]
-fn an_array_bridge_call_opens_its_own_argument_frame() {
-    // Only the neighbours are asserted: what these calls return is a separate matter.
-    // Writing into the enclosing call's frame replaced them.
-    let out = run_web_source(
-        r#"
-const n = 7;
-const a = [3, 1, 2];
-console.log(n, a.toReversed(), n);
-console.log(n, a.toSorted(), n);
-console.log(n, a.toSorted((x, y) => y - x), n);
-console.log(n, a.with(0, 9), n);
-console.log(n, a.toSpliced(1, 1), n);
-console.log(n, a.keys(), n);
-console.log(n, a.values(), n);
-console.log(n, a.entries(), n);
-"#,
-    );
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 8, "{out}");
-    for line in lines {
-        assert!(line.starts_with("7 ") && line.ends_with(" 7"), "{out}");
-    }
-}
-
-// `Toggle(label, onChange: (value: boolean) => void)` hands the callback a boolean.
-#[test]
-fn toggle_on_change_receives_a_boolean() {
-    assert_eq!(
-        run_web_ui_source_then(
-            r#"
-import { Toggle } from "perry/ui";
-Toggle("Notify", (value: boolean) => { console.log("toggle " + (value === true) + " " + typeof value); });
-"#,
-            r#"
-const toggle = [...uiHandles.values()].find(e => e.tagName === "LABEL");
-toggle._inp.checked = true;
-toggle._inp.dispatch("change");
-"#
-        ),
-        "toggle true boolean"
-    );
-}
-
-#[test]
-fn a_class_declared_in_a_function_keeps_its_methods() {
-    assert_eq!(
-        run_web_source(
-            r#"
-function make(): any {
-  class Local extends Error {
-    who() { return "local"; }
-  }
-  return new Local("m");
-}
-const b = make();
-console.log(typeof b.who);
-console.log(b.who());
-function plain(n: number): any {
-  class P { v: number; constructor(v: number) { this.v = v; } twice() { return this.v * 2; } }
-  return new P(n);
-}
-console.log(plain(4).twice());
-"#
-        ),
-        "function\nlocal\n8"
-    );
-}
-
-// A closure created before a class declaration it reads shares that binding's cell, so
-// it sees the class once the declaration has run.
-#[test]
-fn a_closure_reads_a_class_declared_after_it() {
-    assert_eq!(
-        run_web_source(
-            r#"
-function make(tag: string) {
-  const read = () => C;
-  class C { t() { return tag; } }
-  return read() === C;
-}
-function makeError() {
-  const read = () => E;
-  class E extends Error {}
-  return typeof read() + " " + (read() === E);
-}
-console.log(make("a") + " " + make("b") + " " + makeError());
-"#
-        ),
-        "true true function true"
-    );
-}
-
-#[test]
-fn an_object_literal_super_call_starts_at_the_literals_prototype() {
-    // The methods are read off the object before the call, so the test does not
-    // depend on how `o.m()` dispatches a closure property.
-    assert_eq!(
-        run_web_source(
-            r#"
-const base = { hi() { return "base"; }, greet(x: string) { return "hello " + x; } };
-const o = { __proto__: base, hi() { return "o>" + super.hi(); }, greet(x: string) { return super.greet(x) + "!"; } };
-const hi = o.hi;
-const greet = o.greet;
-console.log(hi());
-console.log(greet("w"));
-const k = "hi";
-const p = { __proto__: o, hi() { return "p>" + super[k](); } };
-const phi = p.hi;
-console.log(phi());
-const q = { __proto__: base, x: 1 };
-const qhi = q.hi;
-console.log(q.x, qhi());
-"#
-        ),
-        "o>base\nhello w!\np>o>base\n1 base"
-    );
-}
-
-// The lookup reads the literal's [[Prototype]] when the call runs, and before the
-// arguments are evaluated; a null prototype or a non-callable property throws.
-#[test]
-fn an_object_literal_super_call_resolves_at_call_time() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const a = { m() { return "a"; } };
-const b = { m() { return "b"; } };
-const o = { __proto__: a, m(x: string) { return super.m() + x; }, n() { return super.m(Object.setPrototypeOf(o, b)); } };
-const om = o.m;
-console.log(om("!"));
-Object.setPrototypeOf(o, b);
-console.log(om("!"));
-Object.setPrototypeOf(o, a);
-const on = o.n;
-console.log(on());
-const z = { __proto__: null, m() { return super.m(); } };
-const zm = z.m;
-try { zm(); console.log("null: no throw"); } catch (e) { console.log("null: " + e.name); }
-const c = { __proto__: { m: 1 }, m() { return super.m(); } };
-const cm = c.m;
-try { cm(); console.log("1: no throw"); } catch (e) { console.log("1: " + e.name); }
-"#
-        ),
-        "a!\nb!\na\nnull: TypeError\n1: TypeError"
-    );
-}
-
-#[test]
-fn a_class_value_holds_static_side_properties_and_a_prototype() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class T {}
-(T as any).key = "class";
-console.log((T as any).key);
-const k = "dyn";
-(T as any)[k] = 2;
-console.log((T as any)[k]);
-const base = { tag: "base" };
-class U {}
-Object.setPrototypeOf(U, base);
-console.log((U as any).tag);
-"#
-        ),
-        "class\n2\nbase"
-    );
-}
-
-#[test]
-fn a_closure_used_as_a_value_is_a_function() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const f = () => 1;
-function named(): number { return 2; }
-console.log(typeof f + " " + typeof (() => 1) + " " + typeof named);
-const o: any = {}; o.h = f;
-console.log(typeof o.h + " " + o.h() + " " + ({ g(n: number) { return n + 1; } }).g(41));
-const fake: any = { funcIdx: 0, captures: [] };
-console.log(typeof fake);
-"#
-        ),
-        "function function function\nfunction 1 42\nobject"
-    );
-}
-
-#[test]
-fn an_async_body_calls_a_closure_held_by_an_object() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const o: any = {}; o.h = (n: number) => n * 2;
-async function main() { console.log(typeof o.h + " " + o.h(21)); }
-main();
-"#
-        ),
-        "function 42"
-    );
-}
-
-#[test]
-fn an_async_body_calls_a_closure_held_in_a_local() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const o: any = {}; o.h = (n: number) => n * 2;
-async function main() {
-  const f = o.h;
-  if (typeof f === "function") console.log(f(21));
-  const m: any = Math.max;
-  console.log(m(3, 7));
-  const from: any = Array.from;
-  console.log(from([1, 2], o.h).join(","));
-  const t = o.t;
-  t();
-}
-o.t = () => { throw new Error("boom"); };
-main().catch((e: any) => console.log("caught " + e.message));
-"#
-        ),
-        "42\n7\n2,4\ncaught boom"
-    );
-}
-
-#[test]
-fn an_async_body_keeps_the_receiver_of_a_computed_method_call() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const o: any = { n: 2 }; o.h = (n: number) => n * 2;
-async function main() {
-  const a = [1, 2];
-  const k = "join";
-  const h = "h";
-  console.log(a[k]("-") + " " + o[h](21));
-}
-main();
-"#
-        ),
-        "1-2 42"
-    );
-}
-
-#[test]
-fn an_async_body_passes_a_closure_lookalike_to_a_host_function_unchanged() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const fake: any = { funcIdx: 0, captures: [] };
-async function main() {
-  const of: any = Array.of;
-  console.log(typeof of(fake)[0]);
-}
-main();
-"#
-        ),
-        "object"
-    );
-}
-
-// Each evaluation of a capturing class expression is its own constructor, and its
-// members read the captures of the evaluation that built the instance.
-#[test]
-fn each_class_expression_evaluation_keeps_its_captures() {
-    assert_eq!(
-        run_web_source(
-            r#"
-function make(tag: string) { return class { who() { return tag; } }; }
-const A = make("A");
-const B = make("B");
-const a = new A();
-const b = new B();
-console.log(a.who() + " " + b.who() + " " + (A === B));
-console.log((a instanceof A) + " " + (a instanceof B) + " " + (b instanceof B));
-"#
-        ),
-        "A B false\ntrue false true"
-    );
-}
-
-#[test]
-fn a_class_expression_sees_a_capture_assigned_after_it() {
-    assert_eq!(
-        run_web_source(
-            r#"
-function counter(start: number) {
-  let n = start;
-  const K = class { bump() { n = n + 1; return n; } peek() { return n; } };
-  n = start * 10;
-  return K;
-}
-const C1 = counter(1);
-const C2 = counter(2);
-const c1 = new C1();
-console.log(c1.peek() + " " + new C2().peek());
-console.log(c1.bump() + " " + new C1().peek() + " " + new C2().bump());
-"#
-        ),
-        "10 20\n11 11 21"
-    );
-}
-
-// A method read off an instance or off `C.prototype` runs in that class's
-// evaluation whatever its `this`, as a JS method closes over its class (#12578).
-#[test]
-fn a_method_value_runs_in_its_class_expression_evaluation() {
-    assert_eq!(
-        run_web_source(
-            r#"
-function make(tag: string) { return class { inst = tag; who() { return tag; } }; }
-const A = make("A");
-const B = make("B");
-const a: any = new A();
-const b: any = new B();
-console.log(a.who.call(b) + " " + A.prototype.who.call(b) + " " + Reflect.apply(A.prototype.who, b, []));
-const borrowed = { who: b.who, inst: "x" };
-console.log(borrowed.who() + " " + b.inst);
-"#
-        ),
-        "A A A\nB B"
-    );
-}
-
-#[test]
-fn a_class_declaration_in_a_function_is_fresh_per_call() {
-    assert_eq!(
-        run_web_source(
-            r#"
-function declared(t: string) {
-  class K { v: number; constructor(v: number) { this.v = v; } who() { return t + this.v; } again() { return new K(this.v + 1); } }
-  return new K(1);
-}
-const x = declared("x");
-const y = declared("y");
-console.log(x.who() + " " + y.who() + " " + x.again().who() + " " + y.again().who());
-function bare() { return class {}; }
-console.log(bare() === bare());
-"#
-        ),
-        "x1 y1 x2 y2\nfalse"
-    );
-}
-
-// `super.x` in a class method reads from the prototype of the method's home: a parent
-// class's getter runs on the receiver, a class without `extends` reads Object.prototype,
-// and `extends null` has no prototype, so the read throws.
-#[test]
-fn a_super_property_read_uses_the_home_prototype() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class N extends null { m() { return super.x; } }
-try { console.log(N.prototype.m.call({})); } catch (e) { console.log(e instanceof TypeError); }
-class A { get g() { return "g" + this.k; } }
-class B extends A { k = 1; m() { return super.g + " " + typeof super.toString + " " + super.nope; } }
-console.log(new B().m());
-"#
-        ),
-        "true\ng1 function undefined"
-    );
-}
-
-// An evaluation's instance inherits its evaluation and class tag, so it gains no own key,
-// whether the class value built it or a member's `new K()` on a later evaluation did.
-#[test]
-fn an_evaluation_instance_keeps_only_its_declared_own_keys() {
-    assert_eq!(
-        run_web_source_then(
-            r#"
-function make(tag: string) { return class { x = 1; who() { return tag; } }; }
-function declared(t: string) { class K { v = 2; who() { return t; } again() { return new K(); } } return new K().again(); }
-const g: any = globalThis;
-const A = make("A");
-const B = make("B");
-g.a = new A();
-g.b = new B();
-declared("j");
-g.k = declared("k");
-console.log(g.a.who() + g.b.who() + g.k.who() + " " + (g.a instanceof A) + " " + (g.a instanceof B) + " " + (g.b instanceof B));
-"#,
-            r#"
-for (const o of [a, b, k]) {
-  console.log(Reflect.ownKeys(o).map(String).join(",") + "|" + [...new Headers(o).keys()].join(","));
-}
-"#
-        ),
-        "ABk true false true\nx|x\nx|x\nv|v"
-    );
-}
-
-// Node's `Headers` copies every own key, enumerable or not: an instance or object literal
-// built in sync code or in an async (JS) body shows it only declared fields.
-#[test]
-fn an_instance_has_no_own_class_tag_key() {
-    assert_eq!(
-        run_web_source_then(
-            r#"
-class P { x: number; constructor() { this.x = 1; } }
-const g: any = globalThis;
-g.h = { "Content-Type": "application/json" };
-g.p = new P();
-async function inBody(): Promise<void> { g.ah = { "X-A": "1" }; g.ap = new P(); }
-inBody();
-"#,
-            r#"
-await new Promise((r) => setTimeout(r, 0));
-for (const o of [h, p, ah, ap]) {
-  console.log(Reflect.ownKeys(o).join(",") + "|" + [...new Headers(o).keys()].join(","));
-}
-"#
-        ),
-        "Content-Type|content-type\nx|x\nX-A|x-a\nx|x"
-    );
-}
-
-// A copy of an instance is an untagged plain object; an object literal's prototype is
-// Object.prototype.
-#[test]
-fn a_copied_instance_is_untagged_and_the_original_still_dispatches() {
-    assert_eq!(
-        run_web_source_then(
-            r#"
-class Q { v: number; constructor() { this.v = 2; } get twice(): number { return this.v * 2; } }
-const q = new Q();
-const c: any = { ...q };
-const a: any = Object.assign({}, q);
-const g: any = globalThis;
-g.q = q; g.c = c; g.lit = { v: 3 };
-console.log(JSON.stringify(c) + " " + (c instanceof Q) + " " + (a instanceof Q) + " " + (q instanceof Q) + " " + q.twice);
-"#,
-            r#"console.log([lit, c, q].map((o) => Object.getPrototypeOf(o) === Object.prototype).join(" "));"#
-        ),
-        "{\"v\":2} false false true 4\ntrue true false"
-    );
-}
-
-#[test]
-fn an_evaluation_prototype_is_the_one_its_instances_inherit() {
-    assert_eq!(
-        run_web_source(
-            r#"
-function make(tag: string) { return class { who() { return tag; } }; }
-const A: any = make("A");
-A.prototype.extra = 7;
-const a: any = new A();
-console.log(a.extra + " " + a.who());
-"#
-        ),
-        "7 A"
-    );
-}
-
-#[test]
-fn reflect_apply_takes_an_array_like_argument_list() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class A { echo(x: number) { return x; } }
-console.log(Reflect.apply(A.prototype.echo, new A(), { 0: 7, length: 1 } as any));
-"#
-        ),
-        "7"
-    );
-}
-
-// B's setter-only `x` shadows A's getter, so `super.x` from C reads undefined.
-#[test]
-fn a_super_read_stops_at_a_setter_only_accessor() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class A { get x() { return "a"; } }
-class B extends A { set x(v: string) {} }
-class C extends B { m() { return super.x; } }
-console.log(new C().m());
-"#
-        ),
-        "undefined"
-    );
-}
-
-#[test]
-fn an_arrow_function_reads_the_this_it_was_created_with() {
-    assert_eq!(
-        run_web_source(
-            r#"
-class B {
-  children: any;
-  n = 1;
-  add = (c: any) => { this.children = c; };
-  nested = () => { const f = () => this.n * 10; return f(); };
-  later() { return () => this.n + 1; }
-  count(a: number) { let c = 0; const inc = (d: number) => { c += this.n + a + d; }; inc(10); return c; }
-}
-const b = new B();
-b.add([7]);
-const detached = b.add;
-console.log(b.children[0]);
-detached("d");
-console.log(b.children);
-console.log(b.nested());
-const f = b.later();
-console.log(f());
-console.log(b.count(2));
-"#
-        ),
-        "7\nd\n10\n2\n13"
-    );
-}
-
-#[test]
-fn a_function_expression_called_as_a_method_reads_its_receiver() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const o = { k: 5, g() { return this.k; } };
-console.log(o.g());
-const p: any = { name: "p", hi: function () { return "hi " + this.name; } };
-const q: any = { name: "q" };
-q.hi = p.hi;
-console.log(p.hi() + "/" + q.hi());
-const counter = { c: 0, inc() { this.c = this.c + 1; return this; } };
-counter.inc().inc();
-console.log(counter.c);
-const r: any = { v: 3, outer() { return () => this.v; } };
-console.log(r.outer()());
-const holder = { k: 9, g2: o.g };
-console.log(holder.g2());
-"#
-        ),
-        "5\nhi p/hi q\n2\n3\n9"
-    );
-}
-
-#[test]
-fn a_parameter_default_reads_the_method_receiver() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const o: any = { k: 4, f: function (x = this.k) { return x; } };
-console.log(o.f());
-console.log(o.f(1));
-"#
-        ),
-        "4\n1"
-    );
-}
-
-#[test]
-fn reflect_apply_hands_this_to_a_function_expression() {
-    assert_eq!(
-        run_web_source(
-            r#"
-const hi = function (this: any, p: string) { return p + this.name; };
-console.log(Reflect.apply(hi, { name: "o" }, ["hi "]));
-"#
-        ),
-        "hi o"
-    );
-}
-
-#[path = "class_eval_tests.rs"]
-mod class_eval;
-
-#[path = "static_method_tests.rs"]
-mod static_method;
-
-#[test]
-fn textfield_set_input_type_sets_the_input_type() {
-    assert_eq!(
-        run_web_ui_source_then(
-            r#"
-import { SecureField, TextField, textfieldSetInputType } from "perry/ui";
-const phone = TextField("phone", (v: string) => {});
-textfieldSetInputType(phone, "tel");
-const email = TextField("email", (v: string) => {});
-textfieldSetInputType(email, "email");
-const count = TextField("count", (v: string) => {});
-textfieldSetInputType(count, "number");
-const box = TextField("box", (v: string) => {});
-textfieldSetInputType(box, "tel");
-textfieldSetInputType(box, "checkbox");
-const pin = SecureField("pin", (v: string) => {});
-textfieldSetInputType(pin, "number");
-"#,
-            r#"
-for (const name of ["phone", "email", "count", "box", "pin"]) {
-  const el = [...uiHandles.values()].find(e => e.placeholder === name);
-  console.log(name + " " + el.type);
-}
-"#
-        ),
-        "phone tel\nemail email\ncount number\nbox text\npin password"
-    );
-}
+#[path = "tests_more.rs"]
+mod more;

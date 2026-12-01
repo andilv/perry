@@ -55,7 +55,7 @@ enum Key {
 /// The read `left` (of `left ?? right`) when the lowering takes it: its
 /// receiver's rep and how its key is lowered.
 fn admit(ctx: &FnCtx<'_>, left: &Expr, right: &Expr) -> Option<(RepRead, Key, f64)> {
-    if !enabled() || ctx.wpfacts_off || ctx.wpfacts.interp_guard {
+    if !enabled() || ctx.wpfacts_off {
         return None;
     }
     let default = match right {
@@ -103,7 +103,8 @@ pub(crate) fn try_lower(
     let Some((read, key, default)) = admit(ctx, left, right) else {
         return Ok(None);
     };
-    let Expr::IndexGet { object, index, .. } = left else {
+    let (Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. }) = left
+    else {
         return Ok(None);
     };
     let (object, index) = (object.as_ref(), index.as_ref());

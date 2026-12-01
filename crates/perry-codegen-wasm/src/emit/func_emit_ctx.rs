@@ -29,6 +29,8 @@ pub(super) struct FuncEmitCtx<'a> {
     pub(super) label_stack: Vec<(String, u32, u32)>,
     /// Pending label to attach to the next loop encountered.
     pub(super) pending_label: Option<String>,
+    /// Set while a Set/Map cursor loop is emitted inside its releasing `finally`.
+    pub(super) cursor_loop_wrapped: bool,
     /// Current class name (set when compiling class methods/constructors)
     pub(super) current_class: Option<String>,
     /// The local holding `this`: local 0 in a class constructor, method or
@@ -54,6 +56,8 @@ pub(super) struct FuncEmitCtx<'a> {
     /// Catch targets: absolute block depth and outstanding bridge-frame bytes.
     pub(super) exception_handlers: Vec<(u32, u32, Option<FinallyTarget>)>,
     pub(super) returns_value: bool,
+    /// Set while emitting the compiler's own capture reads, which a dead zone does not stop.
+    pub(super) tdz_suppressed: bool,
     pub(super) finalizer_jumps: Vec<Vec<u32>>,
 }
 
@@ -74,6 +78,7 @@ impl<'a> FuncEmitCtx<'a> {
             block_depth: 0,
             label_stack: Vec::new(),
             pending_label: None,
+            cursor_loop_wrapped: false,
             current_class: None,
             this_local: None,
             static_class: None,
@@ -86,6 +91,7 @@ impl<'a> FuncEmitCtx<'a> {
             frame_stack: Vec::new(),
             exception_handlers: Vec::new(),
             returns_value: true,
+            tdz_suppressed: false,
             finalizer_jumps: Vec::new(),
         }
     }

@@ -27,7 +27,7 @@ pub(crate) fn scan_macos_toggle_gc_roots(visitor: &mut perry_ffi::GcRootVisitor<
 const TAG_TRUE: u64 = 0x7FFC_0000_0000_0004;
 const TAG_FALSE: u64 = 0x7FFC_0000_0000_0003;
 
-extern "C" {
+unsafe extern "C" {
     fn js_closure_call1(closure: *const u8, this: perry_ffi::JsThis, arg: f64) -> f64;
     fn js_nanbox_get_pointer(value: f64) -> i64;
 }
@@ -47,21 +47,25 @@ define_class!(
         fn toggle_changed(&self, sender: &AnyObject) {
             let key = self.ivars().callback_key.get();
             crate::catch_callback_panic("toggle callback", std::panic::AssertUnwindSafe(|| {
-                TOGGLE_CALLBACKS.with(|cbs| {
-                    if let Some(&closure_f64) = cbs.borrow().get(&key) {
-                        let state: i64 = unsafe { msg_send![sender, state] };
-                        let value = if state != 0 {
-                            f64::from_bits(TAG_TRUE)
-                        } else {
-                            f64::from_bits(TAG_FALSE)
-                        };
+                // Copy the closure out and release the borrow before calling
+                // into JS: the callback may create another widget of this kind
+                // (which inserts into this map) or trigger a GC root scan
+                // (which borrows it mutably) — either panicked with
+                // "RefCell already borrowed" while the borrow was held.
+                let callback = TOGGLE_CALLBACKS.with(|cbs| cbs.borrow().get(&key).copied());
+                if let Some(closure_f64) = callback {
+                    let state: i64 = unsafe { msg_send![sender, state] };
+                    let value = if state != 0 {
+                        f64::from_bits(TAG_TRUE)
+                    } else {
+                        f64::from_bits(TAG_FALSE)
+                    };
 
-                        let closure_ptr = unsafe { js_nanbox_get_pointer(closure_f64) };
-                        unsafe {
-                            js_closure_call1(closure_ptr as *const u8, perry_ffi::JsThis::UNDEFINED, value);
-                        }
+                    let closure_ptr = unsafe { js_nanbox_get_pointer(closure_f64) };
+                    unsafe {
+                        js_closure_call1(closure_ptr as *const u8, perry_ffi::JsThis::UNDEFINED, value);
                     }
-                });
+                }
             }));
         }
     }
@@ -91,6 +95,11 @@ pub fn set_state(handle: i64, on: i64) {
             }
         }
     });
+}
+
+/// The switch inside a Toggle's container.
+pub(crate) fn switch(handle: i64) -> Option<Retained<NSView>> {
+    TOGGLE_SWITCHES.with(|switches| switches.borrow().get(&handle).cloned())
 }
 
 /// Create an NSSwitch with a label and onChange callback.
@@ -145,7 +154,7 @@ pub fn create(label_ptr: *const u8, on_change: f64) -> i64 {
 
         #[cfg(feature = "geisterhand")]
         {
-            extern "C" {
+            unsafe extern "C" {
                 fn perry_geisterhand_register(h: i64, wt: u8, ck: u8, cb: f64, lbl: *const u8);
             }
             perry_geisterhand_register(handle, 3, 1, on_change, label_ptr);

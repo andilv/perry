@@ -79,7 +79,7 @@ impl<'a> Gen<'a> {
             } => {
                 let r = self.expr(fx, registry);
                 // The registry keeps the target and the token by identity
-                // (DESIGN-p4l4 §2.2, the weak collections' route).
+                // (the weak collections' route).
                 let t = self.expr(fx, target);
                 self.m.identity(t, IdentityRoute::Collection);
                 let h = self.expr(fx, held);
@@ -134,6 +134,7 @@ impl<'a> Gen<'a> {
                     Cons::Implicit {
                         reason: r,
                         proto: Protocol::ToPrimitive,
+                        region: self.m.thrown,
                     },
                 );
                 let key = self.const_key(mi, k);
@@ -190,14 +191,16 @@ impl<'a> Gen<'a> {
                 let on = self.expr(fx, o);
                 let kn = self.expr(fx, k);
                 self.to_property_key(kn);
-                let d = self.descriptor_of(mi, on);
+                // A for-in run's key is the one property described.
+                let key = self.for_in_key_of(mi, k).unwrap_or(NO_NODE);
+                let d = self.descriptor_of(mi, on, key);
                 // 20.1.2.8 / 28.1.7: an absent property gives `undefined`.
                 self.m.add_prim(d, prim::UNDEF);
                 d
             }
             Expr::ObjectGetOwnPropertyDescriptors(o) => {
                 let on = self.expr(fx, o);
-                let d = self.descriptor_of(mi, on);
+                let d = self.descriptor_of(mi, on, NO_NODE);
                 let (t, n) = self.bobj(mi, "descriptors");
                 let fa = self.m.field_any(t);
                 self.m.edge(d, fa);
@@ -249,13 +252,12 @@ impl<'a> Gen<'a> {
             Expr::ObjectFreeze(o) | Expr::ObjectSeal(o) | Expr::ObjectPreventExtensions(o) => {
                 let on = self.expr(fx, o);
                 let r = self.m.reason("E8 freeze/seal/preventExtensions");
-                self.m.cons(
-                    on,
-                    Cons::Hard {
-                        kind: Hard::E8Freeze,
-                        reason: r,
-                    },
-                );
+                let kind = match e {
+                    Expr::ObjectFreeze(_) => Hard::E8Freeze,
+                    Expr::ObjectSeal(_) => Hard::E8Seal,
+                    _ => Hard::E8PreventExtensions,
+                };
+                self.m.cons(on, Cons::Hard { kind, reason: r });
                 on
             }
             Expr::ReflectPreventExtensions(o) => {
@@ -264,7 +266,7 @@ impl<'a> Gen<'a> {
                 self.m.cons(
                     on,
                     Cons::Hard {
-                        kind: Hard::E8Freeze,
+                        kind: Hard::E8PreventExtensions,
                         reason: r,
                     },
                 );
@@ -294,6 +296,45 @@ impl<'a> Gen<'a> {
                 }
                 on
             }
+            // JSON-RT (`solve::json_rt`): the parse of `JSON.stringify(x)`
+            // with no replacer function is a fresh tree mirroring `x`.
+            Expr::JsonParse(text) | Expr::JsonParseTyped { text, .. }
+                if json_rt_operands(text).is_some() =>
+            {
+                let (x, rest) = json_rt_operands(text).unwrap();
+                // The stringify itself, as its own arm makes it.
+                let r = self.m.reason("JSON.stringify value");
+                let v = self.expr(fx, x);
+                self.m.cons(
+                    v,
+                    Cons::Implicit {
+                        reason: r,
+                        proto: Protocol::Json,
+                        region: self.m.thrown,
+                    },
+                );
+                let _ = self.prim_op(
+                    fx,
+                    &rest,
+                    prim::ALL,
+                    "JSON.stringify replacer",
+                    Protocol::Any,
+                );
+                let (obj, _) = self.bobj(mi, "json");
+                let arr = self.new_arr_template(mi, "json");
+                let at = self.m.tok(TokKind::Obj(arr, NO_CTX));
+                let out = self.tmp("json-rt");
+                self.m.cons(
+                    v,
+                    Cons::JsonCopy {
+                        dst: out,
+                        site: obj,
+                        arr: at,
+                        at: crate::solve::json_rt::JSON_AT_ROOT,
+                    },
+                );
+                out
+            }
             Expr::JsonParse(..) | Expr::JsonParseTyped { .. } | Expr::JsonRawJson(..) => {
                 let _ = self.prim_kids(fx, e, prim::STR, "JSON.parse text", Protocol::ToPrimitive);
                 {
@@ -322,7 +363,7 @@ impl<'a> Gen<'a> {
                 let holder = v;
                 let ret = self.call_value(rv, ThisArg::Node(holder), vec![s, vals], vec![]);
                 // Stored under its key (`json_reviver_calls`).
-                self.json_reviver_calls(v, ret);
+                self.json_reviver_calls(v, ret, born);
                 // The reviver's results replace values in the parsed tree.
                 let tmp = self.tmp("revived");
                 self.m.edge(ret, tmp);
@@ -344,7 +385,7 @@ impl<'a> Gen<'a> {
                     _ => None,
                 };
                 // A replacer function sees every value serialized, unseen
-                // by the model (DESIGN-p4l4 §4.1, finding 14): with value
+                // by the model (finding 14): with value
                 // records on, the value's identity is observed.
                 let replaced = self.m.value_records
                     && replacer.is_some_and(|r| {
@@ -362,6 +403,7 @@ impl<'a> Gen<'a> {
                         Cons::Implicit {
                             reason: r,
                             proto: Protocol::Json,
+                            region: self.m.thrown,
                         },
                     );
                     self.m.identity(v, IdentityRoute::JsonReplacer);
@@ -493,6 +535,7 @@ impl<'a> Gen<'a> {
                         Cons::Implicit {
                             reason: r,
                             proto: Protocol::Any,
+                            region: self.m.thrown,
                         },
                     );
                     self.m.cons(v, Cons::ShareBuffer { ta: t });
@@ -555,6 +598,7 @@ impl<'a> Gen<'a> {
                     Cons::Implicit {
                         reason: r,
                         proto: Protocol::Clone,
+                        region: self.m.thrown,
                     },
                 );
                 let o = self.expr(fx, options);
@@ -612,33 +656,33 @@ impl<'a> Gen<'a> {
                 // function is never constructed (`new g()` throws), so the
                 // instance template's birth keys are never read. Every token
                 // of the step function (one per closure context) has it.
-                let publish = |gen: &mut Self| {
+                let publish = |r#gen: &mut Self| {
                     let g = fx.f;
-                    let tm = gen.m.fn_inst_template(g);
-                    let p = gen.m.tok(TokKind::Proto(tm));
-                    let gt = gen.m.funcs[g as usize].token;
-                    let pa = gen.m.atom("prototype");
-                    let gf = gen.m.field(gt, pa);
-                    gen.m.add_tok(gf, p);
+                    let tm = r#gen.m.fn_inst_template(g);
+                    let p = r#gen.m.tok(TokKind::Proto(tm));
+                    let gt = r#gen.m.funcs[g as usize].token;
+                    let pa = r#gen.m.atom("prototype");
+                    let gf = r#gen.m.field(gt, pa);
+                    r#gen.m.add_tok(gf, p);
                     // Every token of `g` (one per closure context, made later by
                     // `closure_tok`) feeds its own `prototype` field here.
-                    let gp = match gen.m.funcs[g as usize].gen_fn_protos {
+                    let gp = match r#gen.m.funcs[g as usize].gen_fn_protos {
                         Some(n) => n,
                         None => {
-                            let n = gen.m.node_l("gen-fn-protos");
-                            gen.m.funcs[g as usize].gen_fn_protos = Some(n);
+                            let n = r#gen.m.node_l("gen-fn-protos");
+                            r#gen.m.funcs[g as usize].gen_fn_protos = Some(n);
                             n
                         }
                     };
-                    gen.m.edge(gf, gp);
-                    for t in gen.m.nodes[o as usize].pts.to_sorted() {
-                        if let TokKind::Func(f, _) = gen.m.toks[t as usize] {
-                            gen.m.funcs[f as usize].gen_proto = Some(gp);
-                            gen.m.funcs[f as usize].gen_async = *is_async;
+                    r#gen.m.edge(gf, gp);
+                    for t in r#gen.m.nodes[o as usize].pts.to_sorted() {
+                        if let TokKind::Func(f, _) = r#gen.m.toks[t as usize] {
+                            r#gen.m.funcs[f as usize].gen_proto = Some(gp);
+                            r#gen.m.funcs[f as usize].gen_async = *is_async;
                             // A chain made before this link (`proto_node` seeds
                             // later ones from `gen_proto`).
-                            if let Some(&pn) = gen.m.proto_node.get(&t) {
-                                gen.m.edge(gp, pn);
+                            if let Some(&pn) = r#gen.m.proto_node.get(&t) {
+                                r#gen.m.edge(gp, pn);
                             }
                         }
                     }
@@ -791,8 +835,6 @@ impl<'a> Gen<'a> {
             | Expr::ProxySet { .. }
             | Expr::ProxyHas { .. }
             | Expr::ProxyDelete { .. }
-            | Expr::ProxyApply { .. }
-            | Expr::ProxyConstruct { .. }
             | Expr::ReflectDefineMetadata { .. }
             | Expr::ReflectGetMetadata { .. }
             | Expr::ReflectGetOwnMetadata { .. }
@@ -830,6 +872,7 @@ impl<'a> Gen<'a> {
                     Cons::Implicit {
                         reason: rf,
                         proto: Protocol::ToPrimitive,
+                        region: self.m.thrown,
                     },
                 );
                 if let Some(o) = options {
@@ -841,6 +884,7 @@ impl<'a> Gen<'a> {
                         Cons::Implicit {
                             reason: rc,
                             proto: Protocol::Clone,
+                            region: self.m.thrown,
                         },
                     );
                     let item = self.load(opt, Key::any());
@@ -850,6 +894,7 @@ impl<'a> Gen<'a> {
                         Cons::Implicit {
                             reason: rs,
                             proto: Protocol::ToPrimitive,
+                            region: self.m.thrown,
                         },
                     );
                     let rb = self.m.reason("B3 transfer list");
@@ -1011,6 +1056,7 @@ impl<'a> Gen<'a> {
                         key: Key::Named(ea),
                         src: arr,
                         site,
+                        region: self.region(),
                     },
                 );
                 n
@@ -1108,6 +1154,7 @@ impl<'a> Gen<'a> {
                     key: Key::Named(a),
                     src,
                     site,
+                    region: self.region(),
                 },
             );
         }
@@ -1116,35 +1163,12 @@ impl<'a> Gen<'a> {
 }
 
 impl<'a> Gen<'a> {
-    /// W-HOST (LADDER18): what the runtime does with the host Worker `t`
-    /// (node `n`) made at this site (perry-stdlib worker_threads
-    /// worker_pump.rs `dispatch_worker_event_with_ports`, worker_threads.rs
-    /// `call_callback1` / `call_message_callback1` / `event_object` /
-    /// `worker_new_prepared`; HTML Workers, StructuredDeserialize).
-    ///
-    /// - A message crosses as a structured clone the runtime makes
-    ///   (thread/clone_write.rs, Message mode: a function is a
-    ///   DataCloneError, a class instance becomes a plain object): the
-    ///   clone tree `[[WorkerPayload]]` is fresh ordinary objects and
-    ///   arrays, Map, Set, Date, RegExp, Error, ArrayBuffer and typed
-    ///   arrays, each holding the others and any primitive; never a
-    ///   program object, function or program prototype. It is also the
-    ///   payload of the `error` (an Error) and `exit` (a Number) events.
-    /// - A web listener (`onmessage` / `onerror` / `onmessageerror`,
-    ///   `addEventListener`) gets an event of `[[WorkerEvent]]`: for a
-    ///   message a fresh MessageEvent (chain %MessageEvent.prototype% ->
-    ///   %Event.prototype% -> %Object.prototype%) whose `[[data]]` is the
-    ///   clone tree; for any other event a fresh plain record whose values
-    ///   are the Worker (`target`, `currentTarget`) and primitives.
-    /// - A property handler is called with `this` = the Worker and the
-    ///   event; its throw is reported by the host
-    ///   (`run_resource_scope_catching`): no program `catch` sees it.
-    /// - The construct queues `process.emit("worker", worker)`: [[Get]]
-    ///   of `emit` on `process`, called with the Worker.
-    ///
-    /// Listener registration and `postMessage` are the Worker methods of
-    /// `bobj_method` (builtins/collections.rs `worker_method`).
-    fn worker_host(&mut self, mi: u32, t: Tok, n: NodeId) {
+    /// W-HOST: the structured clone a message carries (thread/clone_write.rs,
+    /// Message mode; StructuredDeserialize): fresh ordinary objects and
+    /// arrays, Map, Set, Date, RegExp, Error, ArrayBuffer and typed arrays,
+    /// each holding the others and any primitive; never a program object,
+    /// function or program prototype. The tokens of the tree.
+    fn message_clone_tree(&mut self, mi: u32) -> Vec<Tok> {
         let (obj, _) = self.bobj(mi, "json");
         let arr = self.new_arr_template(mi, "json");
         let arr = self.m.tok(TokKind::Obj(arr, NO_CTX));
@@ -1168,32 +1192,134 @@ impl<'a> Gen<'a> {
                 self.m.add_tok(fa, x);
             }
         }
+        tree
+    }
+
+    /// W-HOST: a message's event: a MessageEvent (perry-runtime
+    /// event_target/message_event.rs `delivery`, `delivery_with_ports`),
+    /// [[Prototype]] %MessageEvent.prototype% -> %Event.prototype%, no own
+    /// property; its `data` getter returns its [[data]] slot, the clone
+    /// `tree`. Its `ports` stay the generic MessagePort path.
+    fn message_event(&mut self, mi: u32, tree: &[Tok]) -> Tok {
+        let (mev, _) = self.bobj(mi, "MessageEvent.prototype");
+        let da = crate::builtins::worker_slot_atom(&mut self.m, "data");
+        let data = self.m.field_r(mev, da);
+        self.m.add_prim(data, prim::ALL);
+        for &x in tree {
+            self.m.add_tok(data, x);
+        }
+        mev
+    }
+
+    /// RTREAD14 (owner 2026-11-23 Phase B, 2026-11-24 RUNTIME_GLOBAL_READS):
+    /// what the runtime does with a value it reads from the global object by
+    /// name. Every such read is the Worker global's handler
+    /// `%WorkerGlobal%.<name>` (perry-stdlib worker_threads/worker_surface.rs
+    /// `web_worker_global_handler`), and its one consumer
+    /// (channel_pump.rs, the parent port's message) calls a callable value
+    /// with `this` = the global object and one argument, the MessageEvent
+    /// (`message_event_with_ports`) of the structured clone the parent
+    /// posted; the host reports its throw. A value that is not callable is
+    /// never touched (`callback_bits_from_value`). So the store under such a
+    /// name is the program's field and this call its whole run-time use: no
+    /// escape. One event node per program, one call per name, on the name's
+    /// global field and every any-key global field that can spell it
+    /// (`builtins::runtime_global_call`). The event and its clone are born
+    /// when a value first reaches such a field (`runtime_global_event`), so
+    /// a program that stores no handler births none of their families.
+    pub(crate) fn runtime_global_handlers(&mut self) {
+        let names = perry_realm_table::RUNTIME_GLOBAL_READS;
+        if self.m.unit_mode || self.modules.is_empty() || names.is_empty() {
+            return;
+        }
+        let ev = self.m.node_l("runtime-message-event");
+        self.m.runtime_event = Some(ev);
+        let g = self.m.tok(TokKind::Builtin(BuiltinNs::GlobalThis));
+        for &name in names {
+            if crate::builtins::members::realm_entry(&format!(
+                "{}{name}",
+                crate::builtins::WORKER_GLOBAL_PREFIX
+            ))
+            .is_none()
+            {
+                unreachable!(
+                    "REALMVAL: the runtime reads global {name} by name, but no \
+                     %WorkerGlobal%.{name} handler declares what it does with it"
+                );
+            }
+            let gn = self.tok_node(g);
+            let (id, _) = self.new_call(ThisArg::Node(gn), vec![ev], vec![]);
+            self.m.calls[id as usize].region = self.m.host_report;
+            crate::builtins::runtime_global_call(&mut self.m, name, id);
+        }
+    }
+
+    /// W-HOST (LADDER18): what the runtime does with the host Worker `t`
+    /// (node `n`) made at this site (perry-stdlib worker_threads
+    /// worker_pump.rs `dispatch_worker_event_with_ports`, worker_threads.rs
+    /// `call_callback1` / `call_message_callback1` / `event_object` /
+    /// `worker_new_prepared`; HTML Workers, StructuredDeserialize).
+    ///
+    /// - A message crosses as a structured clone the runtime makes
+    ///   (thread/clone_write.rs, Message mode: a function is a
+    ///   DataCloneError, a class instance becomes a plain object): the
+    ///   clone tree `[[WorkerPayload]]` is fresh ordinary objects and
+    ///   arrays, Map, Set, Date, RegExp, Error, ArrayBuffer and typed
+    ///   arrays, each holding the others and any primitive; never a
+    ///   program object, function or program prototype. It is also the
+    ///   payload of the `error` (an Error) and `exit` (a Number) events.
+    /// - A web listener (`onmessage` / `onerror` / `onmessageerror`,
+    ///   `addEventListener`) gets an event of `[[WorkerEvent]]`: for a
+    ///   message a fresh MessageEvent (chain %MessageEvent.prototype% ->
+    ///   %Event.prototype% -> %Object.prototype%) whose `[[data]]` is the
+    ///   clone tree; for any other event a fresh plain record (HOSTEV) of
+    ///   own `type`, `target` and `currentTarget` (the Worker),
+    ///   `defaultPrevented` and `constructor` (a plain `{ name: "Event" }`).
+    /// - A property handler is called with `this` = the Worker and the
+    ///   event; its throw is reported by the host
+    ///   (`run_resource_scope_catching`): no program `catch` sees it.
+    /// - The construct queues `process.emit("worker", worker)`: [[Get]]
+    ///   of `emit` on `process`, called with the Worker.
+    ///
+    /// Listener registration and `postMessage` are the Worker methods of
+    /// `bobj_method` (builtins/collections/builtin_objects.rs `worker_method`).
+    fn worker_host(&mut self, mi: u32, t: Tok, n: NodeId) {
+        let tree = self.message_clone_tree(mi);
         let pa = crate::builtins::worker_slot_atom(&mut self.m, "WorkerPayload");
         let payload = self.m.field_r(t, pa);
         self.m.add_prim(payload, prim::ALL);
         for &x in &tree {
             self.m.add_tok(payload, x);
         }
-        // A message's event: a MessageEvent (message_event.rs `delivery`),
-        // [[Prototype]] %MessageEvent.prototype% -> %Event.prototype%, no
-        // own property; its `data` getter returns its [[data]] slot, the
-        // clone tree. Its `ports` stay the generic MessagePort path.
-        let (mev, _) = self.bobj(mi, "MessageEvent.prototype");
-        let da = crate::builtins::worker_slot_atom(&mut self.m, "data");
-        let data = self.m.field_r(mev, da);
-        self.m.add_prim(data, prim::ALL);
-        for &x in &tree {
-            self.m.add_tok(data, x);
-        }
-        // Any other event (`error`, `messageerror`): the plain object of
-        // worker_threads.rs `event_object` (own type, target,
-        // currentTarget, defaultPrevented, constructor; Object.prototype).
+        let mev = self.message_event(mi, &tree);
+        // HOSTEV: any other event (`error`, `messageerror`, `exit`) is the
+        // plain object of perry-stdlib worker_threads.rs `event_object`
+        // (Object.prototype): exactly the own data fields `type` (the event
+        // name), `target` and `currentTarget` (the Worker),
+        // `defaultPrevented` (false) and `constructor`, a fresh plain object
+        // whose one own field `name` is "Event". No clone value reaches it
+        // (worker_pump.rs hands `data` to the "message" event only), so a
+        // read of any other key (`e.data`) is the Object.prototype chain.
         let (ev, _) = self.bobj(mi, "hostrecord");
-        let efa = self.m.field_any(ev);
-        self.m.add_prim(efa, prim::ALL);
-        self.m.add_tok(efa, t);
-        for &x in &tree {
-            self.m.add_tok(efa, x);
+        let (ctor, _) = self.bobj(mi, "hostrecord");
+        let na = self.m.atom("name");
+        let name = self.m.field(ctor, na);
+        self.m.add_prim(name, prim::STR);
+        for (k, p, v) in [
+            ("type", prim::STR, None),
+            ("target", 0, Some(t)),
+            ("currentTarget", 0, Some(t)),
+            ("defaultPrevented", prim::FALSE, None),
+            ("constructor", 0, Some(ctor)),
+        ] {
+            let a = self.m.atom(k);
+            let f = self.m.field(ev, a);
+            if p != 0 {
+                self.m.add_prim(f, p);
+            }
+            if let Some(v) = v {
+                self.m.add_tok(f, v);
+            }
         }
         let ea = crate::builtins::worker_slot_atom(&mut self.m, "WorkerEvent");
         let evn = self.m.field_r(t, ea);
@@ -1219,5 +1345,26 @@ impl<'a> Gen<'a> {
         self.m.calls[emit as usize].region = host;
         self.m.calls[tick as usize].region = host;
         crate::builtins::process_worker_event(&mut self.m, n, emit, tick);
+    }
+}
+
+/// JSON-RT: the value and the other operands of a `JSON.stringify` text
+/// with no replacer function (absent, `null` or `undefined`: 25.5.2.1
+/// step 4 then keeps every key); `None` for a text of any other origin.
+fn json_rt_operands(text: &Expr) -> Option<(&Expr, Vec<&Expr>)> {
+    let nullish = |r: &Expr| matches!(r, Expr::Null | Expr::Undefined);
+    match text {
+        Expr::JsonStringify(x) => Some((x, vec![])),
+        Expr::JsonStringifyPretty {
+            value,
+            replacer,
+            space,
+        } if replacer.as_deref().is_none_or(nullish) => {
+            let mut rest: Vec<&Expr> = replacer.as_deref().into_iter().collect();
+            rest.push(space);
+            Some((value, rest))
+        }
+        Expr::JsonStringifyFull(x, r, s) if nullish(r) => Some((x, vec![&**r, &**s])),
+        _ => None,
     }
 }

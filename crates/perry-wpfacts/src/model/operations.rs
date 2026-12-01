@@ -36,6 +36,68 @@ impl Model {
         true
     }
 
+    /// `tmpl_may_be_array` with each `extends` value read as the solve has
+    /// it now: a value that holds only program classes is an Array exotic
+    /// object's parent only if one of those classes may be (a class a
+    /// mixin function returns is not); any other token (`Array`, another
+    /// builtin, ⊤) may be. A primitive parent other than null throws at
+    /// class definition (no instance); null is no Array. The answer only
+    /// grows with the solve, so a write it holds back now is asked again
+    /// when the solve is done (`array_member_unsure`).
+    pub fn tmpl_may_be_array_now(&self, tm: TmplId) -> bool {
+        let mut stack = vec![tm];
+        let mut seen = crate::pts::FxHashSet::default();
+        while let Some(mut tm) = stack.pop() {
+            while seen.insert(tm) {
+                let tpl = &self.tmpls[tm as usize];
+                match &tpl.kind {
+                    TmplKind::Arr { .. } => return true,
+                    TmplKind::Class { .. } => {}
+                    _ => break,
+                }
+                if let Some((pv, _)) = tpl.parent_value {
+                    for t in self.nodes[pv as usize].pts.to_sorted() {
+                        match self.toks[t as usize] {
+                            TokKind::ClassObj(p) => stack.push(p),
+                            _ => return true,
+                        }
+                    }
+                    break;
+                }
+                if let Some((_, n)) = &tpl.native_parent {
+                    if n == "Array" {
+                        return true;
+                    }
+                    break;
+                }
+                match tpl.parent {
+                    Some(p) => tm = p,
+                    None => break,
+                }
+            }
+        }
+        false
+    }
+
+    /// `tok_on_array_chain` by `tmpl_may_be_array_now`.
+    fn tok_on_array_chain_now(&self, t: Tok) -> bool {
+        match self.toks[t as usize] {
+            TokKind::Top => true,
+            TokKind::Obj(tm, _) | TokKind::Proto(tm) => self.tmpl_may_be_array_now(tm),
+            _ => false,
+        }
+    }
+
+    /// Can the key of computed store `s` name `@@iterator` or `__proto__`
+    /// (a string, a symbol or an object; a number names an element)?
+    fn keyed_store_may_name_member(&self, s: SiteId) -> bool {
+        let Some(k) = self.stores[s as usize].key_value else {
+            return true;
+        };
+        let n = &self.nodes[k as usize];
+        n.dropped || !n.pts.is_empty() || n.prim & (prim::STR | prim::SYMBOL) != 0
+    }
+
     /// Record a write under `key` (`None`: a definition or prototype change
     /// whose key the model does not keep) onto `t` that may change which
     /// `@@iterator` an array finds ([`Model::array_member_write`]). The
@@ -49,6 +111,32 @@ impl Model {
         what: &str,
     ) {
         if self.array_member_write.is_some() || t == TOP || !self.tok_on_array_chain(t) {
+            return;
+        }
+        // On a class whose `extends` value holds no Array parent yet: asked
+        // again when the solve is done (`array_member_unsure`).
+        if !self.tok_on_array_chain_now(t) {
+            let site = match key {
+                Some(Key::Any(_)) => site,
+                _ => None,
+            };
+            let hit = match key {
+                None | Some(Key::Any(_)) => true,
+                Some(Key::Named(a)) => matches!(
+                    self.atoms[a as usize].as_str(),
+                    crate::builtins::WK_ITERATOR | "__proto__" | crate::STAR_KEY
+                ),
+            };
+            if hit
+                && !self
+                    .array_member_unsure
+                    .iter()
+                    .any(|&(x, s, _)| x == t && s == site)
+            {
+                let on = self.tok_name(t);
+                let r = self.reason(&format!("{what} on {on}"));
+                self.array_member_unsure.push((t, site, r));
+            }
             return;
         }
         let hits = match key {
@@ -75,16 +163,14 @@ impl Model {
         }
     }
 
-    /// #13645: the program facts array iteration rests on, each `None` when
-    /// compiled code never breaks it. `.0`: an array's `@@iterator` may not
-    /// be the builtin (a write under `Symbol.iterator`, `__proto__` or any
-    /// key on a builtin prototype or ⊤, [`Model::array_member_write`], or an
-    /// Array subclass that defines a computed or `@@iterator` member).
-    /// `.1`: `%ArrayIteratorPrototype%` or a prototype on its chain may gain
-    /// or change `next` or `return` (a write under one of them or under any
-    /// key, or a prototype change, on a builtin prototype (they collapse
-    /// into `ObjectProto`) or ⊤).
-    pub fn array_iteration_writes(&self) -> (Option<String>, Option<String>) {
+    /// The writes onto the builtin prototypes or ⊤ among
+    /// [`Model::array_iteration_writes`] (reason ids): `.0` one that may
+    /// change `%Array.prototype%[@@iterator]` (under `Symbol.iterator`,
+    /// `__proto__` or any key), `.1` one that may change `next` or `return`
+    /// on `%ArrayIteratorPrototype%`'s chain. Of all writes, only these
+    /// reach the `@@iterator` an Array born with `%Array.prototype%`
+    /// inherits (rule RP2, `Model::record_entry_holds`).
+    pub(crate) fn array_proto_iteration_writes(&self) -> (Option<u32>, Option<u32>) {
         let objproto = self.tok_index.get(&TokKind::ObjectProto).copied();
         let mut member: Option<u32> = None;
         let mut close: Option<u32> = None;
@@ -106,17 +192,33 @@ impl Model {
                 first(&mut member, r);
             }
         }
-        let keyed = self.array_keyed_stores.iter().find_map(|&(s, r)| {
-            let Some(k) = self.stores[s as usize].key_value else {
-                return Some(r);
-            };
-            let n = &self.nodes[k as usize];
-            (n.dropped || !n.pts.is_empty() || n.prim & (prim::STR | prim::SYMBOL) != 0)
-                .then_some(r)
+        (member, close)
+    }
+
+    /// #13645: the program facts array iteration rests on, each `None` when
+    /// compiled code never breaks it. `.0`: an array's `@@iterator` may not
+    /// be the builtin (a write under `Symbol.iterator`, `__proto__` or any
+    /// key on a builtin prototype or ⊤, [`Model::array_member_write`], or an
+    /// Array subclass that defines a computed or `@@iterator` member).
+    /// `.1`: `%ArrayIteratorPrototype%` or a prototype on its chain may gain
+    /// or change `next` or `return` (a write under one of them or under any
+    /// key, or a prototype change, on a builtin prototype (they collapse
+    /// into `ObjectProto`) or ⊤).
+    pub fn array_iteration_writes(&self) -> (Option<String>, Option<String>) {
+        let (member, close) = self.array_proto_iteration_writes();
+        let keyed = self
+            .array_keyed_stores
+            .iter()
+            .find_map(|&(s, r)| self.keyed_store_may_name_member(s).then_some(r));
+        let unsure = self.array_member_unsure.iter().find_map(|&(t, s, r)| {
+            (self.tok_on_array_chain_now(t)
+                && s.is_none_or(|s| self.keyed_store_may_name_member(s)))
+            .then_some(r)
         });
         let mut member = member
             .or(self.array_member_write)
             .or(keyed)
+            .or(unsure)
             .map(|r| self.reasons[r as usize].clone());
         if member.is_none() {
             let wk = self.atom_index.get(crate::builtins::WK_ITERATOR).copied();
@@ -128,7 +230,7 @@ impl Model {
                             || wk.is_some_and(|a| {
                                 tpl.proto_members.contains(&a) || tpl.accessor_keys.contains(&a)
                             }))
-                        && self.tmpl_may_be_array(tm)
+                        && self.tmpl_may_be_array_now(tm)
                 })
                 .map(|tm| {
                     format!(
@@ -145,6 +247,16 @@ impl Model {
     /// ([`Model::fnproto_write`], [`Model::fnproto_borrow_write`]). `key` `None`: an operation whose key the
     /// model does not keep (a definition, a deletion).
     pub fn note_fnproto_write(&mut self, t: Tok, key: Option<Key>, what: &str) {
+        // P-N1: whole program, ⊤ is never `%Object.prototype%`, unless
+        // interpreted code may have handed it (`top_may_be_intrinsic`).
+        if t == TOP && !self.top_may_be_intrinsic() {
+            if self.interp_linked {
+                let what = what.to_string();
+                self.top_writes_before_interp
+                    .push(crate::model::TopWrite::FnProto { key, what });
+            }
+            return;
+        }
         if !(t == TOP || matches!(self.toks[t as usize], TokKind::ObjectProto)) {
             return;
         }
@@ -224,6 +336,7 @@ impl Model {
         }
         let a = self.atoms.len() as Atom;
         self.atoms.push(s.to_string());
+        self.note_atom_numeric();
         self.atom_index.insert(s.to_string(), a);
         a
     }
@@ -239,8 +352,25 @@ impl Model {
         }
         let a = self.atoms.len() as Atom;
         self.atoms.push(storage.to_string());
+        self.note_atom_numeric();
         self.private_atoms.insert(storage.to_string(), a);
         a
+    }
+
+    /// [`Model::atom_numeric`] up to the last atom.
+    fn note_atom_numeric(&mut self) {
+        while self.atom_numeric.len() < self.atoms.len() {
+            let n = crate::solve::numeric_key(&self.atoms[self.atom_numeric.len()]);
+            self.atom_numeric.push(n);
+        }
+    }
+
+    /// Is atom `a` a numeric key ([`crate::solve::numeric_key`])?
+    pub fn numeric_atom(&self, a: Atom) -> bool {
+        self.atom_numeric
+            .get(a as usize)
+            .copied()
+            .unwrap_or_else(|| crate::solve::numeric_key(&self.atoms[a as usize]))
     }
 
     /// `a` is a class private field's key (`private_atom`).
@@ -258,6 +388,109 @@ impl Model {
             l.push_str(&line());
             r.push(l);
         }
+    }
+
+    /// Code the analysis does not see may run beside the program: per unit
+    /// (the other units), an unseen module, or the linked interpreter. All
+    /// three are known before the solve. Only then may a value the analysis
+    /// does not model be a built-in prototype, a built-in constructor or the
+    /// global object (premise P-N1, owner 2026-11-23: whole program, the
+    /// program reaches an intrinsic only by its name, by a declared builtin
+    /// result or by modeled reflection).
+    pub(crate) fn foreign_code(&self) -> bool {
+        self.unit_mode || self.unseen_module_runs
+    }
+
+    /// May a PROGRAM write onto ⊤ (a store, a definition, a copy, a delete
+    /// the program makes) reach an intrinsic? Beside foreign code, once
+    /// interpreted code may run (`interp_reachable`): it may hand the program an
+    /// intrinsic (`(0, eval)("Array.prototype")` returns `%Array.prototype%`),
+    /// and what the program then stores onto it is a program store, which
+    /// stays exact (owner 2026-11-29: the rule covers what interpreted code
+    /// writes, never what the program writes). An interpreter that is linked
+    /// but never runs hands nothing. Only the program's own write sites ask
+    /// this; what interpreted code itself may write (`builtin_fields_sink`,
+    /// escapes) asks `foreign_code`. A write noted while the interpreter is
+    /// linked and cannot run yet waits in `top_writes_before_interp`
+    /// (`interpreted_code_runs` and the first `note_top_call` note it
+    /// again), so the solve's order does not decide it.
+    pub(crate) fn top_may_be_intrinsic(&self) -> bool {
+        self.foreign_code() || self.interp_reachable()
+    }
+
+    /// Interpreted code may run: the interpreter is linked and a site may
+    /// start it, the facts report's condition (`interp_runs`, a reached
+    /// eval-like site in `dyn_eval`, or a call of an unknown function value,
+    /// which may be the Function constructor).
+    pub(crate) fn interp_reachable(&self) -> bool {
+        self.interp_linked && (self.interp_runs || self.dyn_eval.is_some() || self.top_calls > 0)
+    }
+
+    /// A call or `new` of ⊤ (`top_calls`). The first one may start a linked
+    /// interpreter (`interp_reachable`): the program writes onto ⊤ that
+    /// waited for it are noted again.
+    pub(crate) fn note_top_call(&mut self) {
+        self.top_calls += 1;
+        if self.top_calls == 1 {
+            crate::builtins::note_top_writes_before_interp(self);
+        }
+    }
+
+    /// INTERP PREMISE (owner 2026-11-29): may code the analysis does not see
+    /// write a member of a builtin prototype, a namespace or a builtin
+    /// function value? Interpreted code (DEC 150) holds the realm but writes
+    /// no such member, ECMAScript intrinsic or host API alike; the runtime's
+    /// natives write none (closed world, owner 2026-11-14 and 2026-11-19).
+    /// Only another unit's code or an unseen module may, with the realm held.
+    /// Program stores stay exact (PSTORE, `native_written`).
+    pub(crate) fn unseen_builtin_writer(&self) -> bool {
+        self.realm_held && (self.unit_mode || self.unseen_module_runs)
+    }
+
+    /// Code other than the program and the runtime may name the realm: per
+    /// unit, beside an unseen module, or once interpreted code runs. Only
+    /// then does unknown code hold the realm (`hold_realm`). Whole program
+    /// under the closed world (owner 2026-11-14) and R-GLOBAL (2026-11-18),
+    /// unknown code is the runtime, which names intrinsics only through its
+    /// declared reads: a call or `new` of an unknown value holds nothing.
+    pub(crate) fn realm_nameable(&self) -> bool {
+        self.unit_mode || self.unseen_module_runs || self.interp_runs
+    }
+
+    /// An escape reason a builtin contract states: the builtin that holds
+    /// the value acts on it only as its declaration says (owner premise
+    /// Phase B, 2026-11-23), and the solve models those acts. Every other
+    /// escape hands the value to code the analysis does not model (a ⊤ or
+    /// opaque callee, an unknown setter or getter, `instanceof` with an
+    /// unknown right-hand side, a Proxy handler, code no declaration
+    /// describes, ...): what it is handed may be written under any key.
+    pub fn contract_reason(&mut self, s: &str) -> u32 {
+        let r = self.reason(s);
+        self.contract_reasons.insert(r);
+        r
+    }
+
+    /// Does an escape with `reason` hand the value to code that may write
+    /// it beyond a contract? Every escape whose reason no builtin contract
+    /// states (`contract_reason`) does, and every escape beside foreign code.
+    pub(crate) fn writes_any(&self, reason: u32) -> bool {
+        self.foreign_code() || !self.contract_reasons.contains(&reason)
+    }
+
+    /// `t` escaped to code that may write it under any key.
+    #[inline]
+    pub fn is_escaped_writer(&self, t: Tok) -> bool {
+        self.esc_writer_bits
+            .get((t >> 6) as usize)
+            .is_some_and(|w| w & (1 << (t & 63)) != 0)
+    }
+
+    /// Why `t` is held by code that may write it under any key
+    /// (`is_escaped_writer`), if it is. A value handed only by a builtin
+    /// contract has none: that code writes it only as the contract states
+    /// (Phase B, owner 2026-11-23), and the solve models those writes.
+    pub fn writer_escape_why(&self, t: Tok) -> Option<String> {
+        self.esc_writer_why.get(&t).map(|&r| self.reasons[r as usize].clone())
     }
 
     pub fn reason(&mut self, s: &str) -> u32 {
@@ -312,12 +545,14 @@ impl Model {
         v
     }
 
+    #[track_caller]
     pub fn node(&mut self, name: impl FnOnce() -> String) -> NodeId {
         self.node_named("other", name)
     }
 
     /// A node with a static label (diagnostics: the biggest points-to sets
     /// are reported by label).
+    #[track_caller]
     pub fn node_named(&mut self, label: &'static str, name: impl FnOnce() -> String) -> NodeId {
         let id = self.nodes.len() as NodeId;
         if self.max_nodes != 0 && self.nodes.len() > self.max_nodes {
@@ -331,6 +566,27 @@ impl Model {
         }
         self.node_fn.push(NO_FN);
         self.labels.push(label);
+        if let Some(s) = self.stop_top.as_mut() {
+            // The program position of the expression the node stands for:
+            // generation's, else that of the expression that attached the
+            // rule being applied (`StopTop::cur_pos`).
+            let p = s.cur_pos();
+            s.node_pos.resize(id as usize + 1, crate::topstop::NOPOS);
+            s.node_pos[id as usize] = p;
+            let at = std::panic::Location::caller();
+            // Made outside a program expression: the node whose rule runs
+            // (else the escape's node, else the sender) made it.
+            let from = match (s.rule, s.esc.last()) {
+                (Some((rn, c)), _) => (rn, Some(c)),
+                (None, Some(&(_, _, sink))) if sink != NO_NODE => (sink, None),
+                _ => (self.cur_src, None),
+            };
+            s.node_from.resize(id as usize + 1, (NO_NODE, None));
+            if s.gen_pos == crate::topstop::NOPOS {
+                s.node_from[id as usize] = from;
+                s.node_at.insert(id, at);
+            }
+        }
         if self.relations.is_some() {
             self.node_names.push(name());
         }
@@ -339,9 +595,87 @@ impl Model {
 
     /// `n` belongs to the body generation is walking.
     pub fn own(&mut self, n: NodeId) {
-        self.node_fn[n as usize] = self.cur_fn;
+        self.set_owner(n, self.cur_fn);
     }
 
+    /// `n` belongs to the body of `f` (`Model::node_fn`); in inert mode a
+    /// function not yet active lists it for its activation (`Act::fn_nodes`).
+    pub fn set_owner(&mut self, n: NodeId, f: FnIdx) {
+        self.node_fn[n as usize] = f;
+        if f == NO_FN {
+            return;
+        }
+        if let Some(a) = self.act.as_mut().filter(|a| a.inert) {
+            let i = f as usize;
+            if a.state.get(i).copied() != Some(crate::model::FN_ACTIVE) {
+                if a.fn_nodes.len() <= i {
+                    a.fn_nodes.resize_with(i + 1, Vec::new);
+                }
+                a.fn_nodes[i].push(n);
+            }
+        }
+    }
+
+    /// D2: the body of `f` is inert (generated, not active).
+    #[inline]
+    pub fn fn_inert(&self, f: FnIdx) -> bool {
+        match &self.act {
+            Some(a) if a.inert => a.state.get(f as usize) == Some(&crate::model::FN_INERT),
+            _ => false,
+        }
+    }
+
+    /// D2: `n` belongs to an inert body: it delivers nothing yet.
+    #[inline]
+    pub fn inert_node(&self, n: NodeId) -> bool {
+        match &self.act {
+            Some(a) if a.inert => {
+                let f = self.node_fn[n as usize];
+                f != NO_FN && a.state.get(f as usize) == Some(&crate::model::FN_INERT)
+            }
+            _ => false,
+        }
+    }
+
+    /// D2: generation attaches a rule of an inert body to `holder`, a node
+    /// that body does not own: it is set aside (`Act::foreign`).
+    #[inline]
+    pub fn foreign_rule(&self, holder: NodeId) -> bool {
+        let f = self.cur_fn;
+        f != NO_FN
+            && !self.sum.ready
+            && self.node_fn[holder as usize] != f
+            && self.fn_inert(f)
+    }
+
+    /// D2: generation is in the inert body `f` (before the summaries are
+    /// built): its side effects wait for its activation.
+    #[inline]
+    pub fn gen_inert(&self, f: FnIdx) -> bool {
+        f != NO_FN && !self.sum.ready && self.fn_inert(f)
+    }
+
+    /// D2: the side effect `e` of generating the body of `f`: applied now,
+    /// or, in an inert body, when it activates (`Act::foreign`).
+    pub fn effect_in(&mut self, f: FnIdx, e: crate::model::Effect) {
+        if self.gen_inert(f) {
+            let a = self.act.as_mut().unwrap();
+            a.foreign
+                .entry(f)
+                .or_default()
+                .push(crate::model::Foreign::Effect(e));
+        } else {
+            self.apply_effect(e);
+        }
+    }
+
+    pub(crate) fn apply_effect(&mut self, e: crate::model::Effect) {
+        match e {
+            crate::model::Effect::Activate(g, path) => self.activate(g, path),
+        }
+    }
+
+    #[track_caller]
     pub fn node_l(&mut self, label: &'static str) -> NodeId {
         self.node_named(label, || label.to_string())
     }
@@ -418,6 +752,9 @@ impl Model {
             }
         }
         for &(_, a, _) in &self.native_missing {
+            r.keys.insert(self.atoms[a as usize].clone());
+        }
+        for &(a, _) in self.native_parked.keys() {
             r.keys.insert(self.atoms[a as usize].clone());
         }
         r
@@ -721,8 +1058,29 @@ impl Model {
         }
         let k = self.act_key(f);
         let a = self.act.as_mut().unwrap();
+        if a.inert {
+            let i = f as usize;
+            if a.state.len() <= i {
+                a.state.resize(i + 1, crate::model::FN_LIVE);
+            }
+            match a.state[i] {
+                // Its nodes and set-aside rules are re-delivered by the
+                // solve's fill step.
+                crate::model::FN_INERT => a.woken.push(f),
+                // Never inert: its nodes delivered all along.
+                crate::model::FN_LIVE => {
+                    if let Some(v) = a.fn_nodes.get_mut(i) {
+                        *v = Vec::new();
+                    }
+                }
+                _ => {}
+            }
+            a.state[i] = crate::model::FN_ACTIVE;
+        }
         if a.on.insert(k) {
-            a.queue.push(f);
+            if !a.inert {
+                a.queue.push(f);
+            }
             if let Some(pat) = why_act() {
                 let name = &self.funcs[f as usize].name;
                 if name.contains(pat.as_str()) {
@@ -735,7 +1093,9 @@ impl Model {
     /// DECISIONS 225: generation walks the body of `f` (noted once the
     /// activation set is final).
     pub fn note_walked(&mut self, f: FnIdx) {
-        if self.act.as_ref().is_some_and(|a| a.fixed) {
+        if let Some(a) = self.act.as_mut().filter(|a| a.inert) {
+            a.walked_fns.push(f);
+        } else if self.act.as_ref().is_some_and(|a| a.fixed) {
             let k = self.act_key(f);
             self.act.as_mut().unwrap().walked.insert(k);
         }
@@ -745,6 +1105,7 @@ impl Model {
     pub fn body_active(&self, f: FnIdx) -> bool {
         match &self.act {
             None => true,
+            Some(a) if a.inert => a.state.get(f as usize) != Some(&crate::model::FN_INERT),
             Some(a) => {
                 let k = self.act_key(f);
                 a.on.contains(&k) || (a.fixed && !a.seen.is_empty() && !a.seen.contains(&k))
@@ -805,6 +1166,9 @@ impl Model {
             while let Some((x, b)) = st.pop() {
                 // Each marker the walk visits is solve work (113-CWL3).
                 self.charge_work(1);
+                if self.past_work_bound() {
+                    return;
+                }
                 if !self.is_arg_marker(x) {
                     self.mark_use(x, b);
                     continue;
@@ -869,9 +1233,12 @@ impl Model {
             self.note_inst(t, false);
         }
         if new & MARK_ESCAPE != 0 && !described {
-            self.set_marker_top(t);
+            self.set_marker_top(t, "a marker of another unit's value escapes (its use MARK_ESCAPE, no described contract): it reads as ⊤ from now on (DECISIONS 42)");
             if let Some(&r) = self.marker_reach.get(&t) {
-                self.set_marker_top(r);
+                self.set_marker_top(
+                    r,
+                    "the reach marker of an escaped argument marker reads as ⊤ (DECISIONS 42)",
+                );
             }
             // What it reaches under a key is what unknown code stored
             // there: no ⊤ beside the marker says so (DECISIONS 119). So is
@@ -888,7 +1255,7 @@ impl Model {
                     .filter(|&r| !self.marker_is_top(r))
                     .collect();
                 for r in rs {
-                    self.set_marker_top(r);
+                    self.set_marker_top(r, "a keyed reach / path step below an escaped marker reads as ⊤ (DECISIONS 119, 158)");
                     stack.push(r);
                 }
             }
@@ -938,7 +1305,10 @@ impl Model {
         self.keyed_reach.entry(t).or_default().push((a, r));
         // An escaped marker's keyed reach reads as ⊤ too (DECISIONS 119).
         if self.marker_is_top(t) {
-            self.set_marker_top(r);
+            self.set_marker_top(
+                r,
+                "a new keyed reach of a marker that reads as ⊤ reads as ⊤ (DECISIONS 119)",
+            );
         }
         match self.param_marker.get(&t).copied() {
             Some(fi) => {
@@ -1041,7 +1411,10 @@ impl Model {
                 self.path_parent.insert(s, (t, k));
                 self.path_steps.entry(t).or_default().push(s);
                 if self.marker_is_top(t) {
-                    self.set_marker_top(s);
+                    self.set_marker_top(
+                        s,
+                        "a new path step of a marker that reads as ⊤ reads as ⊤ (DECISIONS 158)",
+                    );
                 }
                 s
             }
@@ -1063,6 +1436,9 @@ impl Model {
         while let Some((x, b)) = st.pop() {
             // Each marker the walk visits is solve work (113-CWL3).
             self.charge_work(1);
+            if self.past_work_bound() {
+                return;
+            }
             if self.reach_marker.contains(&x) {
                 self.mark_use(x, b);
                 continue;
@@ -1204,12 +1580,17 @@ impl Model {
         }
     }
 
-    pub(crate) fn set_marker_top(&mut self, t: Tok) {
+    #[track_caller]
+    pub(crate) fn set_marker_top(&mut self, t: Tok, why: &str) {
         let w = (t >> 6) as usize;
         if self.marker_top.len() <= w {
             self.marker_top.resize(w + 1, 0);
         }
+        let fresh = self.marker_top[w] & (1 << (t & 63)) == 0;
         self.marker_top[w] |= 1 << (t & 63);
+        if fresh && self.stop_top.is_some() {
+            self.top_marker_created(t, why, std::panic::Location::caller());
+        }
     }
 
     /// A marker that reads as ⊤ (DECISIONS 42).

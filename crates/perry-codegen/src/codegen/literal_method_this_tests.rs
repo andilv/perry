@@ -21,6 +21,7 @@ const RECV: u32 = 50;
 fn anon_shape(id: u32, name: &str, ctor_id: u32, param_base: u32) -> Class {
     let field_names = ["a", "m"];
     let field = |name: &str| ClassField {
+        byte_offset: 0,
         origin: perry_hir::ClassFieldOrigin::Definition,
         name: name.to_string(),
         key_expr: None,
@@ -34,6 +35,7 @@ fn anon_shape(id: u32, name: &str, ctor_id: u32, param_base: u32) -> Class {
         .iter()
         .enumerate()
         .map(|(i, name)| Param {
+            byte_offset: 0,
             id: param_base + i as u32,
             name: (*name).to_string(),
             ty: Type::Any,
@@ -66,6 +68,7 @@ fn anon_shape(id: u32, name: &str, ctor_id: u32, param_base: u32) -> Class {
         heritage_lexically_shadowed: false,
         fields: field_names.iter().map(|name| field(name)).collect(),
         constructor: Some(Function {
+            byte_offset: 0,
             id: ctor_id,
             name: "constructor".to_string(),
             type_params: Vec::new(),
@@ -80,6 +83,7 @@ fn anon_shape(id: u32, name: &str, ctor_id: u32, param_base: u32) -> Class {
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         }),
         methods: Vec::new(),
         getters: Vec::new(),
@@ -113,6 +117,8 @@ fn this_a() -> Expr {
 /// closure clones, so the public symbol is the ordinary body.
 fn method(func_id: u32, is_arrow: bool, is_strict: bool) -> Expr {
     Expr::Closure {
+        type_params: Vec::new(),
+        byte_offset: 0,
         func_id,
         params: Vec::new(),
         return_type: Type::Any,
@@ -124,16 +130,21 @@ fn method(func_id: u32, is_arrow: bool, is_strict: bool) -> Expr {
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(Expr::Binary {
-                op: BinaryOp::Add,
-                left: Box::new(this_a()),
-                right: Box::new(this_a()),
-            })),
+            Stmt::Return(
+                Some(Expr::Binary {
+                    byte_offset: 0,
+                    op: BinaryOp::Add,
+                    left: Box::new(this_a()),
+                    right: Box::new(this_a()),
+                }),
+                0,
+            ),
         ],
         captures: Vec::new(),
         mutable_captures: Vec::new(),
         captures_this: false,
         captures_new_target: false,
+        construct_only: false,
         enclosing_class: None,
         is_arrow,
         is_async: false,
@@ -147,6 +158,7 @@ fn literal_module(closure: Expr) -> Module {
     let mut hir = Module::new("literal_method_this_test");
     hir.classes.push(anon_shape(1, SHAPE, 90, 60));
     hir.init.push(Stmt::Let {
+        byte_offset: 0,
         id: RECV,
         name: "o".to_string(),
         ty: Type::Any,
@@ -252,6 +264,20 @@ fn literal_method_reads_its_receiver_once_at_entry_into_a_rooted_slot() {
 }
 
 #[test]
+fn sloppy_prologue_sends_a_symbol_receiver_to_the_coercion() {
+    // A Symbol is POINTER_TAG'd like an object, so the object edge itself
+    // must tell them apart by the payload's first word.
+    let ir = compile_ir(&literal_module(method(METHOD, false, false)));
+    let body = closure_body(&ir, METHOD);
+    let magic = format!(", {}", crate::runtime_abi::SYMBOL_HEADER_MAGIC as i32);
+    assert!(
+        body.lines()
+            .any(|l| l.contains("icmp eq i32 ") && l.trim_end().ends_with(&magic)),
+        "{body}"
+    );
+}
+
+#[test]
 fn strict_literal_method_binds_the_raw_receiver() {
     let ir = compile_ir(&literal_module(method(METHOD, false, true)));
     let body = closure_body(&ir, METHOD);
@@ -293,6 +319,7 @@ fn home_classes_name_only_unambiguous_dynamic_this_methods() {
     hir.init
         .push(new_shape(OTHER_SHAPE, method(9, false, false)));
     hir.functions.push(Function {
+        byte_offset: 0,
         id: 30,
         name: "make".to_string(),
         type_params: Vec::new(),
@@ -307,6 +334,7 @@ fn home_classes_name_only_unambiguous_dynamic_this_methods() {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
 
     let homes = crate::collectors::literal_method_home_classes(&hir);

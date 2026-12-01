@@ -69,6 +69,12 @@ impl<'a> FuncEmitCtx<'a> {
                     func.instruction(&Instruction::I64Const(TAG_UNDEFINED as i64));
                 }
             }
+            // The real global object: a call of a builtin member the program
+            // replaces reads the member off `globalThis.<ns>` (#15104).
+            Expr::GlobalThisExpr => {
+                self.emit_frame_begin(func, 0);
+                self.emit_memcall(func, "global_receiver", 0);
+            }
             Expr::GlobalSet(id, val) => {
                 self.emit_expr(func, val);
                 if let Some(&idx) = self.emitter.global_map.get(id) {
@@ -183,7 +189,9 @@ impl<'a> FuncEmitCtx<'a> {
                 }
             }
 
-            Expr::Binary { op, left, right } => {
+            Expr::Binary {
+                op, left, right, ..
+            } => {
                 match op {
                     BinaryOp::Add => {
                         // Use js_add for dynamic dispatch (handles string+number etc.)
@@ -251,7 +259,9 @@ impl<'a> FuncEmitCtx<'a> {
                 }
             }
 
-            Expr::Compare { op, left, right } => {
+            Expr::Compare {
+                op, left, right, ..
+            } => {
                 self.emit_expr(func, left);
                 self.emit_expr(func, right);
                 // For strict equality on mixed types, use JS bridge
@@ -319,53 +329,41 @@ impl<'a> FuncEmitCtx<'a> {
                 }
             }
 
-            Expr::Logical { op, left, right } => {
-                match op {
-                    LogicalOp::And => {
-                        // Short-circuit: if left is falsy, return left; else return right
-                        self.emit_frame_begin(func, 1);
-                        self.emit_store_arg(func, 0, left);
-                        self.emit_memcall_i32(func, "is_truthy", 1);
-                        func.instruction(&Instruction::If(wasm_encoder::BlockType::Result(
-                            ValType::I64,
-                        )));
-                        self.block_depth += 1;
-                        self.emit_expr(func, right);
-                        func.instruction(&Instruction::Else);
-                        self.emit_expr(func, left);
-                        self.block_depth -= 1;
-                        func.instruction(&Instruction::End);
-                    }
-                    LogicalOp::Or => {
-                        self.emit_frame_begin(func, 1);
-                        self.emit_store_arg(func, 0, left);
-                        self.emit_memcall_i32(func, "is_truthy", 1);
-                        func.instruction(&Instruction::If(wasm_encoder::BlockType::Result(
-                            ValType::I64,
-                        )));
-                        self.block_depth += 1;
-                        self.emit_expr(func, left);
-                        func.instruction(&Instruction::Else);
-                        self.emit_expr(func, right);
-                        self.block_depth -= 1;
-                        func.instruction(&Instruction::End);
-                    }
-                    LogicalOp::Coalesce => {
-                        // a ?? b: if a is null/undefined, return b; otherwise return a
-                        self.emit_frame_begin(func, 1);
-                        self.emit_store_arg(func, 0, left);
-                        self.emit_memcall_i32(func, "is_null_or_undefined", 1);
-                        func.instruction(&Instruction::If(wasm_encoder::BlockType::Result(
-                            ValType::I64,
-                        )));
-                        self.block_depth += 1;
-                        self.emit_expr(func, right);
-                        func.instruction(&Instruction::Else);
-                        self.emit_expr(func, left);
-                        self.block_depth -= 1;
-                        func.instruction(&Instruction::End);
-                    }
+            Expr::Logical {
+                op, left, right, ..
+            } => {
+                // The test decides between the left operand's value and the right
+                // operand, so the left one is evaluated once and kept in `temp_local`.
+                let (test, left_when_true) = match op {
+                    LogicalOp::And => ("is_truthy", false),
+                    LogicalOp::Or => ("is_truthy", true),
+                    LogicalOp::Coalesce => ("is_null_or_undefined", false),
+                };
+                self.emit_expr(func, left);
+                func.instruction(&Instruction::LocalSet(self.temp_local));
+                self.emit_frame_begin(func, 1);
+                self.emit_slot_addr(func, 0);
+                func.instruction(&Instruction::LocalGet(self.temp_local));
+                func.instruction(&Instruction::I64Store(wasm_encoder::MemArg {
+                    offset: 0,
+                    align: 3,
+                    memory_index: 0,
+                }));
+                self.emit_memcall_i32(func, test, 1);
+                if !left_when_true {
+                    func.instruction(&Instruction::I32Eqz);
                 }
+                // The branch that keeps the left value reads `temp_local` before
+                // anything else can reuse it.
+                func.instruction(&Instruction::If(wasm_encoder::BlockType::Result(
+                    ValType::I64,
+                )));
+                self.block_depth += 1;
+                func.instruction(&Instruction::LocalGet(self.temp_local));
+                func.instruction(&Instruction::Else);
+                self.emit_expr(func, right);
+                self.block_depth -= 1;
+                func.instruction(&Instruction::End);
             }
 
             Expr::Unary { op, operand } => {
@@ -415,6 +413,7 @@ impl<'a> FuncEmitCtx<'a> {
                 condition,
                 then_expr,
                 else_expr,
+                ..
             } => {
                 self.emit_frame_begin(func, 1);
                 self.emit_store_arg(func, 0, condition);
@@ -436,7 +435,7 @@ impl<'a> FuncEmitCtx<'a> {
                 self.emit_memcall(func, "js_typeof", 1);
             }
 
-            Expr::Await(e) => {
+            Expr::Await(e, _) => {
                 // Evaluate inner expression, then call await_promise bridge
                 // If the value is a promise handle, tries to get resolved value
                 // If not a promise, returns the value as-is

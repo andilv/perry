@@ -249,8 +249,7 @@ fn emit_array_guard_word_typed(blk: &mut crate::block::LlBlock, word: &str) -> S
 /// The confined guard's second half (see [`emit_confined_array_guard_word_ok`]):
 /// the default prototype chain was never modified.
 fn emit_confined_chain_pristine(blk: &mut crate::block::LlBlock) -> String {
-    let chain = blk.load_volatile(crate::types::I8, "@PERRY_ARRAY_INDEX_FAST_PATH_INVALIDATED");
-    blk.icmp_eq(crate::types::I8, &chain, "0")
+    crate::expr::array_proto_guard::emit_default_chain_pristine(blk)
 }
 
 /// The guard for a CONFINED receiver (`collectors::definite_init::confined`):
@@ -265,8 +264,7 @@ fn emit_confined_chain_pristine(blk: &mut crate::block::LlBlock) -> String {
 fn emit_confined_array_guard_word_ok(blk: &mut crate::block::LlBlock, word: &str) -> String {
     let masked = blk.and(I32, word, ARRAY_READ_GUARD_MASK_I32);
     let word_ok = blk.icmp_eq(I32, &masked, ARRAY_READ_GUARD_EXPECT_I32);
-    let chain = blk.load_volatile(crate::types::I8, "@PERRY_ARRAY_INDEX_FAST_PATH_INVALIDATED");
-    let pristine = blk.icmp_eq(crate::types::I8, &chain, "0");
+    let pristine = crate::expr::array_proto_guard::emit_default_chain_pristine(blk);
     blk.and(crate::types::I1, &word_ok, &pristine)
 }
 
@@ -1205,11 +1203,13 @@ mod compact_read_tests {
     fn ir(body: Vec<Stmt>) -> String {
         let mut module = Module::new("compact_array_reads");
         module.functions.push(Function {
+            byte_offset: 0,
             id: 1,
             name: "read".into(),
             type_params: vec![],
             params: vec![
                 Param {
+                    byte_offset: 0,
                     id: 1,
                     name: "array".into(),
                     ty: Type::Array(Box::new(Type::Any)),
@@ -1219,6 +1219,7 @@ mod compact_read_tests {
                     arguments_object: None,
                 },
                 Param {
+                    byte_offset: 0,
                     id: 2,
                     name: "key".into(),
                     ty: Type::Any,
@@ -1238,11 +1239,15 @@ mod compact_read_tests {
             decorators: vec![],
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         });
         let ll = String::from_utf8(
             compile_module(
                 &module,
                 CompileOptions {
+                    // Apple aarch64 inlines a thread-cache lookup with its
+                    // own null tests.
+                    target: Some("x86_64-unknown-linux-gnu".into()),
                     emit_ir_only: true,
                     ..Default::default()
                 },
@@ -1257,13 +1262,16 @@ mod compact_read_tests {
 
     #[test]
     fn compact_array_read_guards_own_slot_and_sends_holes_cold() {
-        let ll = ir(vec![Stmt::Return(Some(Expr::IndexGet {
-            element_offset: 0,
-            byte_offset: 0,
-            byte_end: 0,
-            object: Box::new(Expr::LocalGet(1)),
-            index: Box::new(Expr::Integer(1)),
-        }))]);
+        let ll = ir(vec![Stmt::Return(
+            Some(Expr::IndexGet {
+                element_offset: 0,
+                byte_offset: 0,
+                byte_end: 0,
+                object: Box::new(Expr::LocalGet(1)),
+                index: Box::new(Expr::Integer(1)),
+            }),
+            0,
+        )]);
         assert!(ll.contains("33023"), "type and forwarding word");
         assert!(
             !ll.contains("icmp ne i64"),
@@ -1287,12 +1295,15 @@ mod compact_read_tests {
 
     #[test]
     fn compact_array_length_uses_header_and_generic_miss() {
-        let ll = ir(vec![Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            object: Box::new(Expr::LocalGet(1)),
-            property: "length".into(),
-            byte_offset: 0,
-        }))]);
+        let ll = ir(vec![Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                object: Box::new(Expr::LocalGet(1)),
+                property: "length".into(),
+                byte_offset: 0,
+            }),
+            0,
+        )]);
         assert!(ll.contains("plen.check_gc") && ll.contains("33023"));
         assert!(ll.contains("uitofp i32"));
         assert!(ll.contains("call double @js_value_length_property_f64"));
@@ -1310,7 +1321,7 @@ mod compact_read_tests {
             object: Box::new(Expr::LocalGet(1)),
             index: Box::new(Expr::LocalGet(2)),
         };
-        let ll = ir(vec![Stmt::Expr(read()), Stmt::Return(Some(read()))]);
+        let ll = ir(vec![Stmt::Expr(read()), Stmt::Return(Some(read()), 0)]);
         assert_eq!(
             ll.lines()
                 .filter(|l| l.starts_with("define ") && l.contains("@perry_array_read_cold_"))

@@ -66,7 +66,9 @@ pub(crate) fn plan(body: &[Stmt]) -> HashSet<u32> {
     fn in_expr(e: &Expr, uses: &mut HashMap<u32, u32>) {
         match e {
             Expr::Closure { .. } => return,
-            Expr::Binary { op, left, right } if bitwise(*op) => {
+            Expr::Binary {
+                op, left, right, ..
+            } if bitwise(*op) => {
                 for side in [left, right] {
                     if let Expr::LocalGet(id) = side.as_ref() {
                         *uses.entry(*id).or_default() += 1;
@@ -97,7 +99,6 @@ pub(crate) fn plan(body: &[Stmt]) -> HashSet<u32> {
 pub(crate) fn materialize(ctx: &mut FnCtx<'_>, id: u32) -> Result<()> {
     if !ctx.int32_shadow_plan.contains(&id)
         || ctx.wpfacts_off
-        || ctx.wpfacts.interp_guard
         || !ctx.wpfacts.undef_number_inputs.contains(&id)
         || ctx.boxed_vars.contains(&id)
         || ctx.module_globals.contains_key(&id)

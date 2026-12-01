@@ -296,7 +296,7 @@ pub(super) fn compile_method(
         && !generator_owner
         && super::index_entry::raw_i32_enabled();
     let raw_index_param_ids: HashSet<u32> = match sig {
-        // P2: `M$sig`'s I32 registers are raw i32 (DESIGN-p2 §3.1).
+        // P2: `M$sig`'s I32 registers are raw i32.
         Some(tm) => super::signature_entry::raw_i32_params(method, &tm.plan),
         None => nonnegative_index_params
             .filter(|_| raw_index_entry)
@@ -339,7 +339,7 @@ pub(super) fn compile_method(
         llvm_name
     };
     let sig_return = sig.and_then(|tm| tm.plan.signature.as_ref()).map(|s| s.ret);
-    // DESIGN-p4l4 VR-3b: a record result is written to the caller's result
+    // VR-3b: a record result is written to the caller's result
     // words (`record_sig::RESULT_PARAM`); the value returned is its presence.
     let sig_record_return = sig
         .and_then(|tm| tm.plan.record.as_ref())
@@ -684,6 +684,7 @@ pub(super) fn compile_method(
         reassigned_locals.remove(&method.params[index].id);
     }
     let mut ctx = FnCtx {
+        compound_get: None,
         for_in_facts: Default::default(),
         for_in_snapshots: Default::default(),
         for_in_keys_locals: Default::default(),
@@ -755,6 +756,7 @@ pub(super) fn compile_method(
         inline_ctor_return: Vec::new(),
         recv_run: None,
         recv_run_store_member: false,
+        fn_ctor_run: None,
         new_target_stack: Vec::new(),
         class_stack: vec![class.name.clone()],
         in_static_member: false,
@@ -826,7 +828,6 @@ pub(super) fn compile_method(
         namespace_member_nested: &cross_module.namespace_member_nested,
         cjs_interop_namespaces: &cross_module.cjs_interop_namespaces,
         namespace_member_origin_names: &cross_module.namespace_member_origin_names,
-        imported_async_funcs: &cross_module.imported_async_funcs,
         local_async_funcs: &cross_module.local_async_funcs,
         local_generator_funcs: &cross_module.local_generator_funcs,
         fixed_generator_funcs: &cross_module.fixed_generator_funcs,
@@ -955,6 +956,10 @@ pub(super) fn compile_method(
         fusible_uppercase_locals: native_facts.fusible_uppercase_locals().clone(),
         suffix_cursor_locals: native_facts.suffix_cursor_locals().clone(),
         suffix_cursors: std::collections::HashMap::new(),
+        utf16_cursors: crate::collectors::unrebound_params(&method.params, method_body)
+            .into_iter()
+            .map(|id| (id, None))
+            .collect(),
         non_escaping_object_literals: native_facts.non_escaping_object_literals().clone(),
         non_escaping_object_literal_used_fields: native_facts
             .non_escaping_object_literal_used_fields()

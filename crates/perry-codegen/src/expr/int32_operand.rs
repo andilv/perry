@@ -72,11 +72,12 @@ fn at_rest_or_read(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         return true;
     }
     match e {
-        Expr::IndexGet { .. } => int32_element(ctx, e, false),
+        Expr::IndexGet { .. } | Expr::RegionOut { .. } => int32_element(ctx, e, false),
         Expr::Logical {
             op: LogicalOp::Coalesce,
             left,
             right,
+            ..
         } => int32_literal(right) && int32_element(ctx, left, true),
         _ => false,
     }
@@ -85,7 +86,7 @@ fn at_rest_or_read(ctx: &FnCtx<'_>, e: &Expr) -> bool {
 /// `e` is a word the facts hold (an I32 lane read, an at-rest element, an
 /// int32 element read), with this module on: `int_product`'s leaf.
 pub(super) fn word_read(ctx: &FnCtx<'_>, e: &Expr) -> bool {
-    enabled() && !ctx.wpfacts_off && !ctx.wpfacts.interp_guard && at_rest_or_read(ctx, e)
+    enabled() && !ctx.wpfacts_off && at_rest_or_read(ctx, e)
 }
 
 /// The i32 of a [`word_read`] operand.
@@ -100,7 +101,7 @@ fn proven(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     int32_literal(e)
         || at_rest_or_read(ctx, e)
         || super::int32_shadow::is_shadowed(ctx, e)
-        || matches!(e, Expr::Binary { op, left, right } if admitted(ctx, *op, left, right))
+        || matches!(e, Expr::Binary { op, left, right, .. } if admitted(ctx, *op, left, right))
         || super::is_known_i32_range(ctx, e)
 }
 
@@ -108,7 +109,7 @@ fn proven(ctx: &FnCtx<'_>, e: &Expr) -> bool {
 fn word(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     at_rest_or_read(ctx, e)
         || super::int32_shadow::is_shadowed(ctx, e)
-        || matches!(e, Expr::Binary { op, left, right } if admitted(ctx, *op, left, right))
+        || matches!(e, Expr::Binary { op, left, right, .. } if admitted(ctx, *op, left, right))
 }
 
 /// `left <op> right` is lowered here: a bitwise `op`, both operands
@@ -119,7 +120,6 @@ fn admitted(ctx: &FnCtx<'_>, op: BinaryOp, left: &Expr, right: &Expr) -> bool {
         BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr
     ) && enabled()
         && !ctx.wpfacts_off
-        && !ctx.wpfacts.interp_guard
         && (word(ctx, left) || word(ctx, right))
         && proven(ctx, left)
         && proven(ctx, right)
@@ -171,7 +171,10 @@ fn lower(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<String> {
     if let Some(word) = super::int32_shadow::load(ctx, e) {
         return Ok(word);
     }
-    if let Expr::Binary { op, left, right } = e {
+    if let Expr::Binary {
+        op, left, right, ..
+    } = e
+    {
         if admitted(ctx, *op, left, right) {
             return lower_bitwise(ctx, *op, left, right);
         }

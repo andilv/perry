@@ -20,14 +20,6 @@ pub fn create(placeholder_ptr: *const u8, on_change: f64) -> i64 {
             )
             .expect("Failed to create EditText");
 
-        // Set input type to password (TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD = 0x81)
-        let _ = env.call_method(
-            &edit_text,
-            jni::jni_str!("setInputType"),
-            jni::jni_sig!("(I)V"),
-            &[JValue::Int(0x81)],
-        );
-
         // Set placeholder
         let jstr = env
             .new_string(placeholder)
@@ -45,6 +37,31 @@ pub fn create(placeholder_ptr: *const u8, on_change: f64) -> i64 {
             jni::jni_str!("setSingleLine"),
             jni::jni_sig!("(Z)V"),
             &[JValue::Bool(true)],
+        );
+        // Keep the app font (password input type switches to monospace) and
+        // mask the text; after setSingleLine, which resets the transformation.
+        {
+            let bridge_class =
+                jni_bridge::with_cache(|c| env.new_local_ref(&c.perry_bridge_class).unwrap());
+            let bridge_cls: &jni::objects::JClass = &bridge_class;
+            let _ = env.call_static_method(
+                bridge_cls,
+                jni::jni_str!("passwordFont"),
+                jni::jni_sig!("(Landroid/view/View;)V"),
+                &[JValue::Object(&edit_text)],
+            );
+        }
+
+        // Password input type LAST: setSingleLine() above installs a
+        // single-line transformation that replaced the password mask (the
+        // field showed the password in clear text). setInputType with the
+        // password variation installs the mask and stays single-line.
+        // (TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD = 0x81)
+        let _ = env.call_method(
+            &edit_text,
+            jni::jni_str!("setInputType"),
+            jni::jni_sig!("(I)V"),
+            &[JValue::Int(0x81)],
         );
 
         // Register change callback via PerryBridge

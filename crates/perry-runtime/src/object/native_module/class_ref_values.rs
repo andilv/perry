@@ -28,7 +28,7 @@ pub(crate) fn class_constructor_key_bits(class_id: u32) -> u64 {
 /// A class method's home word: the capture-0 marker of a method declaration
 /// value (`class_method_declaration_value_bytes`) naming the class whose
 /// prototype is the method's `[[HomeObject]]`. Runtime-internal, in the 0x7FFE
-/// space (DESIGN-p3 §1.2, R4): only `js_class_method_home` and
+/// space (R4): only `js_class_method_home` and
 /// `class_method_value_target` read it, and it is never a JS value.
 pub(crate) fn class_method_home_word(class_id: u32) -> f64 {
     f64::from_bits(
@@ -366,9 +366,9 @@ pub(crate) fn class_method_declaration_value_bytes(
         });
     }
     if intrinsic_name {
-        return crate::value::js_nanbox_pointer(
-            f.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64,
-        );
+        return f.with_mut_ptr::<crate::closure::ClosureHeader, _>(|f_ptr| {
+            crate::value::js_nanbox_pointer(f_ptr as i64)
+        });
     }
     let name_value = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
     let name_value = scope.root_string_ptr(name_value);
@@ -383,7 +383,9 @@ pub(crate) fn class_method_declaration_value_bytes(
             crate::object::PropertyAttrs::new(false, false, true),
         );
     });
-    crate::value::js_nanbox_pointer(f.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64)
+    f.with_mut_ptr::<crate::closure::ClosureHeader, _>(|f_ptr| {
+        crate::value::js_nanbox_pointer(f_ptr as i64)
+    })
 }
 
 pub(crate) fn class_method_entry_declaration_value(class_id: u32, entry: usize, home: f64) -> f64 {
@@ -490,7 +492,7 @@ pub(crate) unsafe fn class_method_entry_source_func_ptr(
     class_method_value_target(crate::value::POINTER_TAG | closure as u64).map(|m| m.0)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_class_prototype_method_value(class_ref: f64, method_key: f64) -> f64 {
     let Some(class_id) = class_ref_id(class_ref) else {
         return f64::from_bits(crate::value::TAG_UNDEFINED);

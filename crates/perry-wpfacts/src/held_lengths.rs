@@ -75,9 +75,9 @@
 //! `front=0|1`, or `refused=<rule>:<detail>`.
 
 use crate::bindings::{ModuleBindings, Rep};
-use crate::gen::Gen;
 use crate::model::{FnIdx, Model, NodeId, ThisArg, Tok, TokKind, NO_FN};
 use crate::pts::{FxHashMap, FxHashSet};
+use crate::r#gen::Gen;
 
 /// `PERRY_FACTS_HELD_LENGTHS=0` turns the fact off.
 pub fn enabled() -> bool {
@@ -148,7 +148,10 @@ fn plain_bodies(g: &Gen<'_>) -> FxHashSet<(u32, u32)> {
             let lowered_generator = f.body.iter().any(|s| {
                 matches!(
                     s,
-                    perry_hir::Stmt::Return(Some(perry_hir::Expr::LinkGeneratorPrototype { .. }))
+                    perry_hir::Stmt::Return(
+                        Some(perry_hir::Expr::LinkGeneratorPrototype { .. }),
+                        _
+                    )
                 )
             });
             if !(f.is_async || f.is_generator || f.was_plain_async || lowered_generator) {
@@ -203,12 +206,11 @@ fn module_bodies(g: &Gen<'_>) -> FxHashSet<FnIdx> {
 pub(crate) fn collect(
     g: &Gen<'_>,
     bindings: &mut [ModuleBindings],
-    interpreted: bool,
     sabotage: bool,
     mut probe: Option<&mut Vec<String>>,
 ) {
     let m = &g.m;
-    if !m.held_lengths || m.aborted || m.unit_mode || interpreted {
+    if !m.held_lengths || m.aborted || m.unit_mode {
         return;
     }
     // A marker stands for values that are not in the node that holds it

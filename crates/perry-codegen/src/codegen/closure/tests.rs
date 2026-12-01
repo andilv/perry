@@ -11,6 +11,8 @@ use perry_hir::{Expr, Function, Module as HirModule, Stmt, UpdateOp};
 /// the read and the write.
 fn one_capture_closure_ir() -> String {
     let closure = Expr::Closure {
+        type_params: Vec::new(),
+        byte_offset: 0,
         func_id: 1,
         params: Vec::new(),
         return_type: Type::Any,
@@ -21,12 +23,13 @@ fn one_capture_closure_ir() -> String {
                 op: UpdateOp::Increment,
                 prefix: false,
             }),
-            Stmt::Return(Some(Expr::LocalGet(0))),
+            Stmt::Return(Some(Expr::LocalGet(0)), 0),
         ],
         captures: vec![0],
         mutable_captures: vec![0],
         captures_this: false,
         captures_new_target: false,
+        construct_only: false,
         enclosing_class: None,
         is_arrow: true,
         is_async: false,
@@ -35,6 +38,7 @@ fn one_capture_closure_ir() -> String {
     };
     let mut hir = HirModule::new("closure_self_root_test");
     hir.functions.push(Function {
+        byte_offset: 0,
         id: 0,
         name: "outer".to_string(),
         type_params: Vec::new(),
@@ -42,6 +46,7 @@ fn one_capture_closure_ir() -> String {
         return_type: Type::Any,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 0,
                 name: "x".to_string(),
                 ty: Type::Any,
@@ -49,13 +54,14 @@ fn one_capture_closure_ir() -> String {
                 init: None,
             },
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "f".to_string(),
                 ty: Type::Any,
                 mutable: false,
                 init: Some(closure),
             },
-            Stmt::Return(Some(Expr::LocalGet(2))),
+            Stmt::Return(Some(Expr::LocalGet(2)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -65,6 +71,7 @@ fn one_capture_closure_ir() -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     let opts = crate::CompileOptions {
         emit_ir_only: true,
@@ -80,6 +87,8 @@ fn one_capture_closure_ir() -> String {
 /// writer (`js_closure_set_capture_bits`) does no bounds check at all.
 fn unboxed_capture_update_ir() -> String {
     let closure = Expr::Closure {
+        type_params: Vec::new(),
+        byte_offset: 0,
         func_id: 1,
         params: Vec::new(),
         return_type: Type::Any,
@@ -89,12 +98,13 @@ fn unboxed_capture_update_ir() -> String {
                 op: UpdateOp::Increment,
                 prefix: false,
             }),
-            Stmt::Return(Some(Expr::LocalGet(0))),
+            Stmt::Return(Some(Expr::LocalGet(0)), 0),
         ],
         captures: vec![0],
         mutable_captures: Vec::new(),
         captures_this: false,
         captures_new_target: false,
+        construct_only: false,
         enclosing_class: None,
         is_arrow: true,
         is_async: false,
@@ -103,6 +113,7 @@ fn unboxed_capture_update_ir() -> String {
     };
     let mut hir = HirModule::new("closure_unboxed_update_test");
     hir.functions.push(Function {
+        byte_offset: 0,
         id: 0,
         name: "outer".to_string(),
         type_params: Vec::new(),
@@ -110,13 +121,14 @@ fn unboxed_capture_update_ir() -> String {
         return_type: Type::Any,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 2,
                 name: "f".to_string(),
                 ty: Type::Any,
                 mutable: false,
                 init: Some(closure),
             },
-            Stmt::Return(Some(Expr::LocalGet(2))),
+            Stmt::Return(Some(Expr::LocalGet(2)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -126,6 +138,7 @@ fn unboxed_capture_update_ir() -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     let opts = crate::CompileOptions {
         emit_ir_only: true,

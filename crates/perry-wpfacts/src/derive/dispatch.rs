@@ -1,5 +1,5 @@
 //! Shared method-call elision and exact dispatcher-route certificates.
-use crate::{derive::Access, gen::Gen, DispatchObligation, ProgramFacts, SiteFacts, Verdict};
+use crate::{derive::Access, r#gen::Gen, DispatchObligation, ProgramFacts, SiteFacts, Verdict};
 use perry_hir::{walker, Class, Expr, Function};
 use std::collections::HashMap;
 
@@ -74,7 +74,7 @@ fn names_call(e: &Expr, s: &SiteFacts) -> bool {
     if matches!(e, Expr::Closure { .. }) {
         return false;
     }
-    if let Expr::Call { callee, .. } = e {
+    if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = e {
         if matches!(callee.as_ref(), Expr::PropertyGet { object, property, byte_offset, .. }
             if matches!(object.as_ref(), Expr::This)
                 && *byte_offset == s.byte_offset && *property == s.key
@@ -139,7 +139,7 @@ fn imported_instance(s: &SiteFacts, hir: &perry_hir::Module, c: &Class) -> bool 
     let mut agree = true;
     builtin::module(hir, &mut |e| {
         let (callee, plain) = match e {
-            Expr::Call { callee, .. } => (callee, true),
+            Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } => (callee, true),
             Expr::CallSpread { callee, .. } => (callee, false),
             _ => return,
         };
@@ -200,13 +200,12 @@ pub(crate) fn certify(pf: &mut ProgramFacts, g: &Gen<'_>, cfg: &crate::FactsConf
     if cfg.unit
         || pf.stats.aborted
         || !elide_enabled()
-        || (pf.interp_guard.is_some() && pf.sabotage.as_deref() != Some("unchecked"))
     {
         return;
     }
     // Witness routes and sabotage can still use lookup elisions, but cannot
     // certify the audited, unguarded route into the exact method body.
-    let direct = !cfg.verify_facts && pf.interp_guard.is_none() && pf.sabotage.is_none();
+    let direct = !cfg.verify_facts && pf.sabotage.is_none();
     for s in &mut pf.sites {
         if !s.is_call
             || s.top

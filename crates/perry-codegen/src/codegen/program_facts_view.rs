@@ -164,7 +164,9 @@ impl FactsNumericExpr {
             Expr::Integer(n) => Self::Integer(*n),
             Expr::Number(n) => Self::Number(n.to_bits()),
             Expr::LocalGet(id) => Self::Param(*id),
-            Expr::Binary { op, left, right } => Self::Binary(
+            Expr::Binary {
+                op, left, right, ..
+            } => Self::Binary(
                 *op,
                 Box::new(Self::from_hir(left)?),
                 Box::new(Self::from_hir(right)?),
@@ -181,6 +183,7 @@ impl FactsNumericExpr {
             Self::Number(n) => Expr::Number(f64::from_bits(*n)),
             Self::Param(id) => Expr::LocalGet(*id),
             Self::Binary(op, l, r) => Expr::Binary {
+                byte_offset: 0, /*HPOS*/
                 op: *op,
                 left: Box::new(l.to_hir()),
                 right: Box::new(r.to_hir()),
@@ -232,7 +235,7 @@ pub enum FactsElemRep {
     I32,
 }
 
-/// wpfacts `RecRep` (DESIGN-p4l4 §1.1): the admitted template, and whether
+/// wpfacts `RecRep`: the admitted template, and whether
 /// `undefined` is among the values (`opt`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FactsRecRep {
@@ -256,7 +259,7 @@ pub struct FactsRecordLayout {
     pub int32: Vec<bool>,
 }
 
-/// DESIGN-p4l4 VR-3b: the locals that hold a record's lanes (`value_records`):
+/// VR-3b: the locals that hold a record's lanes (`value_records`):
 /// the presence local when the record may be absent, and one local per
 /// layout key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -354,6 +357,17 @@ pub struct DirectAbi {
     pub user_rest: bool,
 }
 
+/// The kind of a named accessor site (`ElisionFacts::accessors`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AccessorKind {
+    /// An ordinary `o.k` read.
+    Get,
+    /// A compound's GetValue (13.15.3 step 2, `Expr::compound_get`).
+    UpdateGet,
+    /// A named store `o.k = v`, or a compound's PutValue.
+    Set,
+}
+
 /// The slice-2 elision inputs of one module.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ElisionFacts {
@@ -394,7 +408,7 @@ pub struct ElisionFacts {
     /// admits `-0` for them only.
     pub zero_tolerant_fields: std::collections::BTreeSet<(u32, String)>,
     /// Local id → the representation the whole-program facts give it
-    /// (representation RFC §10.3, wpfacts `BindingFacts::rep`). A local the
+    /// (`internals/representation.md` §3, wpfacts `BindingFacts::rep`). A local the
     /// facts cover takes exactly this one; codegen does not choose.
     pub local_reps: std::collections::BTreeMap<u32, FactsRep>,
     /// The `int32_inputs` whose interval is non-negative.
@@ -466,13 +480,13 @@ pub struct ElisionFacts {
     /// `undefined` or `null` into (wpfacts `FieldFacts::nullish_booleans`).
     pub nullish_boolean_fields: std::collections::BTreeSet<(u32, String)>,
     /// Class ids of the literal-shape classes whose template the facts admit
-    /// as a value record (DESIGN-p4l4 VR-2, `PERRY_FACTS_VALUE_RECORDS=1`):
+    /// as a value record (VR-2, `PERRY_FACTS_VALUE_RECORDS=1`):
     /// check mode claims their instances at birth and witnesses every
     /// compiled identity comparison (`expr/record_witness.rs`). Empty with
     /// the switch off.
     pub record_classes: std::collections::BTreeSet<u32>,
     /// Local id → the value record it holds (wpfacts `Rep::Record` of the
-    /// binding, DESIGN-p4l4 VR-3a): its fields by value (`value_records`).
+    /// binding, VR-3a): its fields by value (`value_records`).
     /// Empty with `PERRY_FACTS_VALUE_RECORDS` off.
     pub record_locals: std::collections::BTreeMap<u32, FactsRecRep>,
     /// Template id → the layout of an admitted value record that some
@@ -521,10 +535,10 @@ pub struct ElisionFacts {
     /// receiver (wpfacts `ModuleBindings::field_read_calls`, b1).
     pub field_read_calls: std::collections::BTreeMap<u32, FactsFieldReadCall>,
     /// P2: typed signatures by HIR function id (wpfacts
-    /// `ModuleBindings::signatures`, DESIGN-p2 §1).
+    /// `ModuleBindings::signatures`).
     pub signatures: std::collections::BTreeMap<u32, FactsSignature>,
     /// P2: call byte offset -> the one same-module body (HIR function id) a
-    /// typed entry serves (wpfacts `typed_calls`, DESIGN-p2 §2).
+    /// typed entry serves (wpfacts `typed_calls`).
     pub typed_calls: std::collections::BTreeMap<u32, u32>,
     /// Element reads (by `element_offset`) whose value the facts prove a
     /// plain Number; `true` when it may also be `undefined` (wpfacts
@@ -606,6 +620,13 @@ pub struct ElisionFacts {
     /// sees no lane and keeps its ordinary tiers.
     pub rest_lane_reads: std::collections::BTreeMap<u32, u32>,
     pub indexed_metadata_pristine: bool,
+    /// GUARDS1 class 3: compiled code never writes a typed view's metadata
+    /// accessors on a typed-array or Buffer prototype nor relinks one
+    /// (wpfacts `typed_metadata_written`), and no interpreted code runs: the
+    /// runtime's `PERRY_TYPED_NAMED_PROPS_INVALIDATED` is never set, so the
+    /// typed metadata fast paths test nothing
+    /// (`property_get::typed_named::emit_named_props_pristine`).
+    pub typed_metadata_unwritten: bool,
     pub numeric_functions: std::collections::BTreeMap<u32, FactsNumericFunction>,
     /// Class id → its own statics that hold their definition for the
     /// program's life (FVA 3.4): a call of one is its declaration, unguarded.
@@ -614,12 +635,6 @@ pub struct ElisionFacts {
     pub classes: std::collections::BTreeMap<u32, FactsClass>,
     /// Contract build: every elided site asserts its facts at run time.
     pub contracts: bool,
-    /// Interpreted code can run (decision 150, `ProgramFacts::interp_guard`):
-    /// every proof also tests the runtime's `PERRY_INTERP_PROTO_WRITTEN`
-    /// word (set-only: interpreted code wrote an intrinsic or marked
-    /// prototype) and takes the site's complete generic operation once it
-    /// is set.
-    pub interp_guard: bool,
     /// MATHC1 (`PatchedBuiltins::namespace_pairs_by_verdict`): each
     /// namespace pair `NamespacePatched(ns) ? generic : intrinsic` is lowered
     /// as one arm, the intrinsic when `native_member_calls` proves the
@@ -627,17 +642,16 @@ pub struct ElisionFacts {
     pub namespace_pair_arms: bool,
     /// Compiled code never writes `%Function.prototype%.bind`, `.name` or
     /// `.length` (wpfacts `fnproto_bind_written`): a `bind` site on a
-    /// base-shape function needs no `Pristine(Function)` test, only the
-    /// `interp_guard` word when that is set (`expr/function_bind.rs`).
+    /// base-shape function needs no `Pristine(Function)` test (`expr/function_bind.rs`).
     pub fnproto_bind_unwritten: bool,
     /// #13645: compiled code never changes which `@@iterator` an array
-    /// finds (wpfacts `array_iteration_written`), and no interpreted code
-    /// runs: array iteration needs no iteration-member read
+    /// finds (wpfacts `array_iteration_written`); interpreted code writes
+    /// none (owner rule 2026-11-29): array iteration needs no iteration-member read
     /// (`expr::array_iteration_facts`).
     pub array_iteration_unwritten: bool,
     /// #13645: `%ArrayIteratorPrototype%` and its chain never gain or change
-    /// `next` or `return` (wpfacts `array_iterator_close_written`), and no
-    /// interpreted code runs: an array record never checks `next`, and its
+    /// `next` or `return` (wpfacts `array_iterator_close_written`); interpreted
+    /// code writes none: an array record never checks `next`, and its
     /// IteratorClose finds no `return` (the closing of an array record is
     /// unobservable and emitted as nothing).
     pub array_iterator_close_unwritten: bool,
@@ -652,30 +666,36 @@ pub struct ElisionFacts {
     /// intrinsic. A host-object call (`console.log(...)`) binds to the
     /// intrinsic only here; every other one reads the property and calls it.
     pub native_member_calls: std::collections::BTreeSet<u32>,
+    /// The named reads (source offset, key) proven to call a `URL.prototype`
+    /// attribute getter (wpfacts `url_getter_reads_of`: every receiver a URL,
+    /// no store reaches the getter). Codegen calls the getter's body
+    /// (`expr::wpfacts_access::try_lower_url_getter`). Interpreted code
+    /// writes no builtin member (INTERP PREMISE, owner 2026-11-29).
+    pub url_getter_reads: std::collections::BTreeSet<(u32, String)>,
     /// The source offsets (the member's, as the solver records the site) of
-    /// this module's named stores whose verdict is `Verdict::AccessorSet`,
-    /// each with the program class id whose prototype holds the one setter
-    /// the store calls (10.1.9.2 OrdinarySet step 3) and that setter's
-    /// symbol, named from the holder's own module and class (the module that
-    /// defines the class emits it; any other module declares it), not from
-    /// this module's class table.
+    /// this module's named accessor sites, keyed by the site's kind: a store
+    /// whose verdict is `Verdict::AccessorSet`, a read (or a compound's
+    /// GetValue) whose verdict is `Verdict::AccessorGet`. Value: the program
+    /// class id whose prototype holds the one setter the store calls
+    /// (10.1.9.2 OrdinarySet step 3) or the one getter the read calls
+    /// (10.1.8.1), and that accessor's symbol, named from the holder's own
+    /// module and class (the module that defines the class emits it; any
+    /// other module declares it), not from this module's class table.
     /// The flag is `nullable` (COVER3): the receiver can also be
     /// `undefined` / `null` (never another primitive), so the site keeps its
-    /// one receiver test, whose nullish edge is the complete [[Set]] (it
-    /// throws the TypeError after the value was evaluated, 13.15.2).
-    pub accessor_sets: std::collections::BTreeMap<(u32, String), (u32, String, bool)>,
-    /// The same for named reads (and a compound's GetValue) whose verdict is
-    /// `Verdict::AccessorGet`: the class holding the one getter (10.1.8.1).
-    /// `nullable` as for `accessor_sets`; the nullish edge is the complete
-    /// [[Get]], whose ToObject throws the TypeError (6.2.5.5, 7.1.18).
-    pub accessor_gets: std::collections::BTreeMap<(u32, String), (u32, String, bool)>,
+    /// one receiver test, whose nullish edge is the complete operation (the
+    /// [[Set]] throws the TypeError after the value was evaluated, 13.15.2;
+    /// the [[Get]]'s ToObject throws, 6.2.5.5, 7.1.18).
+    /// A site is (module, start, kind): an ordinary read and a compound's
+    /// GetValue can stand at one offset with one key (`o.k.k += 1`).
+    pub accessors: std::collections::BTreeMap<(u32, String, AccessorKind), (u32, String, bool)>,
     /// ONCHANGE2: this module's named method calls whose verdict is
     /// `Verdict::T0Mono` / `T0Set` with one callee body and a holder class: every receiver is an object
     /// (never a primitive, never ⊤) and the key's value at every receiver is
     /// one class method body. Value: (holder class id, the body's HIR
     /// function id). Codegen calls the body with the receiver as `this`.
     /// ONCHANGE3: with the body's public entry symbol named from the
-    /// holder's own module and class (as `accessor_sets`), and the body's
+    /// holder's own module and class (as `accessors`), and the body's
     /// direct-call ABI read from its own parameters (`DirectAbi`).
     /// NULLCALL1: the first boolean says the receiver may also be `undefined` /
     /// `null` (never another primitive): the call tests it first, and the
@@ -689,6 +709,10 @@ pub struct ElisionFacts {
     /// receiver an object. Codegen calls the loaded value's body directly
     /// (`proven_call::emit_proven_call`) where it has loaded the value.
     pub late_call_bodies: std::collections::BTreeMap<(u32, String), Vec<FactsBody>>,
+    /// This module's named method calls whose every receiver resolves the key
+    /// to the method its class declares (`SiteFacts::closed_methods`): a
+    /// dispatch on the receiver's class alone needs no shadow test.
+    pub closed_methods: std::collections::BTreeSet<(u32, String)>,
 }
 
 impl ElisionFacts {
@@ -722,10 +746,11 @@ impl ElisionFacts {
             && self.local_classes.is_empty()
             && self.class_statics.is_empty()
             && self.native_member_calls.is_empty()
-            && self.accessor_sets.is_empty()
-            && self.accessor_gets.is_empty()
+            && self.url_getter_reads.is_empty()
+            && self.accessors.is_empty()
             && self.method_calls.is_empty()
             && self.late_call_bodies.is_empty()
+            && self.closed_methods.is_empty()
             && self.record_locals.is_empty()
             && !self.has_record_arrays()
     }
@@ -813,7 +838,7 @@ pub(crate) fn emit_contract_section(llmod: &mut LlModule, module_prefix: &str, b
 /// operation of the program ever changes.
 /// b1: a method call proven to be `this.field[arg] ?? default` on its
 /// receiver, which can neither throw nor run user code (wpfacts
-/// P2: a function's typed signature (wpfacts `Signature`, DESIGN-p2 §1).
+/// P2: a function's typed signature (wpfacts `Signature`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FactsSignature {
     pub params: Vec<FactsRep>,
@@ -825,7 +850,7 @@ pub struct FactsSignature {
     /// −0 tolerance (wpfacts PR D): an I32 parameter may receive `-0` (no
     /// use observes it); the check-mode entry witness admits it.
     pub zero_ok: bool,
-    /// DESIGN-p4l4 VR-3b: per parameter, the value record it is (wpfacts
+    /// VR-3b: per parameter, the value record it is (wpfacts
     /// `Rep::Record`, its layout in `ElisionFacts::record_layouts`); such a
     /// slot's `params` entry is Boxed. Empty when no parameter is one.
     pub record_params: Vec<Option<FactsRecRep>>,

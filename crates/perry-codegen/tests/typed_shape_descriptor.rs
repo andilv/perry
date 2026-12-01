@@ -35,7 +35,6 @@ fn empty_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -79,6 +78,7 @@ fn empty_opts() -> CompileOptions {
 
 fn field(name: &str, ty: Type) -> ClassField {
     ClassField {
+        byte_offset: 0,
         origin: perry_hir::ClassFieldOrigin::Definition,
         name: name.to_string(),
         key_expr: None,
@@ -123,6 +123,7 @@ fn class(id: u32, name: &str, fields: Vec<ClassField>) -> Class {
 fn module_with_new(class: Class) -> Module {
     let class_name = class.name.clone();
     Module {
+        byte_offset: 0,
         name: "typed_shape_descriptor.ts".to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -132,19 +133,23 @@ fn module_with_new(class: Class) -> Module {
         enums: Vec::new(),
         globals: Vec::new(),
         functions: vec![Function {
+            byte_offset: 0,
             id: 1,
             name: "probe".to_string(),
             type_params: Vec::new(),
             params: Vec::new(),
             return_type: Type::Named(class_name.clone()),
-            body: vec![Stmt::Return(Some(Expr::New {
-                byte_end: 0,
-                class_name,
-                args: Vec::new(),
-                type_args: Vec::new(),
-                byte_offset: 0,
-                cap_args_appended: 0,
-            }))],
+            body: vec![Stmt::Return(
+                Some(Expr::New {
+                    byte_end: 0,
+                    class_name,
+                    args: Vec::new(),
+                    type_args: Vec::new(),
+                    byte_offset: 0,
+                    cap_args_appended: 0,
+                }),
+                0,
+            )],
             is_async: false,
             is_generator: false,
             is_strict: false,
@@ -153,6 +158,7 @@ fn module_with_new(class: Class) -> Module {
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         }],
         init_is_strict: false,
         init: Vec::new(),

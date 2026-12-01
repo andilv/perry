@@ -165,19 +165,7 @@ pub fn bound_native_callable_export_value(module_name: &str, property_name: &str
             crate::gc::gc_collect_minor();
         }
     });
-    let exposed_name = if export_module_name == "fs" || export_module_name == "sqlite" {
-        native_callable_export_display_name(export_module_name, property_name)
-    } else if export_module_name == "url" && property_name == "resolveObject" {
-        realm_native_url_resolveObject_metadata!(name)
-    } else if export_module_name == "http" && property_name == "_connectionListener" {
-        realm_native_http_connectionListener_metadata!(name)
-    } else if export_module_name == "module" && property_name == "runMain" {
-        realm_native_module_runMain_metadata!(name)
-    } else if export_module_name == "fs" && property_name == "_toUnixTimestamp" {
-        realm_native_fs_toUnixTimestamp_metadata!(name)
-    } else {
-        property_name
-    };
+    let exposed_name = native_callable_export_display_name(export_module_name, property_name);
     closure.with_mut_ptr(|c: *mut crate::closure::ClosureHeader| {
         set_bound_native_closure_name(c, exposed_name);
     });
@@ -231,6 +219,9 @@ pub fn bound_native_callable_export_value(module_name: &str, property_name: &str
                 crate::value::js_nanbox_get_pointer(value.get_nanbox_f64()) as usize,
             );
         }
+    } else if export_module_name == "process" {
+        let decorated = unsafe { nm_attach_process(property_name, value.get_nanbox_f64(), 0) };
+        value.set_nanbox_f64(decorated);
     } else if export_module_name == "bun" && property_name == "plugin" {
         // Decorate once at creation so named imports, namespaces, and saved
         // Bun.plugin values share the same callable and clearAll property.
@@ -305,20 +296,18 @@ fn async_hooks_static_method_value(
         return f64::from_bits(crate::value::TAG_UNDEFINED);
     }
     let closure_handle = scope.root_raw_mut_ptr(closure);
-    set_bound_native_closure_name(
-        closure_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>(),
-        name,
-    );
-    set_builtin_closure_length(
-        closure_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-        length,
-    );
-    set_builtin_closure_non_constructable(
-        closure_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-    );
-    crate::value::js_nanbox_pointer(
-        closure_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64,
-    )
+    closure_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|closure_handle_ptr| {
+        set_bound_native_closure_name(closure_handle_ptr, name)
+    });
+    closure_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|closure_handle_ptr| {
+        set_builtin_closure_length(closure_handle_ptr as usize, length)
+    });
+    closure_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|closure_handle_ptr| {
+        set_builtin_closure_non_constructable(closure_handle_ptr as usize)
+    });
+    closure_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|closure_handle_ptr| {
+        crate::value::js_nanbox_pointer(closure_handle_ptr as i64)
+    })
 }
 
 extern "C" fn fs_namespace_descriptor_getter_thunk(
@@ -349,7 +338,7 @@ pub(crate) fn fs_namespace_descriptor_getter_value(property_name: &str) -> f64 {
     }
 
     let property_bytes: &'static [u8] = property_name.as_bytes().to_vec().leak();
-    let func_ptr = crate::fn_info!(#[realm(realm_decl! { "node:fs.default.FileReadStream.<get>", capture = property_key, constructible = true; "node:fs.default.FileWriteStream.<get>", capture = property_key, constructible = true; "node:fs.default.ReadStream.<get>", capture = property_key, constructible = true; "node:fs.default.Utf8Stream.<get>", capture = property_key, constructible = true; "node:fs.default.WriteStream.<get>", capture = property_key, constructible = true; "node:fs.default.promises.<get>", capture = property_key, constructible = true, spec = {name = "get"}, emit = metadata(realm_fs_promises_get_name); })] export crate::object::native_module::callable_exports::fs_namespace_descriptor_getter_thunk, 0; with_declared(0));
+    let func_ptr = crate::fn_info!(#[realm(realm_decl! { "node:fs.default.FileReadStream.<get>", effects = { stores(fresh); returns(native("node:fs.FileReadStream")) }, capture = property_key; "node:fs.default.FileWriteStream.<get>", effects = { stores(fresh); returns(native("node:fs.FileWriteStream")) }, capture = property_key; "node:fs.default.ReadStream.<get>", effects = { stores(fresh); returns(native("node:fs.FileReadStream")) }, capture = property_key; "node:fs.default.Utf8Stream.<get>", effects = { stores(fresh); returns(native("node:fs.Utf8Stream")) }, capture = property_key; "node:fs.default.WriteStream.<get>", effects = { stores(fresh); returns(native("node:fs.FileWriteStream")) }, capture = property_key; "node:fs.default.promises.<get>", effects = { stores(fresh); returns(namespace("node:fs.promises")) }, capture = property_key, spec = {name = "get"}, emit = metadata(realm_fs_promises_get_name); })] export crate::object::native_module::callable_exports::fs_namespace_descriptor_getter_thunk, 0; with_declared(0), with_flags(crate::closure::FN_NON_CONSTRUCTOR));
     let closure = crate::closure::js_closure_alloc(func_ptr, 2);
     crate::closure::closure_set_capture_word(closure, 0, property_bytes.as_ptr() as i64);
     crate::closure::closure_set_capture_word(closure, 1, property_bytes.len() as i64);
@@ -374,7 +363,7 @@ pub(crate) fn fs_namespace_descriptor_setter_value(property_name: &str) -> f64 {
         return f64::from_bits(bits);
     }
 
-    let func_ptr = crate::fn_info!(#[realm(realm_decl! { "node:fs.default.FileReadStream.<set>", constructible = true; "node:fs.default.FileWriteStream.<set>", constructible = true; "node:fs.default.ReadStream.<set>", constructible = true; "node:fs.default.WriteStream.<set>", constructible = true; })] export crate::object::native_module::callable_exports::fs_namespace_descriptor_setter_thunk, 1; with_declared(1));
+    let func_ptr = crate::fn_info!(#[realm(realm_decl! { "node:fs.default.FileReadStream.<set>"; "node:fs.default.FileWriteStream.<set>"; "node:fs.default.ReadStream.<set>"; "node:fs.default.WriteStream.<set>"; })] export crate::object::native_module::callable_exports::fs_namespace_descriptor_setter_thunk, 1; with_declared(1), with_flags(crate::closure::FN_NON_CONSTRUCTOR));
     let closure = crate::closure::js_closure_alloc(func_ptr, 0);
     let name = format!("set {property_name}");
     set_bound_native_closure_name(closure, &name);
@@ -425,7 +414,15 @@ pub(super) fn native_callable_export_display_name<'a>(module: &str, prop: &'a st
             _ => prop,
         }
     } else {
-        prop
+        match (module, prop) {
+            ("url", "parse") => realm_native_url_parse_metadata!(name),
+            ("url", "resolve") => realm_native_url_resolve_metadata!(name),
+            ("url", "resolveObject") => realm_native_url_resolveObject_metadata!(name),
+            ("http", "_connectionListener") => realm_native_http_connectionListener_metadata!(name),
+            ("module", "runMain") => realm_native_module_runMain_metadata!(name),
+            ("process", "hrtime.bigint") => "bigint",
+            _ => prop,
+        }
     }
 }
 
@@ -857,13 +854,9 @@ fn attach_assertion_error_prototype(constructor_value: f64) {
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let constructor = scope.root_nanbox_f64(constructor_value);
-    let error = {
-        let name = "Error";
-        scope.root_nanbox_f64(crate::object::js_get_global_this_builtin_value(
-            name.as_ptr(),
-            name.len(),
-        ))
-    };
+    // `%Error%`, not the global binding: node's AssertionError extends the
+    // realm's original Error whatever `globalThis.Error` holds.
+    let error = scope.root_nanbox_f64(crate::object::builtin_constructor_value("Error"));
     let error_prototype = {
         scope.root_nanbox_f64(unsafe {
             crate::value::js_dynamic_object_get_property(
@@ -878,20 +871,24 @@ fn attach_assertion_error_prototype(constructor_value: f64) {
         return;
     }
     if JSValue::from_bits(error_prototype.get_nanbox_f64().to_bits()).is_pointer() {
-        crate::object::prototype_chain::object_set_static_prototype(
-            proto.get_raw_mut_ptr::<ObjectHeader>() as usize,
-            error_prototype.get_nanbox_u64(),
-        );
+        proto.with_mut_ptr::<ObjectHeader, _>(|proto_ptr| {
+            crate::object::prototype_chain::object_set_static_prototype(
+                proto_ptr as usize,
+                error_prototype.get_nanbox_u64(),
+            )
+        });
     }
     let key = "constructor";
     let constructor_key = crate::string::js_string_from_bytes(key.as_ptr(), key.len() as u32);
-    super::define_builtin_data_property(
-        proto.get_raw_mut_ptr::<ObjectHeader>(),
-        constructor_key,
-        constructor.get_nanbox_f64(),
-        key.to_string(),
-        super::PropertyAttrs::new(true, false, true),
-    );
+    proto.with_mut_ptr::<ObjectHeader, _>(|proto_ptr| {
+        super::define_builtin_data_property(
+            proto_ptr,
+            constructor_key,
+            constructor.get_nanbox_f64(),
+            key.to_string(),
+            super::PropertyAttrs::new(true, false, true),
+        )
+    });
     // node: `AssertionError.prototype.toString()` is
     // `${this.name} [${this.code}]: ${this.message}`.
     let to_string = scope.root_nanbox_f64(async_hooks_static_method_value(
@@ -901,15 +898,18 @@ fn attach_assertion_error_prototype(constructor_value: f64) {
     ));
     let key = "toString";
     let to_string_key = crate::string::js_string_from_bytes(key.as_ptr(), key.len() as u32);
-    super::define_builtin_data_property(
-        proto.get_raw_mut_ptr::<ObjectHeader>(),
-        to_string_key,
-        to_string.get_nanbox_f64(),
-        key.to_string(),
-        super::PropertyAttrs::new(true, false, true),
-    );
-    let proto_value =
-        crate::value::js_nanbox_pointer(proto.get_raw_mut_ptr::<ObjectHeader>() as i64);
+    proto.with_mut_ptr::<ObjectHeader, _>(|proto_ptr| {
+        super::define_builtin_data_property(
+            proto_ptr,
+            to_string_key,
+            to_string.get_nanbox_f64(),
+            key.to_string(),
+            super::PropertyAttrs::new(true, false, true),
+        )
+    });
+    let proto_value = proto.with_mut_ptr::<ObjectHeader, _>(|proto_ptr| {
+        crate::value::js_nanbox_pointer(proto_ptr as i64)
+    });
     let closure = JSValue::from_bits(constructor.get_nanbox_f64().to_bits())
         .as_pointer::<crate::closure::ClosureHeader>() as usize;
     crate::closure::closure_set_dynamic_prop(closure, "prototype", proto_value);
@@ -1032,7 +1032,7 @@ fn attach_crypto_x509_certificate_shape(closure_addr: usize, constructor_value: 
 
     unsafe {
         let getter = crate::closure::js_closure_alloc(
-            crate::fn_info!(#[realm("node:crypto.X509Certificate.prototype.issuerCertificate.<get>", provider = intrinsic_closure, constructible = true)] export crate::object::native_module::callable_exports::x509_issuer_certificate_getter_thunk, 0; with_name("get issuerCertificate"), with_declared(0)),
+            crate::fn_info!(#[realm("node:crypto.X509Certificate.prototype.issuerCertificate.<get>", provider = intrinsic_closure, effects = { returns(prim(undefined)) })] export crate::object::native_module::callable_exports::x509_issuer_certificate_getter_thunk, 0; with_name("get issuerCertificate"), with_declared(0), with_flags(crate::closure::FN_NON_CONSTRUCTOR)),
             0,
         );
         if !getter.is_null() {
@@ -1300,26 +1300,34 @@ fn attach_tls_constructor_prototype(constructor_value: f64, constructor_name: &s
         scope.root_raw_mut_ptr(constructor as *mut crate::closure::ClosureHeader);
     let prototype = crate::realm_decl! { birth js_object_alloc(0, 0); realm { "node:tls.TLSSocket.prototype", extends = "node:net.Socket.prototype", members = { constructor; setKeyCert; getSharedSigalgs; getX509Certificate; getPeerX509Certificate; }; } };
     if prototype.is_null() {
-        return crate::value::js_nanbox_pointer(
-            constructor_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64,
+        return constructor_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(
+            |constructor_handle_ptr| crate::value::js_nanbox_pointer(constructor_handle_ptr as i64),
         );
     }
     let prototype_handle = scope.root_raw_mut_ptr(prototype);
     let constructor_key =
         crate::string::js_string_from_bytes(b"constructor".as_ptr(), "constructor".len() as u32);
     let constructor_key_handle = scope.root_string_ptr(constructor_key);
-    js_object_set_field_by_name(
-        prototype_handle.get_raw_mut_ptr(),
-        constructor_key_handle.get_raw_mut_ptr(),
-        crate::value::js_nanbox_pointer(
-            constructor_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64,
-        ),
-    );
-    super::super::set_builtin_property_attrs(
-        prototype_handle.get_raw_mut_ptr::<ObjectHeader>() as usize,
-        "constructor".to_string(),
-        super::super::PropertyAttrs::new(true, false, true),
-    );
+    prototype_handle.with_mut_ptr(|prototype_handle_ptr| {
+        constructor_key_handle.with_mut_ptr(|constructor_key_handle_ptr| {
+            js_object_set_field_by_name(
+                prototype_handle_ptr,
+                constructor_key_handle_ptr,
+                constructor_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(
+                    |constructor_handle_ptr| {
+                        crate::value::js_nanbox_pointer(constructor_handle_ptr as i64)
+                    },
+                ),
+            )
+        })
+    });
+    prototype_handle.with_mut_ptr::<ObjectHeader, _>(|prototype_handle_ptr| {
+        super::super::set_builtin_property_attrs(
+            prototype_handle_ptr as usize,
+            "constructor".to_string(),
+            super::super::PropertyAttrs::new(true, false, true),
+        )
+    });
 
     let thunk = crate::fn_info!(#[realm(realm_decl! { "node:tls.TLSSocket.prototype.getPeerX509Certificate", capture = property_key, constructible = true; "node:tls.TLSSocket.prototype.getSharedSigalgs", capture = property_key, constructible = true; "node:tls.TLSSocket.prototype.getX509Certificate", capture = property_key, constructible = true; "node:tls.TLSSocket.prototype.setKeyCert", capture = property_key, constructible = true, spec = {length = 1}, emit = metadata(realm_tls_setkey_public); })] export crate::object::native_module::callable_exports::tls_prototype_method_thunk, 1; with_rest(0));
     for &(name, length) in methods {
@@ -1328,61 +1336,77 @@ fn attach_tls_constructor_prototype(constructor_value: f64, constructor_name: &s
             continue;
         }
         let method_handle = scope.root_raw_mut_ptr(method);
-        crate::closure::closure_set_capture_word(
-            method_handle.get_raw_mut_ptr(),
-            0,
-            name.as_ptr() as i64,
-        );
-        crate::closure::closure_set_capture_word(
-            method_handle.get_raw_mut_ptr(),
-            1,
-            name.len() as i64,
-        );
+        method_handle.with_mut_ptr(|method_handle_ptr| {
+            crate::closure::closure_set_capture_word(method_handle_ptr, 0, name.as_ptr() as i64)
+        });
+        method_handle.with_mut_ptr(|method_handle_ptr| {
+            crate::closure::closure_set_capture_word(method_handle_ptr, 1, name.len() as i64)
+        });
         let name_string = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
         let name_handle = scope.root_string_ptr(name_string);
-        crate::closure::closure_define_dynamic_prop(
-            method_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-            "name",
-            f64::from_bits(JSValue::string_ptr(name_handle.get_raw_mut_ptr()).bits()),
-        );
-        super::super::set_builtin_property_attrs(
-            method_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-            "name".to_string(),
-            super::super::PropertyAttrs::new(false, false, true),
-        );
-        set_builtin_closure_length(
-            method_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-            length,
-        );
-        js_object_set_field_by_name(
-            prototype_handle.get_raw_mut_ptr(),
-            name_handle.get_raw_mut_ptr(),
-            crate::value::js_nanbox_pointer(
-                method_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64,
-            ),
-        );
-        super::super::set_builtin_property_attrs(
-            prototype_handle.get_raw_mut_ptr::<ObjectHeader>() as usize,
-            name.to_string(),
-            super::super::PropertyAttrs::new(true, false, true),
-        );
+        method_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|method_handle_ptr| {
+            crate::closure::closure_define_dynamic_prop(
+                method_handle_ptr as usize,
+                "name",
+                f64::from_bits(
+                    name_handle
+                        .with_mut_ptr(|name_handle_ptr| JSValue::string_ptr(name_handle_ptr))
+                        .bits(),
+                ),
+            )
+        });
+        method_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|method_handle_ptr| {
+            super::super::set_builtin_property_attrs(
+                method_handle_ptr as usize,
+                "name".to_string(),
+                super::super::PropertyAttrs::new(false, false, true),
+            )
+        });
+        method_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|method_handle_ptr| {
+            set_builtin_closure_length(method_handle_ptr as usize, length)
+        });
+        prototype_handle.with_mut_ptr(|prototype_handle_ptr| {
+            name_handle.with_mut_ptr(|name_handle_ptr| {
+                js_object_set_field_by_name(
+                    prototype_handle_ptr,
+                    name_handle_ptr,
+                    method_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(
+                        |method_handle_ptr| {
+                            crate::value::js_nanbox_pointer(method_handle_ptr as i64)
+                        },
+                    ),
+                )
+            })
+        });
+        prototype_handle.with_mut_ptr::<ObjectHeader, _>(|prototype_handle_ptr| {
+            super::super::set_builtin_property_attrs(
+                prototype_handle_ptr as usize,
+                name.to_string(),
+                super::super::PropertyAttrs::new(true, false, true),
+            )
+        });
     }
 
-    crate::closure::closure_set_dynamic_prop(
-        constructor_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-        "prototype",
-        crate::value::js_nanbox_pointer(prototype_handle.get_raw_mut_ptr::<ObjectHeader>() as i64),
-    );
+    constructor_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|constructor_handle_ptr| {
+        crate::closure::closure_set_dynamic_prop(
+            constructor_handle_ptr as usize,
+            "prototype",
+            prototype_handle.with_mut_ptr::<ObjectHeader, _>(|prototype_handle_ptr| {
+                crate::value::js_nanbox_pointer(prototype_handle_ptr as i64)
+            }),
+        )
+    });
     let parent_kind = match constructor_name {
         "Server" => TLS_PARENT_EVENT_EMITTER,
         "TLSSocket" => TLS_PARENT_DUPLEX,
         _ => 0,
     };
     if parent_kind != 0 {
-        let bits = crate::value::js_nanbox_pointer(
-            prototype_handle.get_raw_mut_ptr::<ObjectHeader>() as i64,
-        )
-        .to_bits();
+        let bits = prototype_handle
+            .with_mut_ptr::<ObjectHeader, _>(|prototype_handle_ptr| {
+                crate::value::js_nanbox_pointer(prototype_handle_ptr as i64)
+            })
+            .to_bits();
         crate::gc::runtime_write_barrier_root_nanbox(bits);
         TLS_DERIVED_PROTOTYPES.with(|prototypes| {
             let mut prototypes = prototypes.borrow_mut();
@@ -1391,14 +1415,16 @@ fn attach_tls_constructor_prototype(constructor_value: f64, constructor_name: &s
             }
         });
     }
-    super::super::set_builtin_property_attrs(
-        constructor_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-        "prototype".to_string(),
-        super::super::PropertyAttrs::new(true, false, false),
-    );
-    crate::value::js_nanbox_pointer(
-        constructor_handle.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64,
-    )
+    constructor_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|constructor_handle_ptr| {
+        super::super::set_builtin_property_attrs(
+            constructor_handle_ptr as usize,
+            "prototype".to_string(),
+            super::super::PropertyAttrs::new(true, false, false),
+        )
+    });
+    constructor_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|constructor_handle_ptr| {
+        crate::value::js_nanbox_pointer(constructor_handle_ptr as i64)
+    })
 }
 
 pub(crate) fn tls_constructor_prototype_is_instance_of(value: f64, parent_name: &str) -> bool {
@@ -1665,6 +1691,38 @@ pub(crate) unsafe fn nm_attach_stream(
     value
 }
 
+/// The `process` members' own properties, at both places a `process`
+/// callable is minted (`bound_native_callable_export_value` and the
+/// statically named export declarations).
+pub(crate) unsafe fn nm_attach_process(property_name: &str, value: f64, _addr: usize) -> f64 {
+    if property_name == "hrtime" {
+        attach_process_hrtime_bigint(value)
+    } else {
+        value
+    }
+}
+
+/// `process.hrtime` carries `bigint` as an own function member, as in Node
+/// (`hrtime.bigint = hrtimeBigInt`: writable, enumerable, configurable), so a
+/// `process.hrtime` read as a value (`const p = process; p.hrtime.bigint()`)
+/// holds what the direct `process.hrtime.bigint()` lowering calls. Decorated
+/// where the one `hrtime` callable is minted ([`nm_attach_process`]).
+fn attach_process_hrtime_bigint(value: f64) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let hrtime = scope.root_nanbox_f64(value);
+    let bigint = scope.root_nanbox_f64(bound_native_callable_export_value(
+        "process",
+        "hrtime.bigint",
+    ));
+    crate::closure::closure_define_data_with_attrs(
+        crate::value::js_nanbox_get_pointer(hrtime.get_nanbox_f64()) as usize,
+        "bigint",
+        bigint.get_nanbox_f64(),
+        crate::object::PropertyAttrs::new(true, true, true),
+    );
+    hrtime.get_nanbox_f64()
+}
+
 /// Ensure the public `ChildProcess` constructor has its prototype. The direct
 /// codegen path can create the bound constructor without installing the module
 /// attach hook first.
@@ -1802,13 +1860,18 @@ pub(crate) unsafe fn nm_attach_crypto(
     value
 }
 
-#[allow(unused_mut)]
+/// A perf_hooks constructor minted by its static export body (a member read
+/// such as `perf_hooks.PerformanceObserver.supportedEntryTypes` before any
+/// `new`) gets the prototype and statics `bound_native_callable_export_value`
+/// gives it: whichever path mints the constructor first is the only one that
+/// decorates it (#15223).
 #[inline(always)]
 pub(crate) unsafe fn nm_attach_perf_hooks(
-    _property_name: &str,
+    property_name: &str,
     value: f64,
-    _closure_addr: usize,
+    closure_addr: usize,
 ) -> f64 {
+    crate::perf_hook_slots::attach_perf_hooks_constructor(property_name, value, closure_addr);
     value
 }
 
@@ -1928,3 +1991,7 @@ pub(crate) unsafe fn nm_attach_util(
 #[cfg(test)]
 #[path = "buffer_proto_call_tests.rs"]
 mod buffer_proto_call_tests;
+
+#[cfg(test)]
+#[path = "callable_export_name_tests.rs"]
+mod callable_export_name_tests;

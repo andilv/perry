@@ -14,11 +14,14 @@ fn hoisted_run(ids: &[u32]) -> Vec<Stmt> {
             .map(|&other| Stmt::Expr(Expr::LocalGet(other)))
             .collect::<Vec<_>>();
         body.push(Stmt::Let {
+            byte_offset: 0,
             id,
             name: format!("f{id}"),
             ty: Type::Any,
             mutable: true,
             init: Some(Expr::Closure {
+                type_params: Vec::new(),
+                byte_offset: 0,
                 func_id: 100 + id,
                 params: Vec::new(),
                 return_type: Type::Any,
@@ -27,6 +30,7 @@ fn hoisted_run(ids: &[u32]) -> Vec<Stmt> {
                 mutable_captures: Vec::new(),
                 captures_this: false,
                 captures_new_target: false,
+                construct_only: false,
                 enclosing_class: None,
                 is_arrow: false,
                 is_async: false,
@@ -35,13 +39,14 @@ fn hoisted_run(ids: &[u32]) -> Vec<Stmt> {
             }),
         });
     }
-    body.push(Stmt::Return(Some(Expr::LocalGet(ids[0]))));
+    body.push(Stmt::Return(Some(Expr::LocalGet(ids[0])), 0));
     body
 }
 
 pub(crate) fn function_ir(ids: &[u32]) -> String {
     let mut module = Module::new("closure_births_probe.ts");
     module.functions.push(Function {
+        byte_offset: 0,
         id: 1,
         name: "probe1".into(),
         type_params: Vec::new(),
@@ -56,6 +61,7 @@ pub(crate) fn function_ir(ids: &[u32]) -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     crate::scope_env::group_scope_boxes(&mut module);
     let options = crate::CompileOptions {

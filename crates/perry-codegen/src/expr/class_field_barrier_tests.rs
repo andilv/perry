@@ -96,7 +96,6 @@ pub(crate) fn ir_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -143,6 +142,7 @@ const BOXED_ID: u32 = 9;
 
 fn field(name: &str, ty: Type) -> ClassField {
     ClassField {
+        byte_offset: 0,
         origin: perry_hir::ClassFieldOrigin::Definition,
         name: name.to_string(),
         key_expr: None,
@@ -162,10 +162,12 @@ fn field(name: &str, ty: Type) -> ClassField {
 /// all.
 fn param_prologue_ctor() -> Function {
     Function {
+        byte_offset: 0,
         id: 90,
         name: "constructor".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: PARAM_ID,
             name: "v".to_string(),
             ty: Type::Any,
@@ -190,6 +192,7 @@ fn param_prologue_ctor() -> Function {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }
 }
 
@@ -227,10 +230,12 @@ fn probe_module() -> Module {
     let mut m = Module::new("class_field_barrier.ts");
     m.classes = vec![boxed_class()];
     m.functions = vec![Function {
+        byte_offset: 0,
         id: 1,
         name: "probe".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: STORED_ID,
             name: "x".to_string(),
             ty: Type::Any,
@@ -246,6 +251,7 @@ fn probe_module() -> Module {
         // other class-field store is the static-key store site (#12483).
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: BOXED_ID,
                 name: "b".to_string(),
                 ty: Type::Named("Boxed".to_string()),
@@ -266,7 +272,7 @@ fn probe_module() -> Module {
                 byte_offset: 0,
                 byte_end: 0,
             }),
-            Stmt::Return(Some(Expr::LocalGet(BOXED_ID))),
+            Stmt::Return(Some(Expr::LocalGet(BOXED_ID)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -276,6 +282,7 @@ fn probe_module() -> Module {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }];
     m.init = vec![Stmt::Expr(Expr::Call {
         byte_end: 0,

@@ -349,7 +349,7 @@ fn nd_define_on_top_keeps_today() {
 fn gd_src(body: &str) -> String {
     format!(
         "class A {{ zz = 1; }}
-        const unknown: any = (globalThis as any)[process.argv[2]];
+        declare function opaque(): any; const unknown: any = opaque();
         unknown.take2(globalThis);
         const u: any = unknown.get();
         const k = String(process.argv[3]);
@@ -365,7 +365,10 @@ fn gd_src(body: &str) -> String {
 fn gd_known(pf: &ProgramFacts) -> bool {
     let probe = |key: &str, ns: &str| {
         let ss: Vec<_> = pf.sites.iter().filter(|s| s.key == key).collect();
-        !ss.is_empty() && ss.iter().all(|s| !s.top && s.receivers.iter().all(|r| r == ns))
+        !ss.is_empty()
+            && ss
+                .iter()
+                .all(|s| !s.top && s.receivers.iter().all(|r| r == ns))
     };
     probe("max", "builtin:Math") && probe("keys", "builtin:Object")
 }
@@ -378,7 +381,11 @@ fn gd_known(pf: &ProgramFacts) -> bool {
 fn gd_any_key_delete_through_top_keeps_globals() {
     let src = gd_src("delete u[k];");
     let pf = facts_mods(&[("main", &src)]);
-    assert!(gd_known(&pf), "Math and Object are the intrinsics\n{}", pf.dump_text());
+    assert!(
+        gd_known(&pf),
+        "Math and Object are the intrinsics\n{}",
+        pf.dump_text()
+    );
 }
 
 /// RED: the same delete inside a function unknown code calls.
@@ -386,16 +393,35 @@ fn gd_any_key_delete_through_top_keeps_globals() {
 fn gd_any_key_delete_in_handed_function_keeps_globals() {
     let src = gd_src("unknown.take(function (o: any, kk: any) { delete o[kk]; });");
     let pf = facts_mods(&[("main", &src)]);
-    assert!(gd_known(&pf), "Math and Object are the intrinsics\n{}", pf.dump_text());
+    assert!(
+        gd_known(&pf),
+        "Math and Object are the intrinsics\n{}",
+        pf.dump_text()
+    );
 }
 
-/// KEEP: a store through ⊤ under any key may write `Math`: ⊤ as before.
+/// A store through ⊤ under any key writes no global: P-N1 (owner
+/// 2026-11-23: a value the analysis does not model is never the global
+/// object). Control (KEEP): the same store into the global object by name
+/// may write `Math`.
 #[test]
-fn gd_any_key_store_through_top_still_writes_globals() {
-    for body in ["u[k] = new A();", "delete u[k]; u[k] = new A();", "u[k] = new A(); delete u[k];"] {
+fn gd_any_key_store_through_top_writes_no_global() {
+    for body in [
+        "u[k] = new A();",
+        "delete u[k]; u[k] = new A();",
+        "u[k] = new A(); delete u[k];",
+    ] {
         let src = gd_src(body);
         let pf = facts_mods(&[("main", &src)]);
-        assert!(!gd_known(&pf), "{body}: Math may be written\n{}", pf.dump_text());
+        assert!(gd_known(&pf), "{body}: Math is the intrinsic\n{}", pf.dump_text());
+        let named = body.replace("u[k]", "(globalThis as any)[k]");
+        let src = gd_src(&named);
+        let pf = facts_mods(&[("main", &src)]);
+        assert!(
+            !gd_known(&pf),
+            "{named}: Math may be written\n{}",
+            pf.dump_text()
+        );
     }
 }
 

@@ -4,6 +4,21 @@ use super::*;
 pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
     crate::family_reach::namespace(m, ns, None);
     m.diagnostic_builtin(call, |_| format!("new {ns:?}"));
+    // The global object, Math, JSON, Reflect, console and process
+    // are ordinary objects without [[Construct]]: `new` throws a TypeError at
+    // IsConstructor (ECMA-262 13.3.5.1.1 step 7; 19, 21.3, 25.5, 28.1). It
+    // builds no object and runs no code; nothing flows (as `call_throws`).
+    if matches!(
+        ns,
+        BuiltinNs::GlobalThis
+            | BuiltinNs::Math
+            | BuiltinNs::Json
+            | BuiltinNs::Reflect
+            | BuiltinNs::Console
+            | BuiltinNs::Process
+    ) {
+        return;
+    }
     // A spread shifts argument positions, so a summary that reads fixed
     // positions cannot be trusted. Every fixed and spread value may land in
     // each position such a summary consumes (at most three), so rematch the
@@ -14,12 +29,14 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
         let c2 = m.calls.len() as CallId;
         m.calls.push(CallSite {
             first_arg_fixed: false,
+            spread_pos: None,
             this: ThisArg::Undef,
             args: vec![vals; c.args.len().max(3)],
             spread: vec![],
             ret: c.ret,
             site: c.site,
-            region: m.thrown,
+            region: c.region,
+            fwd_of: None,
         });
         m.why_mint(c2, None, u32::MAX);
         return new_builtin_ns(m, ns, c2);
@@ -81,12 +98,14 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
                     ex,
                     CallSite {
                         first_arg_fixed: false,
+                        spread_pos: None,
                         this: ThisArg::Undef,
                         args: vec![rn, jn],
                         spread: vec![],
                         ret,
                         site: call2,
                         region: pr,
+                        fwd_of: None,
                     },
                     move |m, tg, call2| m.cons(tg, Cons::Call { call: call2 }),
                 );
@@ -94,7 +113,26 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
             ret_tok(m, call, p);
         }
         BuiltinNs::Error | BuiltinNs::NativeError(_) | BuiltinNs::AggregateError => {
-            implicit_args(m, call, "Error message", Protocol::Any);
+            // Rule NPARG (as the Error-family native parent, native_protocol.rs
+            // `error_parent_args`): the message is ToString'd (Protocol::ToPrimitive,
+            // nothing else of it is read or called), `options` gets one [[Get]]
+            // of `cause` stored below, later operands are never read. The
+            // AggregateError message is operand 1 (operand 0 is iterated).
+            let msg_at = usize::from(ns == BuiltinNs::AggregateError);
+            // (A spread was widened to every position above.)
+            let message: Vec<NodeId> = arg(m, call, msg_at).into_iter().collect();
+            let why = m.reason("Error message ToString");
+            for &a in &message {
+                m.why_implicit(a, why, call);
+                m.cons(
+                    a,
+                    Cons::Implicit {
+                        reason: why,
+                        proto: Protocol::ToPrimitive,
+                        region: m.thrown,
+                    },
+                );
+            }
             let e = error_tok(m, call);
             let options = if ns == BuiltinNs::AggregateError {
                 if let Some(src) = arg(m, call, 0) {
@@ -379,12 +417,14 @@ pub fn construct_named(m: &mut Model, name: &str, call: CallId) {
         }
         _ => match super::effects::declared_ctor(name) {
             // The realm's constructor, while the global holds it: what its
-            // declaration says. A write under the name (now, or later in the
-            // solve: the replay) is the unknown constructor again.
+            // declaration says. A write of a value under the name (now, or
+            // later in the solve: the replay) is the unknown constructor
+            // again; a delete only makes the binding absent, whose `new`
+            // throws the realm's ReferenceError (`native_value_written`).
             Some(e) if !m.unit_mode => {
                 let g = m.tok(TokKind::Builtin(BuiltinNs::GlobalThis));
                 let a = m.atom(name);
-                if native_written(m, g, a) {
+                if super::native_protocol::native_value_written(m, g, a) {
                     unknown_method(m, call, &format!("argument of written constructor {name}"));
                 } else {
                     m.native_missing.push((g, a, NativeMiss::New(call)));

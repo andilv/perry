@@ -2,6 +2,7 @@ use super::*;
 
 fn graph_function(id: FuncId, dependencies: &[FuncId]) -> Function {
     Function {
+        byte_offset: 0,
         id,
         name: format!("f{id}"),
         type_params: Vec::new(),
@@ -19,6 +20,7 @@ fn graph_function(id: FuncId, dependencies: &[FuncId]) -> Function {
         was_plain_async: false,
         was_unrolled: false,
         is_strict: false,
+        construct_only: false,
     }
 }
 

@@ -1,4 +1,4 @@
-//! P3 B1 (DESIGN-p3-canonical-numbers rev 3.1 §2): consumers that drop an
+//! P3 B1: consumers that drop an
 //! INT32 test because the facts prove a value a plain Number.
 //!
 //! The fact is wpfacts' NUM declaration (REVIEW-p3 R2): an element read whose
@@ -52,12 +52,16 @@ pub(crate) fn enabled() -> bool {
 
 /// The facts' answer for `e`, when they cover it.
 pub(crate) fn of(ctx: &FnCtx<'_>, e: &Expr) -> Option<Num> {
-    if !enabled() || ctx.wpfacts_off || ctx.wpfacts.interp_guard {
+    if !enabled() || ctx.wpfacts_off {
         return None;
     }
     match e {
         // I32 at rest B2: a present at-rest slot holds an int32 Number.
-        Expr::IndexGet { .. } if crate::expr::rest_elems::number_read(ctx, e) => Some(Num::Number),
+        Expr::IndexGet { .. } | Expr::RegionOut { .. }
+            if crate::expr::rest_elems::number_read(ctx, e) =>
+        {
+            Some(Num::Number)
+        }
         Expr::IndexGet { element_offset, .. } => element(ctx, *element_offset),
         // `x ?? d`: `d` replaces exactly the `undefined` (and `null`, which a
         // Number-or-undefined value never is).
@@ -65,6 +69,7 @@ pub(crate) fn of(ctx: &FnCtx<'_>, e: &Expr) -> Option<Num> {
             op: LogicalOp::Coalesce,
             left,
             right,
+            ..
         } => {
             of(ctx, left)?;
             let d = matches!(right.as_ref(), Expr::Integer(_) | Expr::Number(_))
@@ -77,7 +82,7 @@ pub(crate) fn of(ctx: &FnCtx<'_>, e: &Expr) -> Option<Num> {
 
 /// The facts' answer for the element read at `element_offset`.
 pub(crate) fn element(ctx: &FnCtx<'_>, element_offset: u32) -> Option<Num> {
-    if !enabled() || ctx.wpfacts_off || ctx.wpfacts.interp_guard || element_offset == 0 {
+    if !enabled() || ctx.wpfacts_off || element_offset == 0 {
         return None;
     }
     ctx.wpfacts

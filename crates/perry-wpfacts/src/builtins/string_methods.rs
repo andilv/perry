@@ -104,6 +104,7 @@ pub(crate) fn to_prim(m: &mut Model, v: NodeId, why: &str) {
         Cons::Implicit {
             reason: r,
             proto: Protocol::ToPrimitive,
+            region: m.thrown,
         },
     );
 }
@@ -182,12 +183,14 @@ fn method_call(m: &mut Model, by: CallId, recv: NodeId, key: &str, args: Vec<Nod
         recv,
         CallSite {
             first_arg_fixed: false,
+            spread_pos: None,
             this: ThisArg::Node(recv),
             args,
             spread: vec![],
             ret,
             site: call,
-            region: m.thrown,
+            region: m.calls[by as usize].region,
+            fwd_of: None,
         },
         move |m, tg, call| {
             m.cons(
@@ -411,11 +414,18 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
                 .get(&call)
                 .copied()
                 .filter(|_| matches!(name, "indexOf" | "lastIndexOf"));
-            let saved = (one_unit || index_len.is_some()).then(|| {
+            // Rule CU: a code unit at a text-proven index (`Model::code_unit_calls`).
+            let code_unit = name == "charCodeAt" && m.code_unit_calls.contains(&call);
+            let saved = (one_unit || index_len.is_some() || code_unit).then(|| {
+                let num = match index_len {
+                    Some(l) => crate::model::Iv::int(-1, l),
+                    None if code_unit => crate::model::Iv::int(0, 65535),
+                    None => crate::model::Iv::TOP,
+                };
                 m.cur_range.replace(crate::model::Rg {
-                    num: index_len.map_or(crate::model::Iv::TOP, |l| crate::model::Iv::int(-1, l)),
+                    num,
                     chr: crate::model::range::CHAR_ANY,
-                    frac: index_len.is_none(),
+                    frac: index_len.is_none() && !code_unit,
                 })
             });
             ret_prim(m, call, r);
@@ -821,6 +831,7 @@ fn split(m: &mut Model, call: CallId, recv: NodeId) {
             key: Key::Named(li),
             src: q,
             site,
+            region: m.thrown,
         },
     );
     let z = method_call(m, call, splitter, "exec", vec![s]);
@@ -858,12 +869,14 @@ fn construct(m: &mut Model, by: CallId, ctor: NodeId, args: Vec<NodeId>) -> Node
         ctor,
         CallSite {
             first_arg_fixed: false,
+            spread_pos: None,
             this: ThisArg::Undef,
             args,
             spread: vec![],
             ret,
             site: call,
-            region: m.thrown,
+            region: m.calls[by as usize].region,
+            fwd_of: None,
         },
         move |m, tg, call| m.cons(tg, Cons::New { call }),
     );

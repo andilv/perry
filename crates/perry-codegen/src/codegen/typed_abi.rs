@@ -340,7 +340,7 @@ pub(crate) fn typed_arg_is_guard_candidate(
         // separately proven outer Array kind intentionally erases its element
         // details to `Any`. The consumer still validates/coerces the live
         // result before using a raw representation.
-        Expr::IndexGet { object, index, .. }
+        Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. }
             if crate::type_analysis::is_numeric_expr(ctx, index) =>
         {
             let Expr::LocalGet(array_id) = object.as_ref() else {
@@ -617,7 +617,7 @@ pub(crate) fn nonnegative_index_fast_array_params(
         },
         Stmt::Let {
             id: value_id,
-            init: Some(Expr::IndexGet { object, index, .. }),
+            init: Some(Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. }),
             ..
         },
         Stmt::If {
@@ -625,7 +625,7 @@ pub(crate) fn nonnegative_index_fast_array_params(
             then_branch: sentinel_branch,
             else_branch: None,
         },
-        Stmt::Return(Some(Expr::LocalGet(return_id))),
+        Stmt::Return(Some(Expr::LocalGet(return_id)), _),
     ) = (
         &method.body[0],
         &method.body[1],
@@ -654,7 +654,7 @@ pub(crate) fn nonnegative_index_fast_array_params(
         Expr::Compare {
             op: CompareOp::Eq | CompareOp::LooseEq,
             left,
-            right,
+            right, ..
         } if matches!(
             (left.as_ref(), right.as_ref()),
             (Expr::LocalGet(id), Expr::Undefined) | (Expr::Undefined, Expr::LocalGet(id))
@@ -666,7 +666,7 @@ pub(crate) fn nonnegative_index_fast_array_params(
         Expr::Compare {
             op: CompareOp::Eq | CompareOp::LooseEq,
             left,
-            right,
+            right, ..
         } if matches!(left.as_ref(), Expr::LocalGet(id) if *id == *value_id)
             || matches!(right.as_ref(), Expr::LocalGet(id) if *id == *value_id)
     );
@@ -742,41 +742,6 @@ pub(crate) fn typed_i32_closure_name(generic_name: &str) -> String {
 
 pub(crate) fn typed_string_closure_name(generic_name: &str) -> String {
     format!("{generic_name}$typed_string")
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_typed_f64_function_candidate(function: &Function) -> bool {
-    typed_f64_callable_rejection_reason(function).is_none()
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_typed_i32_function_candidate(function: &Function) -> bool {
-    typed_i32_function_rejection_reason(function).is_none()
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_typed_i1_function_candidate(function: &Function) -> bool {
-    typed_i1_function_rejection_reason_impl(function).is_none()
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_typed_string_function_candidate(function: &Function) -> bool {
-    typed_string_function_rejection_reason(function).is_none()
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_typed_f64_method_candidate(method: &Function) -> bool {
-    typed_f64_callable_rejection_reason(method).is_none()
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_typed_i1_method_candidate(method: &Function) -> bool {
-    typed_i1_function_rejection_reason_impl(method).is_none()
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_typed_string_method_candidate(method: &Function) -> bool {
-    typed_string_method_rejection_reason(method).is_none()
 }
 
 pub(crate) fn typed_f64_function_rejection_reason(
@@ -882,15 +847,6 @@ pub(crate) fn typed_string_method_rejection_reason(
     typed_string_function_rejection_reason(method)
 }
 
-#[allow(dead_code)]
-pub(crate) fn is_typed_f64_closure_candidate(expr: &Expr) -> bool {
-    typed_f64_closure_rejection_reason(expr).is_none()
-}
-
-pub(crate) fn typed_f64_closure_rejection_reason(expr: &Expr) -> Option<TypedCloneRejectionReason> {
-    typed_f64_closure_rejection_reason_with_types(expr, &HashMap::new())
-}
-
 pub(crate) fn typed_f64_closure_rejection_reason_with_types(
     expr: &Expr,
     module_local_types: &HashMap<u32, Type>,
@@ -946,15 +902,6 @@ pub(crate) fn typed_f64_closure_rejection_reason_with_types(
     }
 
     typed_f64_body_rejection_reason(body, numeric_params)
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_typed_i1_closure_candidate(expr: &Expr) -> bool {
-    typed_i1_closure_rejection_reason(expr).is_none()
-}
-
-pub(crate) fn typed_i1_closure_rejection_reason(expr: &Expr) -> Option<TypedCloneRejectionReason> {
-    typed_i1_closure_rejection_reason_with_types(expr, &HashMap::new())
 }
 
 pub(crate) fn typed_i1_closure_rejection_reason_with_types(
@@ -1073,17 +1020,6 @@ pub(crate) fn typed_i32_closure_rejection_reason_with_types(
     }
 
     typed_i32_body_rejection_reason(body, locals)
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_typed_string_closure_candidate(expr: &Expr) -> bool {
-    typed_string_closure_rejection_reason(expr).is_none()
-}
-
-pub(crate) fn typed_string_closure_rejection_reason(
-    expr: &Expr,
-) -> Option<TypedCloneRejectionReason> {
-    typed_string_closure_rejection_reason_with_types(expr, &HashMap::new())
 }
 
 pub(crate) fn typed_string_closure_rejection_reason_with_types(
@@ -1445,7 +1381,7 @@ fn typed_f64_receiver_body_rejection_reason(
         }
     }
     match last {
-        Stmt::Return(Some(expr)) => receiver_expr_is_typed_f64_safe(
+        Stmt::Return(Some(expr), _) => receiver_expr_is_typed_f64_safe(
             chain_fields,
             expr,
             &locals,
@@ -1495,7 +1431,9 @@ fn receiver_expr_is_typed_f64_safe(
                 Err(TypedCloneRejectionReason::ReturnExprNotTypedF64Safe)
             }
         }
-        Expr::Binary { op, left, right } => {
+        Expr::Binary {
+            op, left, right, ..
+        } => {
             if !matches!(
                 op,
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
@@ -1552,8 +1490,8 @@ fn typed_f64_body_rejection_reason(
         }
     }
     match last {
-        Stmt::Return(Some(expr)) if expr_is_typed_f64_safe(expr, &locals) => None,
-        Stmt::Return(Some(_)) => Some(TypedCloneRejectionReason::ReturnExprNotTypedF64Safe),
+        Stmt::Return(Some(expr), _) if expr_is_typed_f64_safe(expr, &locals) => None,
+        Stmt::Return(Some(_), _) => Some(TypedCloneRejectionReason::ReturnExprNotTypedF64Safe),
         _ => Some(TypedCloneRejectionReason::BodyNotSingleReturn),
     }
 }
@@ -1580,8 +1518,8 @@ fn typed_i32_body_rejection_reason(
         }
     }
     match last {
-        Stmt::Return(Some(expr)) if expr_is_typed_i32_safe(expr, &locals) => None,
-        Stmt::Return(Some(_)) => Some(TypedCloneRejectionReason::ReturnExprNotTypedI32Safe),
+        Stmt::Return(Some(expr), _) if expr_is_typed_i32_safe(expr, &locals) => None,
+        Stmt::Return(Some(_), _) => Some(TypedCloneRejectionReason::ReturnExprNotTypedI32Safe),
         _ => Some(TypedCloneRejectionReason::BodyNotSingleReturn),
     }
 }
@@ -1617,8 +1555,8 @@ fn typed_i1_body_rejection_reason(
         }
     }
     match last {
-        Stmt::Return(Some(expr)) if expr_is_typed_i1_safe(expr, &locals) => None,
-        Stmt::Return(Some(_)) => Some(TypedCloneRejectionReason::ReturnExprNotTypedI1Safe),
+        Stmt::Return(Some(expr), _) if expr_is_typed_i1_safe(expr, &locals) => None,
+        Stmt::Return(Some(_), _) => Some(TypedCloneRejectionReason::ReturnExprNotTypedI1Safe),
         _ => Some(TypedCloneRejectionReason::BodyNotSingleReturn),
     }
 }
@@ -1645,8 +1583,8 @@ fn typed_string_body_rejection_reason(
         }
     }
     match last {
-        Stmt::Return(Some(expr)) if expr_is_typed_string_safe(expr, &locals) => None,
-        Stmt::Return(Some(_)) => Some(TypedCloneRejectionReason::ReturnExprNotTypedStringSafe),
+        Stmt::Return(Some(expr), _) if expr_is_typed_string_safe(expr, &locals) => None,
+        Stmt::Return(Some(_), _) => Some(TypedCloneRejectionReason::ReturnExprNotTypedStringSafe),
         _ => Some(TypedCloneRejectionReason::BodyNotSingleReturn),
     }
 }
@@ -1661,7 +1599,9 @@ fn expr_is_typed_f64_safe(expr: &Expr, locals: &HashMap<u32, TypedParamRep>) -> 
         Expr::Unary { op, operand } => {
             matches!(op, UnaryOp::Pos | UnaryOp::Neg) && expr_is_typed_f64_safe(operand, locals)
         }
-        Expr::Binary { op, left, right } => {
+        Expr::Binary {
+            op, left, right, ..
+        } => {
             matches!(
                 op,
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
@@ -1680,7 +1620,9 @@ fn expr_is_typed_i32_safe(expr: &Expr, locals: &HashMap<u32, TypedParamRep>) -> 
             op: UnaryOp::BitNot,
             operand,
         } => expr_is_typed_i32_safe(operand, locals),
-        Expr::Binary { op, left, right } => {
+        Expr::Binary {
+            op, left, right, ..
+        } => {
             matches!(
                 op,
                 BinaryOp::BitAnd
@@ -1703,12 +1645,16 @@ fn expr_is_typed_i1_safe(expr: &Expr, locals: &HashMap<u32, TypedParamRep>) -> b
             op: UnaryOp::Not,
             operand,
         } => expr_is_typed_i1_safe(operand, locals),
-        Expr::Logical { op, left, right } => {
+        Expr::Logical {
+            op, left, right, ..
+        } => {
             matches!(op, LogicalOp::And | LogicalOp::Or)
                 && expr_is_typed_i1_safe(left, locals)
                 && expr_is_typed_i1_safe(right, locals)
         }
-        Expr::Compare { op, left, right } => {
+        Expr::Compare {
+            op, left, right, ..
+        } => {
             let bool_compare = matches!(
                 op,
                 CompareOp::Eq | CompareOp::Ne | CompareOp::LooseEq | CompareOp::LooseNe

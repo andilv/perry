@@ -70,6 +70,7 @@ fn module_ir(quiet: bool) -> String {
         byte_offset: 0,
     }));
     let counter = Stmt::Let {
+        byte_offset: 0,
         id: I,
         name: "i".to_string(),
         ty: Type::Number,
@@ -77,6 +78,7 @@ fn module_ir(quiet: bool) -> String {
         init: Some(Expr::Integer(0)),
     };
     let condition = Expr::Compare {
+        byte_offset: 0,
         op: CompareOp::Lt,
         left: Box::new(Expr::LocalGet(I)),
         right: Box::new(Expr::PropertyGet {
@@ -102,10 +104,12 @@ fn module_ir(quiet: bool) -> String {
         }),
     ))];
     module.functions.push(Function {
+        byte_offset: 0,
         id: 1,
         name: "f".to_string(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: BS,
             name: "bs".to_string(),
             ty: Type::Array(Box::new(Type::Any)),
@@ -117,6 +121,7 @@ fn module_ir(quiet: bool) -> String {
         return_type: Type::Any,
         body: vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: S,
                 name: "s".to_string(),
                 ty: Type::Any,
@@ -129,7 +134,7 @@ fn module_ir(quiet: bool) -> String {
                 update: Some(update),
                 body,
             },
-            Stmt::Return(Some(Expr::LocalGet(S))),
+            Stmt::Return(Some(Expr::LocalGet(S)), 0),
         ],
         is_async: false,
         is_generator: false,
@@ -139,6 +144,7 @@ fn module_ir(quiet: bool) -> String {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     let opts = CompileOptions {
         emit_ir_only: true,
@@ -206,5 +212,27 @@ fn without_the_quiet_facts_the_read_takes_no_bounded_tier() {
     assert!(
         ir.contains("call double @perry_array_read_cold_shared("),
         "premise: `bs[i]` takes the generic read with its full fallback\n{ir}"
+    );
+}
+
+#[test]
+fn a_key_past_the_store_takes_the_generic_read() {
+    // #15608: the loop bounds the key by the length, which a holey Array's
+    // store may not reach: the header block tests the key against the
+    // capacity (payload `+4`) before the fast arm loads the slot.
+    let ir = module_ir(true);
+    let header = block(&ir, "bidx.header.");
+    let lazy = block(&ir, "bidx.lazy.");
+    assert!(
+        header.contains("getelementptr i8, ptr") && header.contains("i64 4"),
+        "the header block loads the capacity\n{header}"
+    );
+    assert!(
+        header.contains("icmp uge i32"),
+        "key against capacity\n{header}"
+    );
+    assert!(
+        header.contains(&format!("label %{}", label_of(lazy))),
+        "a key past the store takes the generic read\n{header}"
     );
 }

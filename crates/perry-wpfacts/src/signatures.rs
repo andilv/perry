@@ -1,4 +1,4 @@
-//! P2 (DESIGN-p2-typed-signatures rev 2.1): one representation-typed
+//! P2: one representation-typed
 //! signature per function, and the call sites that use it.
 //!
 //! `Signature` is a per-function view of the one representation fact
@@ -28,8 +28,8 @@
 
 use crate::bindings::{Enc, ModuleBindings, Rep};
 use crate::derive::{SiteFacts, Verdict};
-use crate::gen::Gen;
 use crate::model::{NodeId, TokKind, TOP};
+use crate::r#gen::Gen;
 
 /// One call site as gen walks it (`Gen::call_sites_at`).
 #[derive(Clone, Debug)]
@@ -69,7 +69,7 @@ impl Signature {
             && self.params.iter().all(|r| r.encoding() == Enc::Boxed)
     }
 
-    /// A parameter or the result is a value record (DESIGN-p4l4 §5.2).
+    /// A parameter or the result is a value record.
     pub fn has_record(&self) -> bool {
         self.params
             .iter()
@@ -114,7 +114,7 @@ fn excluded(f: &perry_hir::Function) -> bool {
     let lowered_generator = f.body.iter().any(|s| {
         matches!(
             s,
-            perry_hir::Stmt::Return(Some(perry_hir::Expr::LinkGeneratorPrototype { .. }))
+            perry_hir::Stmt::Return(Some(perry_hir::Expr::LinkGeneratorPrototype { .. }), _)
         )
     });
     f.is_async
@@ -133,12 +133,11 @@ pub(crate) fn collect(
     g: &Gen<'_>,
     sites: &[SiteFacts],
     bindings: &mut [ModuleBindings],
-    interpreted: bool,
     sabotage: Option<&str>,
     mut probe: Option<&mut Vec<String>>,
 ) {
     let m = &g.m;
-    if m.aborted || interpreted {
+    if m.aborted {
         return;
     }
     // Instance copies of every summarized node.
@@ -215,7 +214,7 @@ pub(crate) fn collect(
             });
             params.push(rep);
         }
-        // DESIGN-p4l4 VR-3b: a Record slot exists only with record
+        // VR-3b: a Record slot exists only with record
         // signatures on.
         if !m.record_signatures {
             for p in &mut params {
@@ -249,7 +248,7 @@ pub(crate) fn collect(
     }
     // Typed call sites (§2, E3).
     let targets = call_targets(g, sites);
-    // DESIGN-p4l4 VR-3b: a Record slot is the callee's ABI, so every call
+    // VR-3b: a Record slot is the callee's ABI, so every call
     // that enters the body by a source call site must be one of its typed
     // calls, in the body's own module (codegen's typed calls are
     // same-module). A function with a site that is not keeps its Record
@@ -447,9 +446,6 @@ fn target_of(
     recs: &[&CallSiteRec],
 ) -> Result<(u32, u32), &'static str> {
     let live = |n: NodeId| (n as usize) < g.m.nodes.len();
-    if offset == 0 {
-        return Err("offset-0");
-    }
     if recs.iter().any(|r| r.spread) {
         return Err("spread");
     }
@@ -542,7 +538,7 @@ fn refusal(
     };
     sig.params.iter().enumerate().find_map(|(i, &rep)| {
         // A Record slot's arguments are the parameter node's own values:
-        // tokens of its one template (and `undefined`), DESIGN-p4l4 §1.1.
+        // tokens of its one template (and `undefined`).
         if matches!(rep.encoding(), Enc::Boxed | Enc::Record) {
             return None;
         }

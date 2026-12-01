@@ -274,7 +274,7 @@ pub(crate) fn admitted_u8_write(addr: usize, index: i32, byte: u8) -> bool {
 /// index in bounds or consumes the byte in a native integer context. A
 /// JS-value `buf[i]` read must instead yield `undefined` for out-of-range —
 /// use `js_buffer_index_get_value` for that (#6088).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_get(buf_ptr: *const BufferHeader, index: i32) -> i32 {
     unsafe { read_buffer_byte(buf_ptr, index).map_or(0, |byte| byte as i32) }
 }
@@ -286,7 +286,7 @@ pub extern "C" fn js_buffer_get(buf_ptr: *const BufferHeader, index: i32) -> i32
 /// `js_buffer_get` (#6088). Negative and fractional keys never reach here
 /// (codegen routes them to the dynamic-key helper); an in-range read returns
 /// the byte as a plain (non-NaN) f64, which is its own NaN-boxed JS number.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_index_get_value(buf_ptr: *const BufferHeader, index: i32) -> f64 {
     match unsafe { read_buffer_byte(buf_ptr, index) } {
         Some(byte) => byte as f64,
@@ -305,7 +305,7 @@ static KEEP_JS_BUFFER_INDEX_GET_VALUE: extern "C" fn(*const BufferHeader, i32) -
     js_buffer_index_get_value;
 
 /// Set a byte at the specified index
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_set(buf_ptr: *mut BufferHeader, index: i32, value: i32) {
     if buf_ptr.is_null() || index < 0 {
         return;
@@ -349,16 +349,12 @@ pub(crate) fn js_buffer_set_value(buf_ptr: *mut BufferHeader, index: i32, value:
     let scope = crate::gc::RuntimeHandleScope::new();
     let buf = scope.root_raw_mut_ptr(buf_ptr);
     let byte = crate::typedarray_hook_slots::jsvalue_to_uint8(value);
-    js_buffer_set(
-        buf.get_raw_mut_ptr::<BufferHeader>(),
-        index,
-        i32::from(byte),
-    );
+    buf.with_mut_ptr::<BufferHeader, _>(|buf_ptr| js_buffer_set(buf_ptr, index, i32::from(byte)));
 }
 
 /// Copy bytes from source buffer into target buffer at given offset.
 /// Implements Uint8Array.prototype.set(source, offset)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_set_from(
     target: *mut BufferHeader,
     source: *const BufferHeader,
@@ -394,7 +390,7 @@ pub extern "C" fn js_buffer_set_from(
 /// Copy array-like or typed-array bytes into a Buffer/Uint8Array receiver.
 /// Implements the Uint8Array.prototype.set(source, offset) behavior used by
 /// Buffer instances and BufferHeader-backed Uint8Array values.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_set_from_value(
     target: *mut BufferHeader,
     source_value: f64,
@@ -441,9 +437,9 @@ pub extern "C" fn js_buffer_set_from_value(
             let copied = super::bytes::no_gc(|_| {
                 let src = super::bytes::span(source_value, false)?;
                 let dst = super::bytes::span(
-                    crate::value::js_nanbox_pointer(
-                        target_root.get_raw_mut_ptr::<BufferHeader>() as i64
-                    ),
+                    target_root.with_mut_ptr::<BufferHeader, _>(|target_root_ptr| {
+                        crate::value::js_nanbox_pointer(target_root_ptr as i64)
+                    }),
                     true,
                 )?;
                 if source_len > src.len
@@ -476,9 +472,9 @@ pub extern "C" fn js_buffer_set_from_value(
             );
             let written = super::bytes::no_gc(|scope| {
                 super::bytes::bytes_mut(
-                    crate::value::js_nanbox_pointer(
-                        target_root.get_raw_mut_ptr::<BufferHeader>() as i64
-                    ),
+                    target_root.with_mut_ptr::<BufferHeader, _>(|target_root_ptr| {
+                        crate::value::js_nanbox_pointer(target_root_ptr as i64)
+                    }),
                     scope,
                 )
                 .map(|dst| {
@@ -503,7 +499,7 @@ pub extern "C" fn js_buffer_set_from_value(
 }
 
 /// Create a shared Buffer slice / Uint8Array subarray in constant space.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_slice(
     buf_ptr: *const BufferHeader,
     start: i32,
@@ -559,7 +555,9 @@ pub(crate) fn buffer_slice_copy(
         super::store::set_length(result as usize, length);
         super::bytes::no_gc(|scope| {
             let src = super::bytes::bytes(
-                crate::value::js_nanbox_pointer(source.get_raw_const_ptr::<BufferHeader>() as i64),
+                source.with_const_ptr::<BufferHeader, _>(|source_ptr| {
+                    crate::value::js_nanbox_pointer(source_ptr as i64)
+                }),
                 scope,
             )
             .unwrap();

@@ -178,7 +178,7 @@ impl Walk {
             }
             // `early_branches::try_lower_native_chain_method_call`: a method
             // call on a native receiver it can see through.
-            Expr::Call { callee, args, .. } => {
+            Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } => {
                 // `require("net")` / `process.getBuiltinModule("net")` by name
                 // (`lower_call/mod.rs`).
                 if let Expr::ExternFuncRef { name, .. } = callee.as_ref() {
@@ -233,6 +233,13 @@ impl Walk {
             }
             Expr::New { class_name, .. } => hand_lowered(set, Surface::Global(class_name)),
             Expr::ClassRef(name) => hand_lowered(set, Surface::Global(name)),
+            // `expr/property_get/globalget.rs`: the global WebSocket read as a
+            // value installs perry-ext-ws (`emit_global_value_installs`).
+            Expr::PropertyGet {
+                object, property, ..
+            } if property == "WebSocket" && matches!(object.as_ref(), Expr::GlobalGet(_)) => {
+                hand_lowered(set, Surface::Global(property))
+            }
             // `new globalThis.X()`, `new net.BlockList()`: `expr/new_dynamic.rs`
             // reroutes a member callee to the constructor arms by its property
             // name (`lower_new`, `lower_global_intrinsic_new`).
@@ -378,6 +385,7 @@ mod tests {
         assert!(providers_of(vec![]).is_empty());
         // The dispatch-table row lowering picks (prefix-net owner).
         let watcher = Expr::NativeMethodCall {
+            byte_offset: 0,
             module: "@parcel/watcher".into(),
             class_name: None,
             object: None,
@@ -401,6 +409,7 @@ mod tests {
         assert!(providers_of(vec![Expr::CryptoRandomUUID]).contains(&CRYPTO));
         // A method the table does not list for the module adds nothing.
         let unknown = Expr::NativeMethodCall {
+            byte_offset: 0,
             module: "@parcel/watcher".into(),
             class_name: None,
             object: None,
@@ -408,5 +417,16 @@ mod tests {
             args: vec![],
         };
         assert!(providers_of(vec![unknown]).is_empty());
+    }
+
+    #[test]
+    fn the_global_web_socket_read_as_a_value_names_its_provider() {
+        let read = Expr::PropertyGet {
+            byte_end: 0,
+            byte_offset: 0,
+            object: Box::new(Expr::GlobalGet(0)),
+            property: "WebSocket".into(),
+        };
+        assert!(providers_of(vec![read]).contains(&OwnerKind::WellKnown("perry/websocket")));
     }
 }

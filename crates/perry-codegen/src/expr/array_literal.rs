@@ -108,12 +108,13 @@ mod empty_birth_tests {
     fn empty_literal_uses_the_bump_birth_with_initialized_append_reserve() {
         let mut hir = Module::new("empty_birth");
         hir.functions.push(Function {
+            byte_offset: 0,
             id: 0,
             name: "empty".into(),
             type_params: Vec::new(),
             params: Vec::new(),
             return_type: Type::Any,
-            body: vec![Stmt::Return(Some(Expr::Array(Vec::new(), None)))],
+            body: vec![Stmt::Return(Some(Expr::Array(Vec::new(), None)), 0)],
             is_async: false,
             is_generator: false,
             is_strict: true,
@@ -122,6 +123,7 @@ mod empty_birth_tests {
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         });
         let ir = String::from_utf8(
             crate::compile_module(
@@ -169,12 +171,13 @@ mod empty_birth_tests {
         let elements = (0..n).map(|i| Expr::String(format!("s{i}"))).collect();
         let mut hir = Module::new("outlined_birth");
         hir.functions.push(Function {
+            byte_offset: 0,
             id: 0,
             name: "outlined".into(),
             type_params: Vec::new(),
             params: Vec::new(),
             return_type: Type::Any,
-            body: vec![Stmt::Return(Some(Expr::Array(elements, None)))],
+            body: vec![Stmt::Return(Some(Expr::Array(elements, None)), 0)],
             is_async: false,
             is_generator: false,
             is_strict: true,
@@ -183,6 +186,7 @@ mod empty_birth_tests {
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         });
         let ir = String::from_utf8(
             crate::compile_module(

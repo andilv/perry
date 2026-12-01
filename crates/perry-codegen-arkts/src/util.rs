@@ -55,6 +55,7 @@ pub(crate) fn numeric_arg_resolved(
                 condition,
                 then_expr,
                 else_expr,
+                ..
             } => {
                 cur = match evaluate_condition(condition, bindings, &HashMap::new()) {
                     Some(false) => else_expr,
@@ -66,7 +67,7 @@ pub(crate) fn numeric_arg_resolved(
             // theme-color resolution like `txR = dark ? 0.91 : 0.17`
             // pick the else-branch (light mode) when dark is bound to
             // `isDarkMode()`.
-            Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } => match callee.as_ref() {
                 Expr::ExternFuncRef { name, .. } if is_harmonyos_zero_fn(name) => return Some(0.0),
                 _ => return None,
             },
@@ -193,6 +194,7 @@ pub(crate) fn is_widget_factory(name: &str) -> bool {
         name,
         "App"
             | "Text"
+            | "Link"
             | "Button"
             | "VStack"
             | "HStack"
@@ -206,15 +208,18 @@ pub(crate) fn is_widget_factory(name: &str) -> bool {
             | "ImageSymbol"
             | "TextField"
             | "TextArea"
+            | "Label"
             | "Toggle"
             | "Slider"
             | "Picker"
             | "WheelPicker"
+            | "RadioGroup"
             | "Combobox"
             | "RichTextEditor"
             | "Calendar"
             | "ProgressView"
             | "Section"
+            | "Disclosure"
             | "Tabs"
             | "Modal"
             | "Dialog"

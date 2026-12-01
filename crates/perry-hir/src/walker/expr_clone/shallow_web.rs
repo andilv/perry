@@ -137,6 +137,7 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
         Expr::Closure {
             func_id,
             params,
+            type_params,
             return_type,
             body,
             captures,
@@ -148,7 +149,11 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
             is_async,
             is_generator,
             is_strict,
+            construct_only,
+            byte_offset,
         } => Expr::Closure {
+            type_params: type_params.clone(),
+            byte_offset: *byte_offset,
             func_id: func_id.clone(),
             params: Shallow::shallow(params, n),
             return_type: return_type.clone(),
@@ -162,6 +167,7 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
             is_async: is_async.clone(),
             is_generator: is_generator.clone(),
             is_strict: is_strict.clone(),
+            construct_only: construct_only.clone(),
         },
         Expr::RegExp { pattern, flags } => Expr::RegExp {
             pattern: pattern.clone(),

@@ -30,6 +30,7 @@ use perry_hir::types::{FuncId, LocalId, Type};
 
 fn empty_module() -> Module {
     Module {
+        byte_offset: 0,
         name: "test".to_string(),
         imports: vec![],
         exports: vec![],
@@ -74,6 +75,7 @@ fn empty_module() -> Module {
 
 fn nmc(method: &str, args: Vec<Expr>) -> Expr {
     Expr::NativeMethodCall {
+        byte_offset: 0,
         module: "perry/ui".to_string(),
         class_name: None,
         object: None,
@@ -84,6 +86,8 @@ fn nmc(method: &str, args: Vec<Expr>) -> Expr {
 
 fn closure(params: Vec<Param>, body: Vec<Stmt>) -> Expr {
     Expr::Closure {
+        type_params: Vec::new(),
+        byte_offset: 0,
         func_id: 0 as FuncId,
         params,
         return_type: Type::Any,
@@ -92,6 +96,7 @@ fn closure(params: Vec<Param>, body: Vec<Stmt>) -> Expr {
         mutable_captures: vec![],
         captures_this: false,
         captures_new_target: false,
+        construct_only: false,
         enclosing_class: None,
         is_arrow: false,
         is_async: false,
@@ -102,6 +107,7 @@ fn closure(params: Vec<Param>, body: Vec<Stmt>) -> Expr {
 
 fn param(id: LocalId, name: &str) -> Param {
     Param {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Any,
@@ -114,6 +120,7 @@ fn param(id: LocalId, name: &str) -> Param {
 
 fn app_with_body(body: Expr) -> Stmt {
     Stmt::Expr(Expr::NativeMethodCall {
+        byte_offset: 0,
         module: "perry/ui".to_string(),
         class_name: None,
         object: None,
@@ -132,11 +139,13 @@ fn full_phase2_app_emits_canonical_arkui() {
     // let counter = state(0);
     let counter_id: LocalId = 100;
     m.init.push(Stmt::Let {
+        byte_offset: 0,
         id: counter_id,
         name: "counter".to_string(),
         ty: Type::Any,
         mutable: false,
         init: Some(Expr::NativeMethodCall {
+            byte_offset: 0,
             module: "perry/ui".to_string(),
             class_name: None,
             object: None,
@@ -283,10 +292,10 @@ fn full_phase2_app_emits_canonical_arkui() {
         )),
         callback: Box::new(closure(
             vec![param(item_id, "item")],
-            vec![Stmt::Return(Some(nmc(
-                "Text",
-                vec![Expr::LocalGet(item_id)],
-            )))],
+            vec![Stmt::Return(
+                Some(nmc("Text", vec![Expr::LocalGet(item_id)])),
+                0,
+            )],
         )),
     };
 
@@ -305,10 +314,10 @@ fn full_phase2_app_emits_canonical_arkui() {
             )),
             callback: Box::new(closure(
                 vec![param(lazy_item_id, "row")],
-                vec![Stmt::Return(Some(nmc(
-                    "Text",
-                    vec![Expr::LocalGet(lazy_item_id)],
-                )))],
+                vec![Stmt::Return(
+                    Some(nmc("Text", vec![Expr::LocalGet(lazy_item_id)])),
+                    0,
+                )],
             )),
         }],
     );
@@ -538,11 +547,13 @@ fn minimal_counter_app_emits_clean_page() {
     let mut m = empty_module();
     let counter_id: LocalId = 100;
     m.init.push(Stmt::Let {
+        byte_offset: 0,
         id: counter_id,
         name: "c".to_string(),
         ty: Type::Any,
         mutable: false,
         init: Some(Expr::NativeMethodCall {
+            byte_offset: 0,
             module: "perry/ui".to_string(),
             class_name: None,
             object: None,

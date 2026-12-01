@@ -17,7 +17,6 @@ pub(crate) enum Fact {
     Static,
     StaticGuard,
     FixedLayout,
-    InterpreterGuard,
     FunctionBind,
     FunctionBorrow,
     ArrayIteration,
@@ -46,11 +45,11 @@ pub(crate) enum Fact {
     ConstArray,
     RecordIdentity,
     RecordMutation,
-    /// DESIGN-p4l4 VR-3b: a value record reached a boxed entry (B3).
+    /// VR-3b: a value record reached a boxed entry (B3).
     RecordEntry,
     /// `family_reach` says a runtime family is never created or observed.
     Family,
-    /// DESIGN-p4l4 VR-4b: the receiver of a record-array intrinsic is a
+    /// VR-4b: the receiver of a record-array intrinsic is a
     /// record array (R6).
     RecordArray,
     FieldRep,
@@ -98,7 +97,6 @@ impl Fact {
             Self::Static => "constant static",
             Self::StaticGuard => "static member guard",
             Self::FixedLayout => "fixed layout",
-            Self::InterpreterGuard => "interpreter guard",
             Self::FunctionBind => "function bind",
             Self::FunctionBorrow => "function borrow",
             Self::ArrayIteration => "array iteration",

@@ -13,14 +13,17 @@ fn literal_ir(name: &str, method: Option<&str>, opts: CompileOptions, deferred: 
     module.init.push(Stmt::Expr(Expr::String(LITERAL.into())));
     if let Some(method) = method {
         let closure = Expr::Closure {
+            type_params: Vec::new(),
+            byte_offset: 0,
             func_id: 17,
             params: Vec::new(),
             return_type: Type::String,
-            body: vec![Stmt::Return(Some(Expr::String(LITERAL.into())))],
+            body: vec![Stmt::Return(Some(Expr::String(LITERAL.into())), 0)],
             captures: Vec::new(),
             mutable_captures: Vec::new(),
             captures_this: false,
             captures_new_target: false,
+            construct_only: false,
             enclosing_class: None,
             is_arrow: true,
             is_async: false,
@@ -36,6 +39,7 @@ fn literal_ir(name: &str, method: Option<&str>, opts: CompileOptions, deferred: 
             ]
         };
         module.init.push(Stmt::Expr(Expr::NativeMethodCall {
+            byte_offset: 0,
             module: "perry/thread".into(),
             class_name: None,
             object: None,

@@ -88,6 +88,7 @@ where
         | Expr::ProcessStdoutRows
         | Expr::PathSep
         | Expr::PathDelimiter
+        | Expr::WellKnownSymbol(_)
         | Expr::PerformanceNow
         | Expr::IterResultGetValue
         | Expr::IterResultGetDone
@@ -133,7 +134,7 @@ where
         | Expr::GlobalSet(_, v)
         | Expr::TypeOf(v)
         | Expr::Void(v)
-        | Expr::Await(v)
+        | Expr::Await(v, _)
         | Expr::Delete(v)
         | Expr::Unary { operand: v, .. }
         | Expr::PropertyGet { object: v, .. }
@@ -697,7 +698,7 @@ where
         Expr::GetFunctionPrototypeMethod { func, .. } => {
             f(func);
         }
-        Expr::IndexGet { object, index, .. } => {
+        Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
             f(object);
             f(index);
         }
@@ -729,12 +730,10 @@ where
         }
         Expr::FsWriteFileSync(a, b)
         | Expr::FsAppendFileSync(a, b)
-        | Expr::PathJoin(a, b)
         | Expr::PathRelative(a, b)
         | Expr::PathBasenameExt(a, b)
         | Expr::PathMatchesGlob(a, b)
         | Expr::PathResolveJoin(a, b)
-        | Expr::PathWin32Join(a, b)
         | Expr::ObjectGetOwnPropertyDescriptor(a, b)
         | Expr::ObjectIs(a, b)
         | Expr::ObjectHasOwn(a, b)
@@ -831,12 +830,13 @@ where
             condition,
             then_expr,
             else_expr,
+            ..
         } => {
             f(condition);
             f(then_expr);
             f(else_expr);
         }
-        Expr::Array(elements, _) | Expr::Sequence(elements) | Expr::SuperCall(elements) => {
+        Expr::Array(elements, _) | Expr::Sequence(elements) | Expr::SuperCall(elements, _) => {
             for e in elements {
                 f(e);
             }
@@ -846,7 +846,7 @@ where
                 f(e);
             }
         }
-        Expr::PathWin32 { args, .. } => {
+        Expr::PathJoin(args) | Expr::PathWin32Join(args) | Expr::PathWin32 { args, .. } => {
             for e in args {
                 f(e);
             }
@@ -900,6 +900,7 @@ where
             key,
             receiver,
             args,
+            ..
         } => {
             f(home);
             f(key);
@@ -924,7 +925,7 @@ where
             f(value);
             f(object);
         }
-        Expr::Call { callee, args, .. } => {
+        Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } => {
             f(callee);
             for a in args {
                 f(a);

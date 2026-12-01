@@ -1,4 +1,4 @@
-//! I32 at rest, PR B (representation RFC §10.7; DESIGN-n1-at-rest §3): the
+//! I32 at rest, PR B (`internals/representation.md` §7): the
 //! I32 element storage kind of an Array template.
 //!
 //! An Array template is **at rest** when every element slot of every Array
@@ -78,9 +78,9 @@
 //! plain doubles may be admitted.
 
 use crate::bindings::{owner_metadata_written, tok_arr_rep, ElemRep, ModuleBindings};
-use crate::gen::Gen;
 use crate::model::{Cons, Model, NodeId, SiteId, TmplId, TmplKind, Tok, TOP};
 use crate::pts::{FxHashMap, FxHashSet};
+use crate::r#gen::Gen;
 
 /// `PERRY_REST_ELEMS=0` turns the storage kind off.
 pub(crate) fn enabled() -> bool {
@@ -264,6 +264,7 @@ fn use_of(m: &Model, c: &Cons, fill_recv: bool, reads: &FxHashSet<NodeId>) -> Op
         Cons::MCall { call, .. } => fill_recv || fused_fill(m, call) || m.rest_elem_sabotage,
         Cons::Identity { .. }
         | Cons::Raise { .. }
+        | Cons::HandRaise { .. }
         | Cons::IndexHole
         | Cons::IndexHoleIn { .. }
         | Cons::IndexKept
@@ -272,9 +273,15 @@ fn use_of(m: &Model, c: &Cons, fill_recv: bool, reads: &FxHashSet<NodeId>) -> Op
         | Cons::Defined { .. }
         | Cons::NotNullish { .. }
         | Cons::NotBuffer { .. }
+        | Cons::NotObjectProto { .. }
+        | Cons::NotError { .. }
         | Cons::NotRegExp { .. }
         | Cons::NotNull { .. }
         | Cons::RecordEntry { .. }
+        | Cons::ArrayRecordEntry { .. }
+        | Cons::SpreadOther { .. }
+        | Cons::SpreadPosSrc { .. }
+        | Cons::SpreadForeign { .. }
         | Cons::TypeIs { .. }
         | Cons::NotUndefined { .. }
         | Cons::Falsy { .. }
@@ -318,6 +325,7 @@ fn object_use(m: &Model, c: &Cons) -> Option<NodeId> {
         Cons::StoreIndexed { o, site, .. } => (!index_store(m, site)).then_some(o),
         Cons::StoreKeyed { o, .. }
         | Cons::DefineKeyed { o, .. }
+        | Cons::DeleteKeyed { o, .. }
         | Cons::DefineAnyKey { o, .. }
         | Cons::DefineAll { o, .. }
         | Cons::DefineDesc { o, .. } => Some(o),
@@ -358,10 +366,9 @@ fn only(m: &Model, n: NodeId, cand: &FxHashSet<TmplId>, buf: &mut Vec<Tok>) -> b
 }
 
 /// The templates admitted at rest, and why each other candidate was refused
-/// (module docs). `interpreted`: interpreted code can run.
+/// (module docs).
 pub(crate) fn admit(
     g: &Gen<'_>,
-    interpreted: bool,
 ) -> (FxHashSet<TmplId>, FxHashMap<TmplId, String>) {
     let m = &g.m;
     let mut refused: FxHashMap<TmplId, String> = FxHashMap::default();
@@ -390,23 +397,11 @@ pub(crate) fn admit(
         if !matches!(m.tmpls[tm as usize].kind, TmplKind::Arr { plain: true, .. }) {
             continue;
         }
-        if m.rest_fills.iter().any(|f| {
-            f.offset == 0
-                && m.site_tmpls
-                    .get(&(f.site, "Array", true))
-                    .and_then(|&t| m.tmpl_of(t))
-                    == Some(tm)
-        }) {
-            refused.insert(tm, "no offset".to_string());
-            continue;
-        }
         // A token the fill wrote has an element node; one with none (the
         // template's own token beside its birth-site tokens) holds no Array.
         let mut toks = m.tmpl_toks(tm);
         toks.retain(|t| m.all_fields.contains_key(t));
-        let refusal = if interpreted {
-            Some("interpreter")
-        } else if toks.is_empty() {
+        let refusal = if toks.is_empty() {
             Some("no token")
         } else {
             toks.iter().find_map(|&t| tok_refusal(m, t, tm))
@@ -431,11 +426,9 @@ pub(crate) fn admit(
     }
     fill_recvs.extend(m.rest_fill_relays.iter().copied());
     let mut reads: FxHashSet<NodeId> = FxHashSet::default();
-    for &(_, offset, n) in &g.element_values {
-        if offset != 0 {
-            reads.insert(n);
-            reads.extend(copies.get(&n).into_iter().flatten().copied());
-        }
+    for &(_, _, n) in &g.element_values {
+        reads.insert(n);
+        reads.extend(copies.get(&n).into_iter().flatten().copied());
     }
     let mut buf = Vec::new();
     let mut refuse = |cand: &mut FxHashSet<TmplId>, tms: Vec<TmplId>, why: &str| {
@@ -500,7 +493,7 @@ pub(crate) fn admit(
             if hit.is_empty() {
                 continue;
             }
-            if p.offset != 0
+            if p.offset.is_some()
                 && recvs
                     .iter()
                     .all(|&r| crate::push_fills::only_fill(m, r, &cand, p.fill))
@@ -651,13 +644,13 @@ pub(crate) fn export(g: &Gen<'_>, bindings: &mut [ModuleBindings]) {
         let only = recvs
             .iter()
             .all(|&r| crate::push_fills::only_fill(m, r, &m.rest_tmpls, p.fill));
-        if let (true, true, Some(&len), Some(mb)) = (
-            holds && p.offset != 0,
-            only,
+        if let (true, Some(offset), Some(&len), Some(mb)) = (
+            holds && only,
+            p.offset,
             m.push_fill_lens.get(p.fill as usize),
             bindings.get_mut(p.module as usize),
         ) {
-            mb.rest_pushes.push((p.offset, len));
+            mb.rest_pushes.push((offset, len));
         }
     }
     for mb in bindings.iter_mut() {

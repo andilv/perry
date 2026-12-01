@@ -36,7 +36,7 @@ fn checked_reader_call(
     expr: &Expr,
     counter_id: u32,
 ) -> Option<(String, String, Vec<u32>)> {
-    let Expr::Call { callee, args, .. } = expr else {
+    let (Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. }) = expr else {
         return None;
     };
     let Expr::PropertyGet {
@@ -110,6 +110,7 @@ fn match_candidate(
             op: CompareOp::Lt,
             left,
             right,
+            ..
         } if matches!(left.as_ref(), Expr::LocalGet(id) if *id == counter_id) => {
             match right.as_ref() {
                 Expr::LocalGet(id) => *id,
@@ -143,7 +144,7 @@ fn match_candidate(
     let (entity_id, entity_array_id) = match entity_stmt {
         Stmt::Let {
             id,
-            init: Some(Expr::IndexGet { object, index, .. }),
+            init: Some(Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. }),
             ..
         } if matches!(index.as_ref(), Expr::LocalGet(id) if *id == counter_id) => {
             match object.as_ref() {
@@ -173,11 +174,16 @@ fn match_candidate(
         None => None,
     };
 
-    let Expr::Call {
+    let (Expr::Call {
         callee: callback,
         args: callback_args,
         ..
-    } = (match callback_stmt {
+    }
+    | Expr::RegionCall {
+        callee: callback,
+        args: callback_args,
+        ..
+    }) = (match callback_stmt {
         Stmt::Expr(expr) => expr,
         _ => return None,
     })
@@ -375,15 +381,7 @@ pub(super) fn emit_iteration_guard(ctx: &mut FnCtx<'_>) -> bool {
     }
     let continue_idx = ctx.new_block("versioned_index.iteration.fast");
     let continue_label = ctx.block_label(continue_idx);
-    let array_invalidated = ctx
-        .block()
-        .load_volatile(I8, "@PERRY_ARRAY_INDEX_FAST_PATH_INVALIDATED");
-    let array_invalidated = ctx.block().and(
-        I8,
-        &array_invalidated,
-        crate::expr::array_proto_guard::INDEX_INVALIDATED_I8,
-    );
-    let mut pass = ctx.block().icmp_eq(I8, &array_invalidated, "0");
+    let mut pass = crate::expr::array_proto_guard::emit_default_chain_index_clean(ctx.block());
     let mut live_handles = HashMap::new();
 
     for array in &fact.arrays {

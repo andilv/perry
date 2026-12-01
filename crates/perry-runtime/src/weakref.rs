@@ -440,7 +440,7 @@ unsafe fn is_weak_branded_target_trace_slot(
 
 /// Allocate a `WeakRef` wrapper object. The target is stored in a normal object
 /// field for relocation, but GC mark/remembered-set scans skip that field.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weakref_new(target: f64) -> *mut ObjectHeader {
     if !is_valid_weak_target(target) {
         weakref_type_error("WeakRef: invalid target");
@@ -465,7 +465,7 @@ pub extern "C" fn js_weakref_new(target: f64) -> *mut ObjectHeader {
 
 /// Return the wrapped value, or `undefined` after the weak target has been
 /// cleared by GC.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weakref_deref(weakref: f64) -> f64 {
     // #7948: the HIR fold that reaches here is keyed by BARE LOCAL NAME with no
     // scope discrimination, so a module holding `const r = new WeakRef(x)`
@@ -495,7 +495,7 @@ pub extern "C" fn js_weakref_deref(weakref: f64) -> f64 {
 
 /// Allocate a `FinalizationRegistry` wrapper. The first field stores the cleanup
 /// callback, the second field stores finalization record objects.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_finreg_new(callback: f64) -> *mut ObjectHeader {
     if !is_callable_value(callback) {
         weakref_type_error("FinalizationRegistry: cleanup must be callable");
@@ -512,21 +512,25 @@ pub extern "C" fn js_finreg_new(callback: f64) -> *mut ObjectHeader {
         packed.as_ptr(),
         packed.len() as u32,
     ));
-    js_object_set_field(
-        obj.get_raw_mut_ptr(),
-        FINREG_CALLBACK_FIELD as u32,
-        JSValue::from_bits(callback_handle.get_nanbox_u64()),
-    );
+    obj.with_mut_ptr(|obj| {
+        js_object_set_field(
+            obj,
+            FINREG_CALLBACK_FIELD as u32,
+            JSValue::from_bits(callback_handle.get_nanbox_u64()),
+        )
+    });
     let entries_arr = js_array_alloc(0);
-    js_object_set_field(
-        obj.get_raw_mut_ptr(),
-        FINREG_ENTRIES_FIELD as u32,
-        JSValue::array_ptr(entries_arr),
-    );
-    unsafe {
-        (*obj.get_raw_mut_ptr::<ObjectHeader>()).class_id = CLASS_ID_FINALIZATION_REGISTRY;
-        crate::object::shapes::restamp_object_proto_id(obj.get_raw_mut_ptr());
-    }
+    obj.with_mut_ptr(|obj| {
+        js_object_set_field(
+            obj,
+            FINREG_ENTRIES_FIELD as u32,
+            JSValue::array_ptr(entries_arr),
+        )
+    });
+    obj.with_mut_ptr::<ObjectHeader, _>(|obj| unsafe {
+        (*obj).class_id = CLASS_ID_FINALIZATION_REGISTRY;
+        crate::object::shapes::restamp_object_proto_id(obj);
+    });
     // #6182: the FinalizationRegistry itself is the registered holder (not its
     // per-`register()` records). The copied-minor weak pass dispatches on
     // `CLASS_ID_FINALIZATION_REGISTRY` and walks the registry's entries array
@@ -535,8 +539,8 @@ pub extern "C" fn js_finreg_new(callback: f64) -> *mut ObjectHeader {
     // cleanup job (the #6192 automatic-cycle behavior). A registry that is
     // created but never `.register()`ed processes an empty entries array (a
     // cheap no-op) and is pruned when it dies.
-    weak_holder_register(obj.get_raw_mut_ptr());
-    obj.get_raw_mut_ptr()
+    obj.with_mut_ptr(|obj| weak_holder_register(obj));
+    obj.with_mut_ptr(|obj| obj)
 }
 
 fn js_finreg_record_new(target: f64, held: f64, token: f64) -> *mut ObjectHeader {
@@ -580,7 +584,7 @@ fn js_finreg_record_new(target: f64, held: f64, token: f64) -> *mut ObjectHeader
 /// remains deterministic. A collected token simply makes a later
 /// `unregister(token)` miss, which is spec-correct — the caller can no longer
 /// produce that token value anyway.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_finreg_register(registry: f64, target: f64, held: f64, token: f64) -> f64 {
     // #7948: brand-check the receiver BEFORE the argument checks — the fold
     // that reaches here is name-keyed (see `js_weakref_deref`), so `registry`
@@ -645,7 +649,7 @@ pub extern "C" fn js_finreg_register(registry: f64, target: f64, held: f64, toke
 /// one entry was found and removed, `false` otherwise. Token comparison uses
 /// strict equality (raw NaN-box bit comparison) which is correct for object
 /// references — both sides are stored as POINTER_TAG-tagged f64 values.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_finreg_unregister(registry: f64, token: f64) -> f64 {
     // #7948: brand-check the receiver before the token check (see
     // `js_finreg_register`).
@@ -700,16 +704,18 @@ pub extern "C" fn js_finreg_unregister(registry: f64, token: f64) -> f64 {
             found = true;
             continue;
         }
-        let pushed = js_array_push_f64(new_arr_handle.get_raw_mut_ptr(), record_val);
+        let pushed = new_arr_handle.with_mut_ptr(|arr| js_array_push_f64(arr, record_val));
         new_arr_handle.set_raw_mut_ptr(pushed);
     }
     // Replace entries field with the new array.
     let reg_ptr = js_nanbox_get_pointer(registry_handle.get_nanbox_f64()) as *mut ObjectHeader;
-    js_object_set_field(
-        reg_ptr,
-        FINREG_ENTRIES_FIELD as u32,
-        JSValue::array_ptr(new_arr_handle.get_raw_mut_ptr()),
-    );
+    new_arr_handle.with_mut_ptr(|arr| {
+        js_object_set_field(
+            reg_ptr,
+            FINREG_ENTRIES_FIELD as u32,
+            JSValue::array_ptr(arr),
+        )
+    });
     if found {
         f64::from_bits(TAG_TRUE)
     } else {
@@ -1378,15 +1384,17 @@ fn remove_finalization_record_from_registry(registry: f64, record: f64) -> bool 
             found = true;
             continue;
         }
-        let pushed = js_array_push_f64(new_arr_handle.get_raw_mut_ptr(), current);
+        let pushed = new_arr_handle.with_mut_ptr(|arr| js_array_push_f64(arr, current));
         new_arr_handle.set_raw_mut_ptr(pushed);
     }
     let reg_ptr = js_nanbox_get_pointer(registry_handle.get_nanbox_f64()) as *mut ObjectHeader;
-    js_object_set_field(
-        reg_ptr,
-        FINREG_ENTRIES_FIELD as u32,
-        JSValue::array_ptr(new_arr_handle.get_raw_mut_ptr()),
-    );
+    new_arr_handle.with_mut_ptr(|arr| {
+        js_object_set_field(
+            reg_ptr,
+            FINREG_ENTRIES_FIELD as u32,
+            JSValue::array_ptr(arr),
+        )
+    });
     found
 }
 
@@ -1413,7 +1421,7 @@ fn remove_finalization_record_from_registry(registry: f64, record: f64) -> bool 
 pub const CLASS_ID_WEAKMAP: u32 = 0xFFFF_0027;
 pub const CLASS_ID_WEAKSET: u32 = 0xFFFF_0028;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weakmap_new() -> *mut ObjectHeader {
     crate::object::object_alloc_branded(CLASS_ID_WEAKMAP)
 }
@@ -1429,7 +1437,7 @@ include!("weakref/subclass.rs");
 /// with lazy per-item stepping (`iterator_next_value`) so an abrupt
 /// `Get`/adder-call closes the iterator (`IteratorClose`) before rethrowing.
 /// Mirrors `js_map_from_iterable` (`map.rs`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weakmap_init_iterable(map: f64, iterable: f64) -> f64 {
     use crate::collection_iter::{constructor_iter, ConstructorIter};
 
@@ -1529,7 +1537,7 @@ fn throw_invalid_weakset_value() -> ! {
     crate::exception::throw_core(crate::error::CoreError::type_error(msg_str))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weakset_new() -> *mut ObjectHeader {
     crate::object::object_alloc_branded(CLASS_ID_WEAKSET)
 }
@@ -1540,7 +1548,7 @@ pub extern "C" fn js_weakset_new() -> *mut ObjectHeader {
 /// (adder fetched only when `iterable` is present; lazy per-item stepping
 /// with `IteratorClose` on an abrupt `add` call). Mirrors `js_set_from_iterable`
 /// (`set.rs`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weakset_init_iterable(set: f64, iterable: f64) -> f64 {
     use crate::collection_iter::{constructor_iter, ConstructorIter};
 
@@ -1607,7 +1615,7 @@ pub extern "C" fn js_weakset_init_iterable(set: f64, iterable: f64) -> f64 {
     set_handle.get_nanbox_f64()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weakset_add(set: f64, value: f64) -> f64 {
     operations::set(
         set,
@@ -1617,12 +1625,12 @@ pub extern "C" fn js_weakset_add(set: f64, value: f64) -> f64 {
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weakset_has(set: f64, value: f64) -> f64 {
     js_weakmap_has(set, value)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weakset_delete(set: f64, value: f64) -> f64 {
     js_weakmap_delete(set, value)
 }
@@ -1633,7 +1641,7 @@ pub extern "C" fn js_weakset_delete(set: f64, value: f64) -> f64 {
 ///
 /// Marked `-> f64` for the ABI signature even though `js_throw` is `-> !`;
 /// the function never actually returns.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_weak_throw_primitive() -> f64 {
     let msg = "Invalid value used as weak collection key";
     let msg_str = crate::string::js_string_from_bytes(msg.as_ptr(), msg.len() as u32);

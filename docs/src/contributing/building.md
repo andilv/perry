@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Rust toolchain: install [rustup](https://rustup.rs/); the workspace pins
-  `nightly-2026-10-04` in `rust-toolchain.toml` because its exception transport
+  `nightly-2026-11-15` in `rust-toolchain.toml` because its exception transport
   needs nightly unwind-table flags. Running Cargo from the checkout installs
   or selects the pinned toolchain automatically, with its `rust-src` component:
   every build of the workspace compiles the Rust standard library from source
@@ -14,6 +14,9 @@
   the runtime still prints its message and location; `RUST_BACKTRACE` has no
   effect. Tests build with `panic=abort` like everything else, so libtest runs
   each test in its own process and `catch_unwind` catches nothing.
+  The Cargo configuration sets this panic strategy for both dev and release
+  builds, including standalone fixture workspaces: they inherit the std build
+  configuration but not the root workspace's manifest profiles.
   This applies to Perry's own archives and to every program without a Rust
   native library. A user's Rust native-library crate (the `perry.nativeLibrary`
   crates Perry builds with plain `cargo`) is built with the user's own toolchain

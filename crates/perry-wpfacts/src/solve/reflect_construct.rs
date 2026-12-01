@@ -47,13 +47,12 @@ impl Model {
 
     pub(crate) fn reflect_construct(&mut self, call: CallId, target: Tok, new_target: Tok) {
         if !self.sum.ready {
-            self.sum
-                .deferred
-                .push(crate::summary::Deferred::ReflectConstruct(
-                    call, target, new_target,
-                ));
+            self.defer(crate::summary::Deferred::ReflectConstruct(
+                call, target, new_target,
+            ));
             return;
         }
+        self.add_tok(self.reflect_new_targets, new_target);
         if target == TOP {
             // TOP may denote a retained program constructor. Its actual
             // Reflect call supplies both the allocation and the arguments.
@@ -94,12 +93,14 @@ impl Model {
                 None,
                 CallSite {
                     first_arg_fixed: false,
+                    spread_pos: None,
                     this: ThisArg::Undef,
                     args,
                     spread: c.spread.clone(),
                     ret: c.ret,
                     site: c.site,
-                    region: self.thrown,
+                    region: self.calls[call as usize].region,
+                    fwd_of: None,
                 },
             ) else {
                 return;
@@ -129,6 +130,16 @@ impl Model {
                 self.reflect_construct(call, TOP, new_target);
                 return;
             }
+            // Rule PXNEWT: a builtin target with a Proxy newTarget: the
+            // builtin's own construct, its object given the prototype
+            // Get(newTarget, "prototype") returns (a superset: the
+            // builtin's default prototype stays).
+            if let TokKind::Proxy(np) = self.toks[new_target as usize] {
+                self.construct(call, target);
+                let pr = self.proxy_nt_proto(np);
+                self.cons(c.ret, Cons::ProtoFrom { src: pr });
+                return;
+            }
             self.new_target_unknown(call, new_target);
             self.construct(call, TOP);
             return;
@@ -138,7 +149,16 @@ impl Model {
                 let ctx = self.birth_ctx(call);
                 self.site_tok(tm, ctx)
             }
-            // A function/proxy or unknown new target need not select a
+            // Rule PXNEWT: a Proxy new target: an object of target's layout
+            // with the prototype the Proxy's `prototype` [[Get]] returns.
+            TokKind::Proxy(np) => match self.proxy_nt_inst(call, np, target) {
+                Some(i) => i,
+                None => {
+                    self.new_target_unknown(call, new_target);
+                    TOP
+                }
+            },
+            // A function or unknown new target need not select a
             // registered class layout. Its result and the body's this stay
             // unknown; a provisional instance of target would be false.
             _ => {
@@ -146,7 +166,11 @@ impl Model {
                 TOP
             }
         };
-        self.add_tok(c.ret, inst);
+        match self.toks[target as usize] {
+            TokKind::ClassObj(tm) => self.class_this_result(call, tm, inst, c.ret),
+            TokKind::Func(..) => self.ctor_this_result(call, target, false, inst, c.ret),
+            _ => self.add_tok(c.ret, inst),
+        }
         match self.toks[target as usize] {
             TokKind::ClassObj(tm) => {
                 self.run_ctor_chain(call, tm, inst);

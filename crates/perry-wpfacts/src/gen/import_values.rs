@@ -20,6 +20,15 @@ impl<'a> Gen<'a> {
             g.m.top_val(&why)
         };
         let Some(path) = path else {
+            // A builtin module's export: that key of the namespace object
+            // the realm declares for it (its own keys are its exports;
+            // `default` reads the declared `default` member).
+            if !self.m.unit_mode {
+                if let Some(ns) = self.builtin_module_value(src) {
+                    let a = self.m.atom(name);
+                    return self.load(ns, Key::Named(a));
+                }
+            }
             return unresolved(self);
         };
         let imp_path = path;
@@ -268,6 +277,35 @@ impl<'a> Gen<'a> {
         Some(n)
     }
 
+    /// UNRES-IMPORT: an import no file backs. Its specifier resolved to no
+    /// path, it is no builtin module and no native (Rust) module, and it is
+    /// not interpreted (an `Interpreted` import is loaded by the JS runtime
+    /// at run time, so its module runs). The compiled program binds such a
+    /// name to the unresolved-import sentinel and runs nothing for it: no
+    /// loader looks the specifier up at run time (the CommonJS `require`
+    /// shim hands the binding out or throws MODULE_NOT_FOUND).
+    /// A module the realm declares (`builtin_module_tok`) is its namespace
+    /// object, not this. In per-unit mode a missing target is another unit.
+    pub(super) fn unresolved_import(&mut self, imp: &Import) -> bool {
+        !self.m.unit_mode
+            && imp.resolved_path.is_none()
+            && !imp.is_native
+            && imp.module_kind != perry_hir::ModuleKind::Interpreted
+            && !crate::builtins::is_builtin_module(&imp.source)
+            && crate::builtins::builtin_module_tok(&mut self.m, &imp.source).is_none()
+    }
+
+    /// What an unresolved import binds: the primitive `true`, the sentinel
+    /// codegen lowers the binding to (`ExternFuncRef` of no module ->
+    /// `TAG_TRUE`) for a named, default and namespace import alike.
+    pub(super) fn unresolved_import_value(&mut self, local: &str) -> NodeId {
+        let n = self
+            .m
+            .node_named("import", || format!("unresolved-import({local})"));
+        self.m.add_prim(n, prim::TRUE);
+        n
+    }
+
     /// An import binding of module `mi` named by the unit's code: another
     /// unit's export imported by name is made now, as the bind would have
     /// made it (`unnamed_imports`); a stand-in namespace read as a value
@@ -284,6 +322,9 @@ impl<'a> Gen<'a> {
         if let Some((imp, export)) = self.unnamed_imports.remove(&(mi, name.to_string())) {
             let p = imp.resolved_path.as_deref();
             let n = self.at_module_scope(|g| match &export {
+                Some(_) if g.unresolved_import(imp) => {
+                    g.unresolved_import_value(name)
+                }
                 Some(e) => g.imported_value(mi, p, &imp.source, e, name),
                 None => g.stand_in_ns(
                     mi,
@@ -913,7 +954,14 @@ impl<'a> Gen<'a> {
             }
             // The protocols the callee runs on it, each with its own keys.
             for proto in Protocol::of_touches(u) {
-                self.m.cons(p, Cons::Implicit { reason: r, proto });
+                self.m.cons(
+                    p,
+                    Cons::Implicit {
+                        reason: r,
+                        proto,
+                        region: self.m.thrown,
+                    },
+                );
             }
             // The keys the callee stores into the argument (DECISIONS 84):
             // what it stores under each (DECISIONS 118), a store this unit
@@ -927,7 +975,15 @@ impl<'a> Gen<'a> {
                         let src =
                             self.stored_value(mi, this, c, &params, i as u32, false, None, Some(k));
                         let key = crate::model::Key::Named(self.m.atom(k));
-                        self.m.cons(p, Cons::Store { key, src, site });
+                        self.m.cons(
+                            p,
+                            Cons::Store {
+                                key,
+                                src,
+                                site,
+                                region: self.region(),
+                            },
+                        );
                     }
                 }
                 ks => {
@@ -951,6 +1007,7 @@ impl<'a> Gen<'a> {
                                 key,
                                 src: top,
                                 site,
+                                region: self.region(),
                             },
                         );
                     }
@@ -981,6 +1038,7 @@ impl<'a> Gen<'a> {
                         key: crate::model::Key::any(),
                         src: p,
                         site,
+                        region: self.region(),
                     },
                 );
             }
@@ -1035,7 +1093,14 @@ impl<'a> Gen<'a> {
                                 },
                             );
                             for proto in Protocol::of_touches(touches) {
-                                self.m.cons(q, Cons::Implicit { reason: r, proto });
+                                self.m.cons(
+                                    q,
+                                    Cons::Implicit {
+                                        reason: r,
+                                        proto,
+                                        region: self.m.thrown,
+                                    },
+                                );
                             }
                             self.reach_touch.push((touches, q));
                             q
@@ -1091,7 +1156,15 @@ impl<'a> Gen<'a> {
                 Some(k) => crate::model::Key::Named(self.m.atom(k)),
                 None => crate::model::Key::any(),
             };
-            self.m.cons(q, Cons::Store { key, src, site });
+            self.m.cons(
+                q,
+                Cons::Store {
+                    key,
+                    src,
+                    site,
+                    region: self.region(),
+                },
+            );
         }
         // What it returns, as the defining unit described it.
         let res = crate::units::Described {

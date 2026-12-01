@@ -149,11 +149,23 @@ thread_local! {
 /// Called from the first event-loop turn (`js_callback_timer_tick`) to stamp
 /// `nodeTiming.loopStart`. Idempotent and cheap enough for the tick path.
 pub(crate) fn note_event_loop_start() {
-    LOOP_START_MS.with(|c| {
-        if c.get() < 0.0 {
-            c.set(performance_now_ms().max(0.0));
+    let started = LOOP_START_MS.with(|c| {
+        if c.get() >= 0.0 {
+            return None;
         }
+        let now = performance_now_ms().max(0.0);
+        c.set(now);
+        Some(now)
     });
+    let Some(now) = started else {
+        return;
+    };
+    // An entry read before the loop started would keep the -1 sentinel.
+    let timing = NODE_TIMING.with(|c| c.get());
+    if timing != 0 {
+        let obj = JSValue::from_bits(timing).as_pointer::<crate::object::ObjectHeader>() as *mut _;
+        js_object_set_field(obj, 8, JSValue::number(now));
+    }
 }
 
 /// True for runtime-created performance entries, not their toJSON snapshots.
@@ -675,7 +687,7 @@ fn array_ptr_from_value(v: JSValue) -> *const crate::array::ArrayHeader {
 
 // ── performance.mark(name, options?) ─────────────────────────────────────────
 /// Returns a PerformanceMark object and appends it to the timeline.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_mark(name_val: f64, options_val: f64) -> f64 {
     unsafe {
         // A Symbol name cannot be coerced to a string (Node throws TypeError).
@@ -695,9 +707,10 @@ pub extern "C" fn js_perf_mark(name_val: f64, options_val: f64) -> f64 {
                         validate_user_timing_timestamp(st);
                         start_time = st;
                     }
-                    None => throw_type_error_with_code(
-                        "The \"startTime\" option must be of type number",
-                        "ERR_INVALID_ARG_TYPE",
+                    None => crate::validators::throw_invalid_arg_type(
+                        "startTime",
+                        "of type number",
+                        f64::from_bits(option_value(opts, "startTime").bits()),
                     ),
                 }
             }
@@ -724,7 +737,7 @@ pub extern "C" fn js_perf_mark(name_val: f64, options_val: f64) -> f64 {
 /// `new PerformanceMark(name, options?)` creates a detached mark. Node clones
 /// `detail` exactly like `performance.mark`, but does not append the result to
 /// the global performance timeline or notify observers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_mark_constructor(name_val: f64, options_val: f64) -> f64 {
     unsafe {
         if crate::symbol::js_is_symbol(name_val) != 0 {
@@ -740,9 +753,10 @@ pub extern "C" fn js_perf_mark_constructor(name_val: f64, options_val: f64) -> f
                         validate_user_timing_timestamp(st);
                         start_time = st;
                     }
-                    None => throw_type_error_with_code(
-                        "The \"startTime\" option must be of type number",
-                        "ERR_INVALID_ARG_TYPE",
+                    None => crate::validators::throw_invalid_arg_type(
+                        "startTime",
+                        "of type number",
+                        f64::from_bits(option_value(opts, "startTime").bits()),
                     ),
                 }
             }
@@ -761,7 +775,7 @@ pub extern "C" fn js_perf_mark_constructor(name_val: f64, options_val: f64) -> f
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_illegal_constructor() -> f64 {
     throw_type_error_with_code("Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR")
 }
@@ -793,15 +807,12 @@ pub(crate) unsafe fn construct_perf_hooks_class(
 // ── performance.measure(name, startOrOptions?, end?) ─────────────────────────
 /// Computes startTime/duration from positional marks or an options object,
 /// appends a PerformanceMeasure to the timeline, and returns it.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_measure(name_val: f64, arg2: f64, arg3: f64) -> f64 {
     unsafe {
         let name_jv = JSValue::from_bits(name_val.to_bits());
         let Some(name) = string_of(name_jv) else {
-            throw_type_error_with_code(
-                "The \"name\" argument must be of type string",
-                "ERR_INVALID_ARG_TYPE",
-            );
+            crate::validators::throw_invalid_arg_type("name", "of type string", name_val);
         };
         let arg2_jv = JSValue::from_bits(arg2.to_bits());
 
@@ -927,12 +938,12 @@ unsafe fn entries_to_array(filter: impl Fn(&PerfEntry) -> bool) -> f64 {
     crate::value::js_nanbox_pointer(arr as i64)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_get_entries() -> f64 {
     unsafe { entries_to_array(|_| true) }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_get_entries_by_type(type_val: f64) -> f64 {
     unsafe {
         require_entry_query_argument(type_val, "type");
@@ -944,7 +955,7 @@ pub extern "C" fn js_perf_get_entries_by_type(type_val: f64) -> f64 {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_get_entries_by_name(name_val: f64, type_val: f64) -> f64 {
     unsafe {
         require_entry_query_argument(name_val, "name");
@@ -1018,12 +1029,12 @@ unsafe fn clear_entries(entry_type: u8, name_val: f64) -> f64 {
     f64::from_bits(JSValue::undefined().bits())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_clear_marks(name_val: f64) -> f64 {
     unsafe { clear_entries(ENTRY_TYPE_MARK, name_val) }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_clear_measures(name_val: f64) -> f64 {
     unsafe { clear_entries(ENTRY_TYPE_MEASURE, name_val) }
 }
@@ -1062,7 +1073,7 @@ unsafe fn make_elu_object(idle: f64, active: f64) -> f64 {
     crate::value::js_nanbox_pointer(obj as i64)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_event_loop_utilization(util1: f64, util2: f64) -> f64 {
     unsafe {
         if LOOP_START_MS.with(|c| c.get()) <= 0.0 {
@@ -1096,7 +1107,7 @@ unsafe fn read_elu_idle_active(value: f64) -> Option<(f64, f64)> {
 /// `{ eventLoopUtilization, nodeTiming, timeOrigin }`; Perry keeps the same
 /// property names and numeric subfield types while using deterministic fallback
 /// values for libuv-specific counters.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_to_json() -> f64 {
     crate::object::runtime_layouts::runtime_record!(obj, RECORD_F427_0);
     let (idle, active) = cumulative_idle_active();
@@ -1115,7 +1126,7 @@ pub extern "C" fn js_perf_to_json() -> f64 {
 /// are 0 relative to timeOrigin (loopStart reflects time since origin, loopExit
 /// is -1 while the loop is running); every field is numeric, matching Node's
 /// shape.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_node_timing() -> f64 {
     let cached = NODE_TIMING.with(|c| c.get());
     if cached != 0 {
@@ -1315,7 +1326,7 @@ unsafe fn is_function_value(v: f64) -> bool {
 /// namespace object. Throws a TypeError when `callback` is not a function
 /// (Node: ERR_INVALID_ARG_TYPE), including the no-argument
 /// `new PerformanceObserver()` form.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_observer_new(cb: f64) -> f64 {
     unsafe {
         if !is_function_value(cb) {
@@ -1363,47 +1374,50 @@ pub fn observer_id_from_value(obs_val: f64) -> usize {
 
 /// `observer.observe({ entryTypes: [...] } | { type: "..." })`. `obs_val` is the
 /// `perf_observer` namespace object.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_observer_observe(obs_val: f64, opts: f64) -> f64 {
     unsafe {
         let id = observer_id_from_value(obs_val);
         let mut types: Vec<u8> = Vec::new();
         let opts_jv = JSValue::from_bits(opts.to_bits());
-        if opts_jv.is_undefined() {
-            throw_type_error_with_code(
-                "The \"options\" argument must be specified",
-                "ERR_MISSING_ARGS",
-            );
-        }
-        let Some(opts_obj) = as_object_ptr(opts) else {
-            throw_type_error_with_code(
-                "The \"options\" argument must be of type object",
-                "ERR_INVALID_ARG_TYPE",
-            );
+        // Node defaults a missing `options` to `{}`.
+        let opts_obj = if opts_jv.is_undefined() {
+            None
+        } else {
+            let Some(opts_obj) = as_object_ptr(opts) else {
+                crate::validators::throw_invalid_arg_type("options", "of type object", opts);
+            };
+            Some(opts_obj)
         };
-
-        let entry_types_v = option_value(opts_obj, "entryTypes");
-        let type_v = option_value(opts_obj, "type");
+        let entry_types_v =
+            opts_obj.map_or(JSValue::undefined(), |o| option_value(o, "entryTypes"));
+        let type_v = opts_obj.map_or(JSValue::undefined(), |o| option_value(o, "type"));
         let has_entry_types = !entry_types_v.is_undefined();
         let has_type = !type_v.is_undefined();
         if !has_entry_types && !has_type {
             throw_type_error_with_code(
-                "The \"options.entryTypes\" or \"options.type\" argument must be specified",
+                "The \"options.entryTypes\" and \"options.type\" arguments must be specified",
                 "ERR_MISSING_ARGS",
             );
         }
         if has_entry_types && has_type {
-            throw_type_error_with_code(
-                "The \"options.entryTypes\" and \"options.type\" arguments cannot both be specified",
-                "ERR_INVALID_ARG_VALUE",
+            let received = crate::builtins::js_util_inspect(
+                f64::from_bits(entry_types_v.bits()),
+                f64::from_bits(crate::value::TAG_UNDEFINED),
+            );
+            crate::validators::throw_invalid_arg_value(
+                "options.entryTypes",
+                "options.entryTypes can not set with options.type together",
+                &crate::fs::validate::read_js_string_pub(received),
             );
         }
 
         if has_entry_types {
             if !is_array_value(entry_types_v) {
-                throw_type_error_with_code(
-                    "The \"options.entryTypes\" argument must be an instance of Array",
-                    "ERR_INVALID_ARG_TYPE",
+                crate::validators::throw_invalid_arg_type(
+                    "options.entryTypes",
+                    "string[]",
+                    f64::from_bits(entry_types_v.bits()),
                 );
             }
             let arr = array_ptr_from_value(entry_types_v);
@@ -1458,7 +1472,7 @@ pub extern "C" fn js_perf_observer_observe(obs_val: f64, opts: f64) -> f64 {
         }
 
         // buffered: boolean — also deliver entries already on the timeline.
-        let b_v = option_value(opts_obj, "buffered");
+        let b_v = opts_obj.map_or(JSValue::undefined(), |o| option_value(o, "buffered"));
         let buffered = crate::value::js_is_truthy(f64::from_bits(b_v.bits())) != 0;
         OBSERVERS.with(|o| {
             if let Some(obs) = o.borrow_mut().get_mut(id) {
@@ -1508,7 +1522,7 @@ pub extern "C" fn js_perf_observer_observe(obs_val: f64, opts: f64) -> f64 {
 }
 
 /// `observer.disconnect()`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_observer_disconnect(obs_val: f64) -> f64 {
     let id = observer_id_from_value(obs_val);
     OBSERVERS.with(
@@ -1526,7 +1540,7 @@ pub extern "C" fn js_perf_observer_disconnect(obs_val: f64) -> f64 {
 }
 
 /// `observer.takeRecords()` — drain + return the observer's buffered entries.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_observer_take_records(obs_val: f64) -> f64 {
     unsafe {
         let id = observer_id_from_value(obs_val);
@@ -1589,7 +1603,7 @@ fn schedule_flush() {
 }
 
 /// Timer callback: deliver each observer's buffered entries via its callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_observer_flush_all(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
@@ -1689,7 +1703,7 @@ pub unsafe fn current_list_get_by_name(name_val: f64) -> f64 {
 /// *produces* mark/measure/resource/function entries; the list is a static
 /// declaration of the spec's entry-type vocabulary, which Node reports in full
 /// regardless of what the process has emitted.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_perf_supported_entry_types() -> f64 {
     let cached = SUPPORTED_ENTRY_TYPES.with(|c| c.get());
     if cached != 0 {

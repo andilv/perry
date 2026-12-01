@@ -35,7 +35,13 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
         },
 
         // Operations
-        Expr::Binary { op, left, right } => Expr::Binary {
+        Expr::Binary {
+            op,
+            left,
+            right,
+            byte_offset,
+        } => Expr::Binary {
+            byte_offset: *byte_offset,
             op: *op,
             left: Box::new(substitute_expr(left, substitutions)),
             right: Box::new(substitute_expr(right, substitutions)),
@@ -44,12 +50,24 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
             op: *op,
             operand: Box::new(substitute_expr(operand, substitutions)),
         },
-        Expr::Compare { op, left, right } => Expr::Compare {
+        Expr::Compare {
+            op,
+            left,
+            right,
+            byte_offset,
+        } => Expr::Compare {
+            byte_offset: *byte_offset,
             op: *op,
             left: Box::new(substitute_expr(left, substitutions)),
             right: Box::new(substitute_expr(right, substitutions)),
         },
-        Expr::Logical { op, left, right } => Expr::Logical {
+        Expr::Logical {
+            op,
+            left,
+            right,
+            byte_offset,
+        } => Expr::Logical {
+            byte_offset: *byte_offset,
             op: *op,
             left: Box::new(substitute_expr(left, substitutions)),
             right: Box::new(substitute_expr(right, substitutions)),
@@ -143,7 +161,9 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
             object,
             method,
             args,
+            byte_offset,
         } => Expr::NativeMethodCall {
+            byte_offset: *byte_offset,
             module: module.clone(),
             class_name: class_name.clone(),
             object: object
@@ -282,7 +302,9 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
             condition,
             then_expr,
             else_expr,
+            byte_offset,
         } => Expr::Conditional {
+            byte_offset: *byte_offset,
             condition: Box::new(substitute_expr(condition, substitutions)),
             then_expr: Box::new(substitute_expr(then_expr, substitutions)),
             else_expr: Box::new(substitute_expr(else_expr, substitutions)),
@@ -291,7 +313,12 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
         // Type operations
         Expr::TypeOf(inner) => Expr::TypeOf(Box::new(substitute_expr(inner, substitutions))),
         Expr::Void(inner) => Expr::Void(Box::new(substitute_expr(inner, substitutions))),
-        Expr::Yield { value, delegate } => Expr::Yield {
+        Expr::Yield {
+            value,
+            delegate,
+            byte_offset,
+        } => Expr::Yield {
+            byte_offset: *byte_offset,
             value: value
                 .as_ref()
                 .map(|v| Box::new(substitute_expr(v, substitutions))),
@@ -306,7 +333,9 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
         },
 
         // Await
-        Expr::Await(inner) => Expr::Await(Box::new(substitute_expr(inner, substitutions))),
+        Expr::Await(inner, off) => {
+            Expr::Await(Box::new(substitute_expr(inner, substitutions)), *off)
+        }
 
         // New
         Expr::New {
@@ -363,7 +392,9 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
             class_name,
             field_name,
             value,
+            byte_offset,
         } => Expr::StaticFieldSet {
+            byte_offset: *byte_offset,
             class_name: class_name.clone(),
             field_name: field_name.clone(),
             value: Box::new(substitute_expr(value, substitutions)),
@@ -372,7 +403,9 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
             class_name,
             method_name,
             args,
+            byte_offset,
         } => Expr::StaticMethodCall {
+            byte_offset: *byte_offset,
             class_name: class_name.clone(),
             method_name: method_name.clone(),
             args: args
@@ -383,10 +416,11 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
 
         // This/Super
         Expr::This => Expr::This,
-        Expr::SuperCall(args) => Expr::SuperCall(
+        Expr::SuperCall(args, byte_offset) => Expr::SuperCall(
             args.iter()
                 .map(|a| substitute_expr(a, substitutions))
                 .collect(),
+            *byte_offset,
         ),
         Expr::SuperMethodCall { method, args } => Expr::SuperMethodCall {
             method: method.clone(),
@@ -431,7 +465,9 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
             key,
             receiver,
             args,
+            byte_offset,
         } => Expr::ObjectSuperMethodCall {
+            byte_offset: *byte_offset,
             home: Box::new(substitute_expr(home, substitutions)),
             key: Box::new(substitute_expr(key, substitutions)),
             receiver: Box::new(substitute_expr(receiver, substitutions)),
@@ -503,13 +539,15 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
         ),
 
         // Path operations
-        Expr::PathJoin(a, b) => Expr::PathJoin(
-            Box::new(substitute_expr(a, substitutions)),
-            Box::new(substitute_expr(b, substitutions)),
+        Expr::PathJoin(args) => Expr::PathJoin(
+            args.iter()
+                .map(|e| substitute_expr(e, substitutions))
+                .collect(),
         ),
-        Expr::PathWin32Join(a, b) => Expr::PathWin32Join(
-            Box::new(substitute_expr(a, substitutions)),
-            Box::new(substitute_expr(b, substitutions)),
+        Expr::PathWin32Join(args) => Expr::PathWin32Join(
+            args.iter()
+                .map(|e| substitute_expr(e, substitutions))
+                .collect(),
         ),
         Expr::PathWin32 { method, args } => Expr::PathWin32 {
             method: *method,
@@ -924,6 +962,7 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
         Expr::Closure {
             func_id,
             params,
+            type_params,
             return_type,
             body,
             captures,
@@ -935,35 +974,45 @@ pub(crate) fn substitute_expr(expr: &Expr, substitutions: &HashMap<String, Type>
             is_async,
             is_generator,
             is_strict,
-        } => Expr::Closure {
-            func_id: *func_id,
-            params: params
-                .iter()
-                .map(|p| Param {
-                    id: p.id,
-                    name: p.name.clone(),
-                    ty: substitute_type(&p.ty, substitutions),
-                    default: p
-                        .default
-                        .as_ref()
-                        .map(|d| substitute_expr(d, substitutions)),
-                    decorators: p.decorators.clone(),
-                    is_rest: p.is_rest,
-                    arguments_object: p.arguments_object.clone(),
-                })
-                .collect(),
-            return_type: substitute_type(return_type, substitutions),
-            body: substitute_stmts(body, substitutions),
-            captures: captures.clone(),
-            mutable_captures: mutable_captures.clone(),
-            captures_this: *captures_this,
-            captures_new_target: *captures_new_target,
-            enclosing_class: enclosing_class.clone(),
-            is_arrow: *is_arrow,
-            is_async: *is_async,
-            is_generator: *is_generator,
-            is_strict: *is_strict,
-        },
+            construct_only,
+            byte_offset,
+        } => {
+            let visible = without_own_type_params(substitutions, type_params);
+            let substitutions = &*visible;
+            Expr::Closure {
+                type_params: type_params.clone(),
+                byte_offset: *byte_offset,
+                func_id: *func_id,
+                params: params
+                    .iter()
+                    .map(|p| Param {
+                        byte_offset: p.byte_offset,
+                        id: p.id,
+                        name: p.name.clone(),
+                        ty: substitute_type(&p.ty, substitutions),
+                        default: p
+                            .default
+                            .as_ref()
+                            .map(|d| substitute_expr(d, substitutions)),
+                        decorators: p.decorators.clone(),
+                        is_rest: p.is_rest,
+                        arguments_object: p.arguments_object.clone(),
+                    })
+                    .collect(),
+                return_type: substitute_type(return_type, substitutions),
+                body: substitute_stmts(body, substitutions),
+                captures: captures.clone(),
+                mutable_captures: mutable_captures.clone(),
+                captures_this: *captures_this,
+                captures_new_target: *captures_new_target,
+                enclosing_class: enclosing_class.clone(),
+                is_arrow: *is_arrow,
+                is_async: *is_async,
+                is_generator: *is_generator,
+                is_strict: *is_strict,
+                construct_only: *construct_only,
+            }
+        }
 
         // RegExp operations
         Expr::RegExp { pattern, flags } => Expr::RegExp {
@@ -1126,7 +1175,9 @@ fn substitute_stmt(stmt: &Stmt, substitutions: &HashMap<String, Type>) -> Stmt {
             ty,
             mutable,
             init,
+            ..
         } => Stmt::Let {
+            byte_offset: 0, /*HPOS*/
             id: *id,
             name: name.clone(),
             ty: substitute_type(ty, substitutions),
@@ -1134,9 +1185,10 @@ fn substitute_stmt(stmt: &Stmt, substitutions: &HashMap<String, Type>) -> Stmt {
             init: init.as_ref().map(|e| substitute_expr(e, substitutions)),
         },
         Stmt::Expr(expr) => Stmt::Expr(substitute_expr(expr, substitutions)),
-        Stmt::Return(expr) => {
-            Stmt::Return(expr.as_ref().map(|e| substitute_expr(e, substitutions)))
-        }
+        Stmt::Return(expr, off) => Stmt::Return(
+            expr.as_ref().map(|e| substitute_expr(e, substitutions)),
+            *off,
+        ),
         Stmt::If {
             condition,
             then_branch,
@@ -1185,7 +1237,9 @@ fn substitute_stmt(stmt: &Stmt, substitutions: &HashMap<String, Type>) -> Stmt {
             catch,
             finally,
             forof_completion,
+            byte_offset,
         } => Stmt::Try {
+            byte_offset: *byte_offset,
             body: substitute_stmts(body, substitutions),
             catch: catch.as_ref().map(|c| CatchClause {
                 param: c.param.clone(),
@@ -1197,7 +1251,9 @@ fn substitute_stmt(stmt: &Stmt, substitutions: &HashMap<String, Type>) -> Stmt {
         Stmt::Switch {
             discriminant,
             cases,
+            byte_offset,
         } => Stmt::Switch {
+            byte_offset: *byte_offset,
             discriminant: substitute_expr(discriminant, substitutions),
             cases: cases
                 .iter()
@@ -1210,5 +1266,22 @@ fn substitute_stmt(stmt: &Stmt, substitutions: &HashMap<String, Type>) -> Stmt {
         Stmt::PreallocateBoxes(ids) => Stmt::PreallocateBoxes(ids.clone()),
         Stmt::PreallocateTdzBoxes(ids) => Stmt::PreallocateTdzBoxes(ids.clone()),
         Stmt::ReleaseBoxes(ids) => Stmt::ReleaseBoxes(ids.clone()),
+    }
+}
+
+/// The substitutions a closure sees: a `<T>` it declares shadows the
+/// enclosing function's `T`, which still applies to every other name.
+fn without_own_type_params<'a>(
+    substitutions: &'a HashMap<String, Type>,
+    own: &[crate::types::TypeParam],
+) -> std::borrow::Cow<'a, HashMap<String, Type>> {
+    if own.iter().any(|p| substitutions.contains_key(&p.name)) {
+        let mut outer = substitutions.clone();
+        for p in own {
+            outer.remove(&p.name);
+        }
+        std::borrow::Cow::Owned(outer)
+    } else {
+        std::borrow::Cow::Borrowed(substitutions)
     }
 }

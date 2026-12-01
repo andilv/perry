@@ -14,6 +14,7 @@ pub fn specialize_function(func: &Function, type_args: &[Type], new_id: FuncId) 
     let specialized_name = generate_specialized_name(&func.name, type_args);
 
     Function {
+        byte_offset: func.byte_offset,
         id: new_id,
         name: specialized_name,
         type_params: Vec::new(), // Specialized function has no type params
@@ -21,6 +22,7 @@ pub fn specialize_function(func: &Function, type_args: &[Type], new_id: FuncId) 
             .params
             .iter()
             .map(|p| Param {
+                byte_offset: p.byte_offset,
                 id: p.id,
                 name: p.name.clone(),
                 ty: substitute_type(&p.ty, &substitutions),
@@ -40,6 +42,7 @@ pub fn specialize_function(func: &Function, type_args: &[Type], new_id: FuncId) 
         is_strict: func.is_strict,
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
         is_exported: false, // Specialized versions are internal
         captures: func.captures.clone(),
         decorators: func.decorators.clone(),
@@ -73,6 +76,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
             .fields
             .iter()
             .map(|f| ClassField {
+                byte_offset: f.byte_offset,
                 origin: f.origin,
                 name: f.name.clone(),
                 key_expr: f
@@ -87,6 +91,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
             })
             .collect(),
         constructor: class.constructor.as_ref().map(|ctor| Function {
+            byte_offset: ctor.byte_offset,
             id: ctor.id,
             name: ctor_name.clone(),
             type_params: Vec::new(),
@@ -94,6 +99,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                 .params
                 .iter()
                 .map(|p| Param {
+                    byte_offset: p.byte_offset,
                     id: p.id,
                     name: p.name.clone(),
                     ty: substitute_type(&p.ty, &substitutions),
@@ -113,6 +119,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
             is_strict: ctor.is_strict,
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
             is_exported: false,
             captures: ctor.captures.clone(),
             decorators: ctor.decorators.clone(),
@@ -122,6 +129,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
             .iter()
             .map(|m| {
                 Function {
+                    byte_offset: m.byte_offset,
                     id: m.id,
                     name: m.name.clone(),
                     type_params: m.type_params.clone(), // Methods can still be generic
@@ -129,6 +137,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                         .params
                         .iter()
                         .map(|p| Param {
+                            byte_offset: p.byte_offset,
                             id: p.id,
                             name: p.name.clone(),
                             ty: substitute_type(&p.ty, &substitutions),
@@ -148,6 +157,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                     is_strict: m.is_strict,
                     was_plain_async: false,
                     was_unrolled: false,
+                    construct_only: false,
                     is_exported: false,
                     captures: m.captures.clone(),
                     decorators: m.decorators.clone(),
@@ -161,6 +171,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                 (
                     name.clone(),
                     Function {
+                        byte_offset: f.byte_offset,
                         id: f.id,
                         name: f.name.clone(),
                         type_params: Vec::new(),
@@ -172,6 +183,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                         is_strict: f.is_strict,
                         was_plain_async: false,
                         was_unrolled: false,
+                        construct_only: false,
                         is_exported: false,
                         captures: f.captures.clone(),
                         decorators: f.decorators.clone(),
@@ -186,6 +198,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                 (
                     name.clone(),
                     Function {
+                        byte_offset: f.byte_offset,
                         id: f.id,
                         name: f.name.clone(),
                         type_params: Vec::new(),
@@ -193,6 +206,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                             .params
                             .iter()
                             .map(|p| Param {
+                                byte_offset: p.byte_offset,
                                 id: p.id,
                                 name: p.name.clone(),
                                 ty: substitute_type(&p.ty, &substitutions),
@@ -212,6 +226,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                         is_strict: f.is_strict,
                         was_plain_async: false,
                         was_unrolled: false,
+                        construct_only: false,
                         is_exported: false,
                         captures: f.captures.clone(),
                         decorators: f.decorators.clone(),
@@ -229,7 +244,9 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
             .map(|member| ClassComputedMember {
                 key_expr: substitute_expr(&member.key_expr, &substitutions),
                 source_order: member.source_order,
+                names_declaration: member.names_declaration,
                 function: Function {
+                    byte_offset: member.function.byte_offset,
                     id: member.function.id,
                     name: member.function.name.clone(),
                     type_params: member.function.type_params.clone(),
@@ -238,6 +255,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                         .params
                         .iter()
                         .map(|p| Param {
+                            byte_offset: p.byte_offset,
                             id: p.id,
                             name: p.name.clone(),
                             ty: substitute_type(&p.ty, &substitutions),
@@ -257,6 +275,7 @@ pub fn specialize_class(class: &Class, type_args: &[Type], new_id: ClassId) -> C
                     is_strict: member.function.is_strict,
                     was_plain_async: member.function.was_plain_async,
                     was_unrolled: member.function.was_unrolled,
+                    construct_only: member.function.construct_only,
                     is_exported: false,
                     captures: member.function.captures.clone(),
                     decorators: member.function.decorators.clone(),

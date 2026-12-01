@@ -96,7 +96,7 @@ fn is_class_value_expr(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
 
 pub(crate) fn is_proven_symbol_expr(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
     match expr {
-        Expr::SymbolNew(_) | Expr::SymbolFor(_) => true,
+        Expr::SymbolNew(_) | Expr::SymbolFor(_) | Expr::WellKnownSymbol(_) => true,
         Expr::LocalGet(id) => {
             matches!(ctx.stable_local_type_proof(id), Some(HirType::Symbol))
                 || (!ctx.reassigned_locals.contains(id)
@@ -1198,7 +1198,7 @@ fn lower_string_strict_eq_inline(
 /// A compare operand that is statically a number (not a BigInt, not a value
 /// that may come back boxed from a raw-f64 fallback): two of them take the
 /// bare `fcmp`.
-/// P3 B1, C1 (DESIGN-p3 rev 3.1 §2.3): a compare whose operands are both
+/// P3 B1, C1: a compare whose operands are both
 /// proven plain Numbers, or Number-or-undefined, at least one of them by the
 /// facts (`facts_canonical`). There is no INT32 prefix and no runtime helper:
 ///
@@ -1301,7 +1301,9 @@ fn finite_numeric_literal(ctx: &mut FnCtx<'_>, operand: &Expr) -> Result<Option<
 
 pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     match expr {
-        Expr::Compare { op, left, right } => {
+        Expr::Compare {
+            op, left, right, ..
+        } => {
             // An integer product, sum or difference the intervals bound is
             // compared as integers (`int_product`).
             if let Some(bit) = super::int_product::try_lower_compare(ctx, *op, left, right)? {
@@ -1405,7 +1407,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 if left_literal.is_none() && right_literal.is_none() {
                     super::snap_compare_site::emit(ctx, *op, left, right, &l, &r);
                 }
-                // Value records' check mode (DESIGN-p4l4 L4).
+                // Value records' check mode (L4).
                 crate::expr::record_witness::compare(ctx, op, left, right, &l, &r);
                 // BigInt comparison fast path: NaN-tagged BIGINT_TAG values
                 // are unordered under fcmp (NaN), so `a > b` on two bigints

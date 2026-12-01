@@ -4,6 +4,7 @@ use perry_hir::{ClassField, ClassFieldOrigin, Function, Param};
 
 fn param(id: u32) -> Param {
     Param {
+        byte_offset: 0,
         id,
         name: format!("p{id}"),
         ty: Type::Number,
@@ -16,6 +17,7 @@ fn param(id: u32) -> Param {
 
 fn ctor(params: Vec<Param>, body: Vec<Stmt>) -> Function {
     Function {
+        byte_offset: 0,
         id: 1,
         name: "constructor".into(),
         type_params: vec![],
@@ -30,6 +32,7 @@ fn ctor(params: Vec<Param>, body: Vec<Stmt>) -> Function {
         decorators: vec![],
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     }
 }
 
@@ -65,6 +68,7 @@ fn class(name: &str, constructor: Option<Function>) -> Class {
 
 fn field(name: &str, init: Option<Expr>) -> ClassField {
     ClassField {
+        byte_offset: 0,
         origin: ClassFieldOrigin::Definition,
         name: name.to_string(),
         key_expr: None,
@@ -130,6 +134,7 @@ fn a_class_without_a_constructor_is_closed() {
 #[test]
 fn an_operator_on_a_parameter_may_run_code() {
     let sum = Expr::Binary {
+        byte_offset: 0,
         op: perry_hir::BinaryOp::Add,
         left: Box::new(Expr::LocalGet(1)),
         right: Box::new(Expr::Integer(1)),

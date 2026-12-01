@@ -77,7 +77,7 @@ impl Index {
 }
 
 #[inline]
-fn code_unit(cp: u32, units: usize, first: bool) -> u16 {
+pub(super) fn code_unit(cp: u32, units: usize, first: bool) -> u16 {
     if units == 2 {
         let v = cp.wrapping_sub(0x10000);
         if first {
@@ -235,7 +235,7 @@ pub(crate) fn test_utf16_index_entries() -> Vec<(usize, usize)> {
         let mut entries: Vec<(usize, usize)> = cache
             .borrow()
             .iter()
-            .filter(|(&owner, _)| owner != 0)
+            .filter(|&(&owner, _)| owner != 0)
             .map(|(&owner, index)| (owner, index.checkpoints.len()))
             .collect();
         // HashMap iteration order is not stable; callers compare snapshots.

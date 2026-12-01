@@ -65,6 +65,9 @@ pub(crate) fn build_and_run_link(
     // (LLVM / WASM / ArkTS / HarmonyOS / Glance / SwiftUI / JS)
     // inherits the gate from one chokepoint.
     super::super::run_lock_verify_for_compile(ctx, target)?;
+    if ctx.needs_stdlib && stdlib_lib.is_none() {
+        super::super::library_search::check_missing_stdlib(target)?;
+    }
 
     let is_ios = matches!(target, Some("ios-simulator") | Some("ios"));
     let is_visionos = matches!(target, Some("visionos-simulator") | Some("visionos"));
@@ -94,6 +97,15 @@ pub(crate) fn build_and_run_link(
              (glibc) Linux target, or drop perry/ui for a headless musl build."
         );
     }
+    // Android: the version script exports only the JNI entry points (see
+    // below). Companion shared libraries bundled next to libperry_app.so
+    // (native libraries whose `lib_name` is a `.so`, e.g. a Play Billing
+    // bridge built on perry-ffi) resolve Perry's runtime C surface
+    // (`perry_ffi_*`, `js_*`) from it at load time, so whatever they import
+    // is added to the export list once those libraries are known.
+    let mut android_exports_script: Option<PathBuf> = None;
+    let mut android_companion_imports: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let is_windows = is_windows_target(target);
     let is_cross_windows = is_windows && !cfg!(target_os = "windows");
     let is_cross_ios = is_ios && !cfg!(target_os = "macos");
@@ -265,11 +277,9 @@ pub(crate) fn build_and_run_link(
             if is_android {
                 let script = ctx.cache_dir.join("android-exports.map");
                 fs::create_dir_all(&ctx.cache_dir)?;
-                fs::write(
-                    &script,
-                    "{\n  global:\n    Java_*;\n    JNI_On*;\n    ANativeActivity_on*;\n  local:\n    *;\n};\n",
-                )?;
+                fs::write(&script, android_exports_map(&android_companion_imports))?;
                 cmd.arg(format!("-Wl,--version-script={}", script.display()));
+                android_exports_script = Some(script);
             }
         } else if is_cross_ios || is_cross_visionos || is_cross_macos || is_cross_tvos {
             // ld64.lld called directly — no -Wl, prefix needed
@@ -498,6 +508,22 @@ pub(crate) fn build_and_run_link(
                 },
                 prepare_well_known,
             );
+            // ld64 can satisfy js_sqlite_open/prepare from the full stdlib even
+            // with the chosen wrapper first. Root a wrapper-exclusive entry so
+            // those handles and their registered property getter have one owner.
+            if is_macos
+                && prepared.safe_to_precede_stdlib
+                && super::super::optimized_libs::links_better_sqlite3(
+                    &source_well_known_libs,
+                    target,
+                )
+            {
+                if is_cross_macos {
+                    cmd.args(["-u", "_js_sqlite_stmt_safe_integers"]);
+                } else {
+                    cmd.arg("-Wl,-u,_js_sqlite_stmt_safe_integers");
+                }
+            }
             (prepared.paths, prepared.safe_to_precede_stdlib)
         } else {
             (source_well_known_libs, true)
@@ -523,7 +549,7 @@ pub(crate) fn build_and_run_link(
             // On Windows/MSVC, always try to link stdlib because codegen unconditionally
             // declares all stdlib extern functions, creating import references that MSVC
             // won't dead-strip. On macOS/Linux, the linker ignores unreferenced archives.
-            if let Some(ref stdlib) = stdlib_lib {
+            if let Some(stdlib) = stdlib_lib {
                 // COFF archives must have one authoritative Rust dependency
                 // graph. Put selected wrappers first, then let stdlib fill the
                 // unresolved surface. The stdlib staticlib already bundles
@@ -625,7 +651,7 @@ pub(crate) fn build_and_run_link(
     } else if ctx.needs_stdlib {
         // Android + UI: runtime is provided by UI lib, but stdlib must still be linked
         // separately (UI lib does not bundle perry-stdlib).
-        if let Some(ref stdlib) = stdlib_lib {
+        if let Some(stdlib) = stdlib_lib {
             if wrappers_precede_stdlib {
                 for wk in &well_known_libs {
                     cmd.arg(wk);
@@ -670,7 +696,7 @@ pub(crate) fn build_and_run_link(
     // Append after stdlib so the linker can resolve `perry_wasm_host_*`
     // symbols referenced by the always-present `js_webassembly_*` FFIs in
     // perry-runtime.
-    if let Some(ref wasm_host) = wasm_host_lib {
+    if let Some(wasm_host) = wasm_host_lib {
         cmd.arg(wasm_host);
     }
 
@@ -726,7 +752,7 @@ pub(crate) fn build_and_run_link(
                 // guarantees the full surface; it costs ~5000 .def lines and
                 // a few hundred ms of `nm` time per link.
                 let mut libs: Vec<std::path::PathBuf> = vec![runtime_lib.to_path_buf()];
-                if let Some(ref s) = stdlib_lib {
+                if let Some(s) = stdlib_lib {
                     libs.push(s.clone());
                 }
                 if let Some(nm_path) = find_llvm_tool("llvm-nm") {
@@ -1035,40 +1061,8 @@ pub(crate) fn build_and_run_link(
         // `else` branch — `cfg!(target_os = "macos")` is true whenever we're
         // running ON macOS, regardless of the actual target.
         //
-        // Runtime-only console binaries import exclusively from libSystem
-        // (verified via `dyld_info -imports` on a dead-stripped build), and
-        // every extra LC_LOAD_DYLIB costs real launch time — measured on an
-        // M-series host, CoreFoundation+libobjc initialization alone is
-        // ~+1.8 ms on a ~3 ms hello world. Skip the whole list for those
-        // links: a runtime-only program that genuinely needs one of these
-        // fails AT LINK TIME with an undefined symbol (deterministic,
-        // caught by the parity suites), never at runtime.
-        if (cfg!(target_os = "macos") || is_cross_macos)
-            && !is_harmonyos
-            && (ctx.needs_stdlib || ctx.needs_ui || ctx.needs_plugins || ctx.needs_geisterhand)
-        {
-            cmd.arg("-framework")
-                .arg("Security")
-                .arg("-framework")
-                .arg("CoreFoundation")
-                .arg("-framework")
-                .arg("SystemConfiguration")
-                .arg("-liconv")
-                .arg("-lresolv")
-                .arg("-lobjc");
-        }
-        // #8513: notify's macOS backend references FSEventStream*. Cargo
-        // normally propagates fsevent-sys's CoreServices link metadata to a
-        // final Rust binary, but a perry-ext static archive crosses Perry's
-        // custom linker boundary, where that metadata is no longer present.
-        // Restore it only for binaries that selected the watcher facade.
-        if (cfg!(target_os = "macos") || is_cross_macos)
-            && ctx
-                .native_module_imports
-                .iter()
-                .any(|module| module == "@parcel/watcher" || module.starts_with("@parcel/watcher-"))
-        {
-            cmd.arg("-framework").arg("CoreServices");
+        if (cfg!(target_os = "macos") || is_cross_macos) && !is_harmonyos {
+            super::macos_libs::add_system_libs(&mut cmd, ctx);
         }
 
         // On Linux (native, not cross-compiling to macOS), link against system libraries
@@ -1109,7 +1103,16 @@ pub(crate) fn build_and_run_link(
             // members with UI-specific monomorphizations are retained. Android
             // remains untouched because skip_runtime=true makes the UI lib the
             // sole provider of perry-runtime symbols.
-            let ui_lib = if is_android || is_visionos {
+            let ui_lib = if is_android && ctx.needs_stdlib && stdlib_lib.is_some() {
+                // The Android UI archive bundles perry-runtime WITHOUT the
+                // `stdlib` feature, so it also carries the no-op
+                // `stdlib_stubs` (js_stdlib_init_dispatch,
+                // js_stdlib_process_pending, js_fetch_with_options, …). Linked
+                // before perry-stdlib they win, and fetch never runs (#5000's
+                // shadowing, on Android). Localize them so stdlib's real
+                // bodies bind.
+                localize_stdlib_stub_symbols(&ui_lib, stdlib_lib.as_ref().unwrap())
+            } else if is_android || is_visionos {
                 ui_lib
             } else {
                 // #8455: the trim's evidence set must equal the archives that
@@ -1247,30 +1250,7 @@ pub(crate) fn build_and_run_link(
                 // Win32 system libs already linked above
             } else {
                 if cfg!(target_os = "macos") || is_cross_macos {
-                    cmd.arg("-framework").arg("AppKit");
-                    // perry/ui WebView (#658) — WKWebView / WKWebViewConfiguration.
-                    cmd.arg("-framework").arg("WebKit");
-                    cmd.arg("-framework").arg("CoreGraphics");
-                    cmd.arg("-framework").arg("QuartzCore");
-                    cmd.arg("-framework").arg("AVFoundation");
-                    cmd.arg("-framework").arg("Metal");
-                    cmd.arg("-framework").arg("IOKit");
-                    cmd.arg("-framework").arg("DiskArbitration"); // needed by CoreGraphics
-                                                                  // perry/media — AVPlayer is in AVFoundation (already linked
-                                                                  // above). CoreMedia provides CMTime + CMTimeGetSeconds /
-                                                                  // CMTimeMakeWithSeconds used for seek + position. MediaPlayer
-                                                                  // provides MPNowPlayingInfoCenter / MPRemoteCommandCenter /
-                                                                  // MPMediaItemArtwork (lock screen + Touch Bar + Now Playing).
-                    cmd.arg("-framework").arg("CoreMedia");
-                    cmd.arg("-framework").arg("MediaPlayer");
-                    // perry/ui MapView (#517) — MKMapView lives in MapKit.
-                    cmd.arg("-framework").arg("MapKit");
-                    // perry/ui PdfView (#516) — PDFView lives in PDFKit, which
-                    // also exposes the PDFDocument / PDFPage classes used for
-                    // page-count + page-navigation queries.
-                    cmd.arg("-framework").arg("PDFKit");
-                    // perry/system network reachability (#582) — NWPathMonitor.
-                    cmd.arg("-framework").arg("Network");
+                    super::macos_libs::add_ui_frameworks(&mut cmd);
                 }
             }
 
@@ -1595,6 +1575,10 @@ pub(crate) fn build_and_run_link(
                             let stem = lib_name.strip_prefix("lib").unwrap_or(lib_name);
                             let stem = stem.strip_suffix(".so").unwrap_or(stem);
                             cmd.arg(format!("-l{}", stem));
+                            for symbol in perry_imports_of_shared_lib(&lib) {
+                                cmd.arg(format!("-Wl,-u,{symbol}"));
+                                android_companion_imports.insert(symbol);
+                            }
                         } else {
                             // When building a plugin host on macOS, force-load plugin-related native
                             // libraries so their symbols are available for dlopen'd plugin dylibs.
@@ -1962,6 +1946,12 @@ pub(crate) fn build_and_run_link(
         }
     }
 
+    if let Some(script) = &android_exports_script {
+        if !android_companion_imports.is_empty() {
+            fs::write(script, android_exports_map(&android_companion_imports))?;
+        }
+    }
+
     let link_cache_status = prepare_link_cache_status(
         &ctx.cache_dir,
         target,
@@ -2044,6 +2034,42 @@ pub(crate) fn build_and_run_link(
 /// `-Zbuild-std` / `-Zbuild-std-features` exactly as the workspace's
 /// `.cargo/config.toml` `[unstable]` table sets them for every perry archive.
 /// A native crate built outside the workspace gets them on its command line.
+/// The Android version script: the JNI entry points (patterns: lld rejects
+/// a named global the program doesn't define) plus, by name, the Perry
+/// symbols that bundled companion `.so` files import.
+fn android_exports_map(companion_imports: &std::collections::BTreeSet<String>) -> String {
+    let mut map =
+        String::from("{\n  global:\n    Java_*;\n    JNI_On*;\n    ANativeActivity_on*;\n");
+    for symbol in companion_imports {
+        map.push_str(&format!("    {symbol};\n"));
+    }
+    map.push_str("  local:\n    *;\n};\n");
+    map
+}
+
+/// The undefined dynamic symbols of a shared library that Perry's runtime
+/// or stdlib provide (`perry_*` / `js_*`). Empty if llvm-nm is unavailable.
+fn perry_imports_of_shared_lib(lib: &Path) -> Vec<String> {
+    let Some(nm) = find_llvm_tool("llvm-nm") else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new(nm)
+        .args(["-D", "--undefined-only", "--format=just-symbols"])
+        .arg(lib)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().split('@').next().unwrap_or("").to_string())
+        .filter(|s| s.starts_with("perry_") || s.starts_with("js_"))
+        .collect()
+}
+
 fn workspace_build_std_args() -> Vec<String> {
     const CONFIG: &str = include_str!("../../../../../../.cargo/config.toml");
     let config: toml::Table = CONFIG.parse().expect("workspace .cargo/config.toml parses");

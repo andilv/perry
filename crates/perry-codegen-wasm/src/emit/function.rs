@@ -42,7 +42,8 @@ pub(super) fn constructor_of(
         let args = params.iter().map(|p| Expr::LocalGet(p.id)).collect();
         return Some(Constructor {
             params,
-            body: vec![Stmt::Expr(Expr::SuperCall(args))],
+            // The wasm emitter's forwarding constructor: no source, no facts.
+            body: vec![Stmt::Expr(Expr::SuperCall(args, 0))],
         });
     }
     class
@@ -53,6 +54,20 @@ pub(super) fn constructor_of(
             params: Vec::new(),
             body: Vec::new(),
         })
+}
+
+/// Whether neither `class` nor a user class above it declares a constructor, so
+/// `new` runs only implicit ones and its arguments reach the first non-user parent.
+pub(super) fn declares_no_constructor(
+    class: &perry_hir::ir::Class,
+    classes: &BTreeMap<&str, &perry_hir::ir::Class>,
+) -> bool {
+    class.constructor.is_none()
+        && class
+            .extends_name
+            .as_deref()
+            .and_then(|name| classes.get(name))
+            .is_none_or(|parent| declares_no_constructor(parent, classes))
 }
 
 impl WasmModuleEmitter {
@@ -276,7 +291,7 @@ impl WasmModuleEmitter {
         let mut func = Function::new(locals);
         let _rt = self.rt.as_ref().unwrap();
 
-        // Field initializers: class_set_field(this, field_name, value) via mem_call
+        // Field initializers: class_init_field(this, field_name, value) via mem_call
         let emit_field_inits = |func: &mut Function| {
             for field in &class.fields {
                 let Some(init) = &field.init else { continue };
@@ -328,16 +343,18 @@ impl WasmModuleEmitter {
                 // Store value to slot 2
                 ctx.emit_store_arg(func, 2, init);
                 // Call via mem_call
-                ctx.emit_memcall_void(func, "class_set_field", 3);
+                ctx.emit_memcall_void(func, "class_init_field", 3);
             }
         };
         // A derived class initializes its fields when `super()` returns, so the parent
         // constructor sees none of them; a base class initializes them on entry. A
         // `super()` nested below the top level falls back to entry.
-        let super_at = ctor
-            .body
-            .iter()
-            .position(|stmt| matches!(stmt, Stmt::Expr(Expr::SuperCall(_))));
+        let super_at = ctor.body.iter().position(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Expr(Expr::SuperCall(_, _) | Expr::SuperCallSpread(_))
+            )
+        });
         if super_at.is_none() {
             emit_field_inits(&mut func);
         }
@@ -370,7 +387,7 @@ impl WasmModuleEmitter {
 
     pub(super) fn compile_class_method(
         &self,
-        class_name: &str,
+        home_class: Option<&str>,
         method: &perry_hir::ir::Function,
     ) -> Function {
         // Local 0 = this, params start at 1
@@ -400,7 +417,7 @@ impl WasmModuleEmitter {
         let mut func = Function::new(locals);
         let _has_ret = method.body.iter().any(has_return);
         let mut ctx = FuncEmitCtx::new(self, &local_map, temp_local_idx, temp_i32_idx);
-        ctx.current_class = Some(class_name.to_string());
+        ctx.current_class = home_class.map(str::to_string);
         ctx.this_local = Some(0);
         ctx.emit_box_params(&mut func, &method.params);
 
@@ -509,11 +526,24 @@ impl<'a> FuncEmitCtx<'a> {
         } else if let Some(&idx) = self.local_map.get(id) {
             func.instruction(&Instruction::LocalGet(idx));
             if self.is_boxed(id) {
-                self.emit_box_call(func, "box_get");
+                let bridge = if self.tdz_suppressed {
+                    "box_peek"
+                } else {
+                    "box_get"
+                };
+                self.emit_box_call(func, bridge);
             }
         } else {
             func.instruction(&Instruction::I64Const(TAG_UNDEFINED as i64));
         }
+    }
+
+    /// Runs `emit` for reads of the compiler's own, not the program's: a class environment
+    /// snapshots the bindings it captures while one may still be in its dead zone.
+    pub(super) fn with_tdz_suppressed(&mut self, emit: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.tdz_suppressed, true);
+        emit(self);
+        self.tdz_suppressed = outer;
     }
 
     pub(super) fn is_boxed(&self, id: &LocalId) -> bool {
@@ -539,6 +569,15 @@ impl<'a> FuncEmitCtx<'a> {
 
     /// Stores the value on the stack into the cell local `idx` holds, leaving the value.
     pub(super) fn emit_box_set(&mut self, func: &mut Function, idx: u32) {
+        self.emit_box_store(func, idx, "box_set");
+    }
+
+    /// `emit_box_set` for the declaration that fills a preallocated cell.
+    pub(super) fn emit_box_init(&mut self, func: &mut Function, idx: u32) {
+        self.emit_box_store(func, idx, "box_init");
+    }
+
+    fn emit_box_store(&mut self, func: &mut Function, idx: u32, bridge: &str) {
         func.instruction(&Instruction::LocalSet(self.temp_store_local));
         self.emit_frame_begin(func, 2);
         for (slot, local) in [(0, idx), (1, self.temp_store_local)] {
@@ -550,7 +589,7 @@ impl<'a> FuncEmitCtx<'a> {
                 memory_index: 0,
             }));
         }
-        self.emit_memcall(func, "box_set", 2);
+        self.emit_memcall(func, bridge, 2);
     }
 
     /// Moves each boxed parameter's incoming value into a fresh cell.

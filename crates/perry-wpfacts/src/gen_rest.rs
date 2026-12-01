@@ -10,8 +10,8 @@
 //! - builtin data structures (arrays, maps, sets, promises …): modeled flows;
 //! - everything else fails closed (operands escape, result ⊤).
 
-use crate::gen::{variant_name, Fx, Gen};
 use crate::model::*;
+use crate::r#gen::{variant_name, Fx, Gen};
 use perry_hir::{Expr, Stmt};
 
 #[path = "gen/accessor_descriptor.rs"]
@@ -102,6 +102,24 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// The value of builtin module `m` (`require(m)`, a namespace import
+    /// of it, HIR's `NativeModuleRef`): the namespace object the realm
+    /// declares. `process` (HIR also names it `process.namespace`) is the
+    /// global process object (node: `require("process") ===
+    /// globalThis.process`). node:module's `_cache` reads the program's
+    /// require cache (`loads.rs`). None: no realm declaration names the
+    /// module.
+    pub(crate) fn builtin_module_value(&mut self, m: &str) -> Option<NodeId> {
+        let name = m.strip_prefix("node:").unwrap_or(m);
+        let name = if name == "process.namespace" {
+            "process"
+        } else {
+            name
+        };
+        let t = crate::builtins::builtin_module_tok(&mut self.m, name)?;
+        Some(self.tok_node(t))
+    }
+
     pub(crate) fn expr_rest(&mut self, fx: &Fx, e: &Expr) -> NodeId {
         let mi = fx.module;
         // A folded builtin-method node is the call it folds: the compiled
@@ -111,28 +129,10 @@ impl<'a> Gen<'a> {
             return self.folded_call(fx, e, &call);
         }
         match e {
-            Expr::NativeModuleRef(m) => {
-                let name = m.strip_prefix("node:").unwrap_or(m);
-                // The `process` module is the global process object (node:
-                // `require("process") === globalThis.process`); HIR names
-                // the value of `require("process")` and of a namespace
-                // import `process.namespace`.
-                // node:module as a value hands out `Module._cache`.
-                if name == "module" {
-                    let cache = self.m.cjs_cache;
-                    self.to_sink(cache, "node:module names Module._cache");
-                }
-                // A module the realm declares is its namespace object.
-                let name = if name == "process.namespace" {
-                    "process"
-                } else {
-                    name
-                };
-                if let Some(t) = crate::builtins::builtin_module_tok(&mut self.m, name) {
-                    return self.tok_node(t);
-                }
-                self.m.top_val(&format!("native module ref {m}"))
-            }
+            Expr::NativeModuleRef(m) => match self.builtin_module_value(m) {
+                Some(n) => n,
+                None => self.m.top_val(&format!("native module ref {m}")),
+            },
             Expr::NativeMethodCall {
                 module,
                 object,
@@ -148,6 +148,13 @@ impl<'a> Gen<'a> {
                     let n = self.tmp("iterout");
                     self.step_out.replace(n)
                 });
+                // An iterator record's source: the GetIterator among this
+                // payload's arguments is the record's payload.
+                if module == "__perry_runtime" && method == "arrayRecordPayload" {
+                    if let Some(Expr::LocalGet(s)) = args.first() {
+                        self.record_sources.insert((mi, *s));
+                    }
+                }
                 let a: Vec<NodeId> = args.iter().map(|x| self.expr(fx, x)).collect();
                 let m0 = module.strip_prefix("node:").unwrap_or(module);
                 // R-HOSTREPORT: `process.on(event, listener)` lowers here (the
@@ -321,7 +328,7 @@ impl<'a> Gen<'a> {
                     ret
                 } else {
                     if module == "vm" || module == "node:vm" {
-                        crate::builtins::set_dyn_eval(&mut self.m, "E14 node:vm");
+                        self.interp_site("E14 node:vm");
                     }
                     let why = format!("argument of native module {module}.{method}");
                     for n in o.into_iter().chain(a) {
@@ -370,7 +377,7 @@ impl<'a> Gen<'a> {
                     let r = self.expr(fx, receiver);
                     let dst = self.tmp("super.get");
                     let homes = self.expr(fx, home);
-                    self.super_access(homes, r, k, ChainAct::Load(dst));
+                    self.super_access(homes, r, k, ChainAct::Load(dst, self.region()));
                     dst
                 }
                 None => self.fail_closed(fx, e, "object-literal super"),
@@ -387,7 +394,7 @@ impl<'a> Gen<'a> {
                     let v = self.expr(fx, value);
                     self.store(fx, r, k, v, "super.x=".into(), None, false);
                     let homes = self.expr(fx, home);
-                    self.super_access(homes, r, k, ChainAct::Store(v));
+                    self.super_access(homes, r, k, ChainAct::Store(v, self.region()));
                     v
                 }
                 None => self.fail_closed(fx, e, "object-literal super"),
@@ -397,6 +404,7 @@ impl<'a> Gen<'a> {
                 key,
                 receiver,
                 args,
+                ..
             } => match self.class_home_of(fx, home) {
                 Some(_) => {
                     let k = self.super_key(fx, key);
@@ -421,13 +429,14 @@ impl<'a> Gen<'a> {
                 let n = self.m.node_l("process.argv");
                 self.m.own(n);
                 let argv = self.m.atom("argv");
-                match self.m.process_arrays.iter().find(|a| a.0 == argv) {
-                    Some(&(_, a, _)) => self.m.edge(a, n),
-                    None => {
-                        self.m.add_top(n, |_| "process.argv".into());
-                        self.m.add_prim(n, prim::ALL);
-                    }
-                }
+                // The realm declares `process.argv` a host array of strings
+                // (os.rs `process.argv`, `elements = string`); the manifest
+                // check (`RealmManifest::validate_namespace_values`) fails
+                // the build otherwise.
+                let Some(&(_, a, _)) = self.m.process_arrays.iter().find(|a| a.0 == argv) else {
+                    unreachable!("process.argv: the realm declares it a host string array")
+                };
+                self.m.edge(a, n);
                 n
             }
             // `process.env`: the one object the realm declares (`values =
@@ -496,23 +505,44 @@ impl<'a> Gen<'a> {
             | Expr::ObjectGetOwnPropertySymbols(..)
             | Expr::ReflectOwnKeys(..) => {
                 let ks = kids(e);
-                let _ = self.prim_op(
-                    fx,
-                    &ks,
-                    prim::UNDEF,
-                    "primitive container builtin",
-                    Protocol::OwnKeys,
-                );
-                let (t, n) = self.bobj(mi, "arraybox");
-                let fa = self.m.field_any(t);
+                let r = self.m.reason("primitive container builtin");
+                let mut ops = Vec::with_capacity(ks.len());
+                for o in &ks {
+                    let v = self.expr(fx, o);
+                    self.m.cons(
+                        v,
+                        Cons::Implicit {
+                            reason: r,
+                            proto: Protocol::OwnKeys,
+                            region: self.m.thrown,
+                        },
+                    );
+                    ops.push(v);
+                }
+                // A fresh Array of the keys (CreateArrayFromList, ECMA-262
+                // 7.3.18): an ordinary Array, its elements the keys, no other
+                // own property (rule RP2, `Model::ordinary_arrays`).
+                let fa = self.tmp("ownkeys");
                 // ECMA-262 20.1.2.18 / 20.1.2.10: Strings; 20.1.2.11:
-                // Symbols; 28.1.11 Reflect.ownKeys: both.
-                let p = match e {
-                    Expr::ObjectGetOwnPropertySymbols(..) => prim::SYMBOL,
-                    Expr::ReflectOwnKeys(..) => prim::STR | prim::SYMBOL,
-                    _ => prim::STR,
-                };
-                self.m.add_prim(fa, p);
+                // Symbols; 28.1.11 Reflect.ownKeys: both. Rule PK:
+                // getOwnPropertyNames gives the operand's own names; rule
+                // EK: Object.keys its own enumerable String keys (7.3.23
+                // EnumerableOwnProperties, the keys `Object.entries` gives).
+                match (e, ops.first()) {
+                    (Expr::ObjectGetOwnPropertyNames(..), Some(&o)) => {
+                        self.m.cons(o, Cons::OwnNames { dst: fa });
+                    }
+                    (Expr::ObjectKeys(..), Some(&o)) => self.m.cons(o, Cons::OwnKeys { dst: fa }),
+                    (Expr::ObjectGetOwnPropertySymbols(..), _) => self.m.add_prim(fa, prim::SYMBOL),
+                    // P-PROTOKEY: its Strings are reflective keys.
+                    (Expr::ReflectOwnKeys(..), _) => {
+                        self.m.add_prim(fa, prim::SYMBOL);
+                        let set = self.m.reflective_key_strs();
+                        self.m.add_s(fa, &[], prim::STR, set);
+                    }
+                    _ => self.m.add_prim(fa, prim::STR),
+                }
+                let n = self.new_ordinary_arr_from(mi, "keys", &[fa]);
                 n
             }
             Expr::NamespacePatched(_) => self.prim_node(prim::BOOL),
@@ -548,7 +578,36 @@ impl<'a> Gen<'a> {
                 let _ = self.expr(fx, event);
                 let h = self.expr(fx, handler);
                 self.to_sink(h, "process event handler (called by the runtime)");
-                self.m.top_val("process event registration result")
+                match e {
+                    // perry-runtime os/os_process_emitter.rs
+                    // `register_process_listener`: every path returns
+                    // `process_namespace_value()`, the process object.
+                    Expr::ProcessOn { .. } | Expr::ProcessOnce { .. } => {
+                        let t = self.m.tok(TokKind::Builtin(BuiltinNs::Process));
+                        self.tok_node(t)
+                    }
+                    // perry-codegen misc_methods.rs: `js_readline_stdin_on`
+                    // is void; the expression is `undefined`.
+                    Expr::ProcessStdinOn { .. } => self.prim_node(prim::UNDEF),
+                    // perry-runtime tty.rs `js_process_stdout_on`: returns
+                    // `js_process_stdout()`: `process.stdout`, or `undefined`
+                    // while no os hook is installed (os_hook_slots.rs).
+                    Expr::ProcessStdoutOn { .. } => {
+                        let t = self.m.tok(TokKind::Builtin(BuiltinNs::Stdout));
+                        let n = self.tok_node(t);
+                        self.m.add_prim(n, prim::UNDEF);
+                        n
+                    }
+                    // perry-stdlib readline `js_readline_stdin_remove_listener`
+                    // returns the stdin readline interface handle
+                    // (`js_nanbox_handle(STDIN_READLINE_HANDLE)`, the value
+                    // `readline.createInterface` gives for stdin); the stub
+                    // returns `undefined`. The model has no native-handle
+                    // value yet (OPAQUE-BUILTIN lane).
+                    _ => self
+                        .m
+                        .top_val("process.stdin.removeListener result: readline handle"),
+                }
             }
             Expr::ProcessUptime
             | Expr::ProcessCwd
@@ -589,11 +648,8 @@ impl<'a> Gen<'a> {
             | Expr::PathMatchesGlob(..)
             | Expr::PathResolveJoin(..)
             | Expr::PathWin32Join(..)
-            | Expr::ObjectIsFrozen(..)
-            | Expr::ObjectIsSealed(..)
-            | Expr::ObjectIsExtensible(..)
-            | Expr::ReflectIsExtensible(..)
             | Expr::SymbolFor(..)
+            | Expr::WellKnownSymbol(..)
             | Expr::SymbolKeyFor(..)
             | Expr::SymbolDescription(..)
             | Expr::RegExpEscape(..)
@@ -647,6 +703,20 @@ impl<'a> Gen<'a> {
             }
             // `Symbol(d)` is a Symbol (ECMA-262 20.4.1.1: ToString of `d`
             // unless undefined).
+            // Rule PXINV: [[IsExtensible]] of the operand (20.1.2.16,
+            // 28.1.10), and for isFrozen / isSealed TestIntegrityLevel
+            // (7.3.16): [[OwnPropertyKeys]] and [[GetOwnProperty]] of each
+            // key. A primitive operand answers without any (Reflect's
+            // throws a TypeError); nothing is converted.
+            Expr::ObjectIsFrozen(x)
+            | Expr::ObjectIsSealed(x)
+            | Expr::ObjectIsExtensible(x)
+            | Expr::ReflectIsExtensible(x) => {
+                let o = self.expr(fx, x);
+                let integrity = matches!(e, Expr::ObjectIsFrozen(..) | Expr::ObjectIsSealed(..));
+                crate::builtins::is_extensible_ops(&mut self.m, o, integrity);
+                self.prim_node(prim::BOOL)
+            }
             Expr::SymbolNew(..) => self.prim_kids(
                 fx,
                 e,
@@ -839,6 +909,7 @@ impl<'a> Gen<'a> {
                     Cons::Implicit {
                         reason: r,
                         proto: Protocol::ToPrimitive,
+                        region: self.m.thrown,
                     },
                 );
                 let out = self.tmp("primop");
@@ -864,6 +935,7 @@ impl<'a> Gen<'a> {
                     Cons::Implicit {
                         reason: r,
                         proto: Protocol::ToPrimitive,
+                        region: self.m.thrown,
                     },
                 );
                 self.prim_node(prim::NUM)
@@ -892,6 +964,7 @@ impl<'a> Gen<'a> {
                     Cons::Implicit {
                         reason: r,
                         proto: Protocol::ToPrimitive,
+                        region: self.m.thrown,
                     },
                 );
                 let empty = self.str_literal("");
@@ -965,6 +1038,7 @@ impl<'a> Gen<'a> {
                         Cons::Implicit {
                             reason: r,
                             proto: Protocol::ToPrimitive,
+                            region: self.m.thrown,
                         },
                     );
                 }
@@ -1134,8 +1208,6 @@ impl<'a> Gen<'a> {
             | Expr::JsNew { .. }
             | Expr::JsNewFromHandle { .. }
             | Expr::JsCreateCallback { .. }
-            | Expr::ProxyApply { .. }
-            | Expr::ProxyConstruct { .. }
             | Expr::ReflectDefineMetadata { .. }
             | Expr::ReflectGetMetadata { .. }
             | Expr::ReflectGetOwnMetadata { .. }
@@ -1282,6 +1354,8 @@ impl<'a> Gen<'a> {
             | Expr::ProxySet { .. }
             | Expr::ProxyHas { .. }
             | Expr::ProxyDelete { .. }
+            | Expr::ProxyApply { .. }
+            | Expr::ProxyConstruct { .. }
             | Expr::ProxyRevocable { .. }
             | Expr::ReflectGet { .. }
             | Expr::ReflectSet { .. }
@@ -1311,6 +1385,7 @@ impl<'a> Gen<'a> {
             | Expr::Compare { .. }
             | Expr::Logical { .. }
             | Expr::Call { .. }
+            | Expr::RegionCall { .. }
             | Expr::CallSpread { .. }
             | Expr::SuperCallSpread { .. }
             | Expr::FuncRef { .. }
@@ -1323,6 +1398,7 @@ impl<'a> Gen<'a> {
             | Expr::BufferIndexGet { .. }
             | Expr::Uint8ArrayGet { .. }
             | Expr::IndexGet { .. }
+            | Expr::RegionOut { .. }
             | Expr::BufferIndexSet { .. }
             | Expr::Uint8ArraySet { .. }
             | Expr::IndexSet { .. }

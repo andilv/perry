@@ -10,7 +10,7 @@ use super::*;
 /// i.e. the property exists and is non-configurable). Per spec, a strict-mode
 /// `delete` whose `[[Delete]]` returns `false` throws; sloppy mode yields
 /// `false`. `deleted != 0` always yields `true`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_delete_result(deleted: i32, strict: i32) -> f64 {
     if deleted == 0 {
         if strict != 0 {
@@ -25,7 +25,7 @@ pub extern "C" fn js_delete_result(deleted: i32, strict: i32) -> f64 {
 
 /// Delete a field from an object by its string key name
 /// Returns 1 if the field was deleted (or didn't exist), 0 otherwise
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_object_delete_field(
     obj: *mut ObjectHeader,
     key: *const crate::StringHeader,
@@ -184,7 +184,7 @@ pub extern "C" fn js_object_delete_field(
                 let scope = crate::gc::RuntimeHandleScope::new();
                 let key_h = scope.root_string_ptr(key);
                 let arr = crate::array::clean_arr_ptr_mut(obj as *mut crate::array::ArrayHeader);
-                let key = key_h.get_raw_const_ptr::<crate::StringHeader>();
+                let key = key_h.with_const_ptr::<crate::StringHeader, _>(|key_h_ptr| key_h_ptr);
                 if arr.is_null()
                     || crate::json_tape::is_lazy_array(
                         arr as *const crate::json_tape::LazyArrayHeader,
@@ -928,7 +928,7 @@ fn class_delete_own_key(class_id: u32, name: &str) -> i32 {
 /// primitive produces a throwaway wrapper). Takes the RAW NaN-boxed receiver so
 /// the pointer/primitive tag survives; the previous codegen unboxed primitives
 /// to a garbage `ObjectHeader*` → EXC_BAD_ACCESS in `js_object_delete_field`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_object_delete_field_value(
     obj_value: f64,
     key: *const crate::StringHeader,
@@ -967,7 +967,7 @@ pub extern "C" fn js_object_delete_field_value(
 
 /// `delete prim[key]` (dynamic key) — same primitive-receiver no-op guard as
 /// `js_object_delete_field_value`, delegating real objects to the dynamic path.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_object_delete_dynamic_value(obj_value: f64, key: f64) -> i32 {
     // A native namespace's members live in its module tables and the
     // override table, not in its keys.
@@ -1189,7 +1189,7 @@ unsafe fn try_delete_stable_sso(obj: *mut ObjectHeader, key: JSValue) -> Option<
 
 /// Delete a field from an object using a dynamic key (could be string or number index)
 /// Returns 1 if successful, 0 otherwise
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_object_delete_dynamic(obj: *mut ObjectHeader, key: f64) -> i32 {
     super::builtin_proto::note_write_addr(
         (obj as u64 & crate::value::POINTER_MASK) as usize,
@@ -1264,7 +1264,7 @@ pub extern "C" fn js_object_delete_dynamic(obj: *mut ObjectHeader, key: f64) -> 
     let scope = crate::gc::RuntimeHandleScope::new();
     let obj_handle = scope.root_raw_mut_ptr(obj);
     let property_key = unsafe { js_to_property_key(key) };
-    let obj = obj_handle.get_raw_mut_ptr::<ObjectHeader>();
+    let obj = obj_handle.with_mut_ptr::<ObjectHeader, _>(|obj_handle_ptr| obj_handle_ptr);
     if unsafe { crate::symbol::js_is_symbol(property_key) } != 0 {
         // Symbol-keyed delete (`delete obj[Symbol.iterator]`). Previously this
         // fell through to the vacuous `return 1`, so the delete *reported*
@@ -1279,10 +1279,9 @@ pub extern "C" fn js_object_delete_dynamic(obj: *mut ObjectHeader, key: f64) -> 
     let property_key_handle = scope.root_nanbox_f64(property_key);
     let key_str = crate::value::js_jsvalue_to_string(property_key_handle.get_nanbox_f64());
     if !key_str.is_null() {
-        return js_object_delete_field(
-            obj_handle.get_raw_mut_ptr::<ObjectHeader>(),
-            key_str as *const crate::StringHeader,
-        );
+        return obj_handle.with_mut_ptr::<ObjectHeader, _>(|obj_handle_ptr| {
+            js_object_delete_field(obj_handle_ptr, key_str as *const crate::StringHeader)
+        });
     }
 
     // For other types, delete succeeds vacuously
@@ -1408,14 +1407,14 @@ unsafe fn exotic_rest(
             )
         });
     }
-    rest_h.get_raw_mut_ptr::<ObjectHeader>()
+    rest_h.with_mut_ptr::<ObjectHeader, _>(|rest_h_ptr| rest_h_ptr)
 }
 
 /// Create a rest object from destructuring: copies all own enumerable
 /// properties from `src` except the explicitly destructured keys.
 /// `exclude_keys` contains NaN-boxed strings and may also contain Symbols.
 /// Returns a pointer to a new object with the remaining key-value pairs.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_object_rest(
     src: *const ObjectHeader,
     exclude_keys: *const ArrayHeader,

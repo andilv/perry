@@ -36,6 +36,7 @@ mod generator;
 mod generator_state;
 mod install_static;
 mod math_temporal;
+mod reflect_metadata;
 
 // Complete namespace construction, reached through feature hooks.
 mod builtin_namespace;
@@ -106,8 +107,9 @@ pub(crate) use builtin_thunks::{
     ARRAY_CONSTRUCTOR_INFO,
 };
 pub use ctor_thunks::js_webcrypto_illegal_constructor;
+pub use ctor_thunks::builtin_constructor_value;
 pub(crate) use ctor_thunks::{
-    builtin_constructor_value, builtin_prototype_value, is_array_prototype_method_value,
+    builtin_prototype_value, is_array_prototype_method_value,
     is_function_prototype_object_value, normalize_eval_this_body, regexp_constructor_call_thunk,
     subtle_crypto_method_value, typed_array_constructor_call_thunk, webcrypto_method_value,
 };
@@ -178,8 +180,8 @@ pub(crate) use populate::{
     ERROR_CONSTRUCTOR_PTR,
 };
 pub(crate) use proto_methods::{
-    install_builtin_well_known_symbol_method, install_error_prototype_data_properties,
-    populate_builtin_prototype_methods,
+    install_builtin_well_known_symbol_method, install_builtin_well_known_symbol_value,
+    install_error_prototype_data_properties, populate_builtin_prototype_methods,
 };
 pub(crate) use typed_array::{
     ensure_typed_array_intrinsic, install_function_has_instance_symbol,

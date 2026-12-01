@@ -1,7 +1,7 @@
 //! Constant values of literal expressions (a `require` specifier, a
 //! literal call argument): literals, `typeof`, `!`, comparisons, logical
 //! and conditional operators over constants, and `module.isBuiltin`.
-use crate::gen::Gen;
+use crate::r#gen::Gen;
 use perry_hir::{CompareOp, Expr, LogicalOp, UnaryOp};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,12 +48,16 @@ impl<'a> Gen<'a> {
                 op: UnaryOp::Not,
                 operand,
             } => Const::Bool(!self.const_eval(mi, operand)?.truthy()),
-            Expr::Compare { op, left, right } => {
+            Expr::Compare {
+                op, left, right, ..
+            } => {
                 let l = self.const_eval(mi, left)?;
                 let r = self.const_eval(mi, right)?;
                 Const::Bool(compare(*op, &l, &r)?)
             }
-            Expr::Logical { op, left, right } => {
+            Expr::Logical {
+                op, left, right, ..
+            } => {
                 let l = self.const_eval(mi, left)?;
                 let pick_left = match op {
                     LogicalOp::And => !l.truthy(),
@@ -70,6 +74,7 @@ impl<'a> Gen<'a> {
                 condition,
                 then_expr,
                 else_expr,
+                ..
             } => {
                 if self.const_eval(mi, condition)?.truthy() {
                     self.const_eval(mi, then_expr)?

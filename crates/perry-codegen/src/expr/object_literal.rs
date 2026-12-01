@@ -512,8 +512,8 @@ mod by_name_method_closure_tests {
     impl Drop for RoutingPin {
         fn drop(&mut self) {
             match self.prev.take() {
-                Some(v) => std::env::set_var("PERRY_OBJECT_LITERAL_SHAPE_METHODS", v),
-                None => std::env::remove_var("PERRY_OBJECT_LITERAL_SHAPE_METHODS"),
+                Some(v) => unsafe { std::env::set_var("PERRY_OBJECT_LITERAL_SHAPE_METHODS", v) },
+                None => unsafe { std::env::remove_var("PERRY_OBJECT_LITERAL_SHAPE_METHODS") },
             }
         }
     }
@@ -522,7 +522,7 @@ mod by_name_method_closure_tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let prev = std::env::var_os("PERRY_OBJECT_LITERAL_SHAPE_METHODS");
-        std::env::set_var("PERRY_OBJECT_LITERAL_SHAPE_METHODS", value);
+        unsafe { std::env::set_var("PERRY_OBJECT_LITERAL_SHAPE_METHODS", value) };
         RoutingPin {
             prev,
             _guard: guard,
@@ -532,13 +532,16 @@ mod by_name_method_closure_tests {
     pub(super) fn method_literal_ir() -> String {
         let closure = |func_id: u32, captures: Vec<u32>| {
             let param_id = 10 + func_id;
-            let mut body = vec![Stmt::Return(Some(Expr::LocalGet(param_id)))];
+            let mut body = vec![Stmt::Return(Some(Expr::LocalGet(param_id)), 0)];
             if !captures.is_empty() {
                 body.insert(0, Stmt::Expr(Expr::LocalGet(captures[0])));
             }
             Expr::Closure {
+                type_params: Vec::new(),
+                byte_offset: 0,
                 func_id,
                 params: vec![Param {
+                    byte_offset: 0,
                     id: param_id,
                     name: "k".to_string(),
                     ty: Type::Any,
@@ -553,6 +556,7 @@ mod by_name_method_closure_tests {
                 mutable_captures: Vec::new(),
                 captures_this: true,
                 captures_new_target: false,
+                construct_only: false,
                 enclosing_class: None,
                 is_arrow: false,
                 is_async: false,
@@ -562,6 +566,7 @@ mod by_name_method_closure_tests {
         };
         let mut hir = HirModule::new("objlit_by_name_test");
         hir.functions.push(Function {
+            byte_offset: 0,
             id: 0,
             name: "build".to_string(),
             type_params: Vec::new(),
@@ -569,21 +574,25 @@ mod by_name_method_closure_tests {
             return_type: Type::Any,
             body: vec![
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 5,
                     name: "base".to_string(),
                     ty: Type::Number,
                     mutable: false,
                     init: Some(Expr::Number(1.0)),
                 },
-                Stmt::Return(Some(Expr::Object(vec![
-                    ("add".to_string(), closure(1, Vec::new())),
-                    // Allocating initializers AFTER each closure: that is what
-                    // makes `protect_handle` true, i.e. what puts the closure
-                    // values in a window at all.
-                    ("tag".to_string(), Expr::Object(Vec::new())),
-                    ("scale".to_string(), closure(2, vec![5])),
-                    ("last".to_string(), Expr::Object(Vec::new())),
-                ]))),
+                Stmt::Return(
+                    Some(Expr::Object(vec![
+                        ("add".to_string(), closure(1, Vec::new())),
+                        // Allocating initializers AFTER each closure: that is what
+                        // makes `protect_handle` true, i.e. what puts the closure
+                        // values in a window at all.
+                        ("tag".to_string(), Expr::Object(Vec::new())),
+                        ("scale".to_string(), closure(2, vec![5])),
+                        ("last".to_string(), Expr::Object(Vec::new())),
+                    ])),
+                    0,
+                ),
             ],
             is_async: false,
             is_generator: false,
@@ -593,6 +602,7 @@ mod by_name_method_closure_tests {
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         });
         let opts = crate::CompileOptions {
             emit_ir_only: true,

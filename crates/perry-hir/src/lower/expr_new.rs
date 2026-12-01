@@ -19,6 +19,73 @@ use crate::lower_types::extract_ts_type_with_ctx;
 use super::expr_new_builtins::{is_reified_global_builtin_constructor, module_constructor_name};
 use super::{lower_expr, LoweringContext};
 
+/// `new Error(a, b, c...)` / `new AggregateError(e, m, o, x...)` / spread
+/// arguments: JS evaluates EVERY operand left to right before the constructor
+/// runs. The fast `Expr::*ErrorNew*` nodes carry only the operands the
+/// constructor reads, so when the call has more operands (or a spread) the
+/// leading operands are bound to scoped temps, the surplus operands are
+/// evaluated for their effects, and the constructor then reads the temps.
+/// `ctor` receives the first `n` operand values.
+fn error_ctor_all_operands(
+    ctx: &mut LoweringContext,
+    ast_args: &[ast::ExprOrSpread],
+    n: usize,
+    ctor: impl FnOnce(Vec<Expr>) -> Expr,
+) -> Result<Option<Expr>> {
+    let has_spread = ast_args.iter().any(|a| a.spread.is_some());
+    if !has_spread && ast_args.len() <= n {
+        return Ok(None);
+    }
+    let mut lowered = Vec::new();
+    for a in ast_args {
+        lowered.push(lower_expr(ctx, &a.expr)?);
+    }
+    if has_spread {
+        let tmp = ctx.fresh_local();
+        let value = Expr::ArraySpread(
+            ast_args
+                .iter()
+                .zip(&lowered)
+                .map(|(a, e)| {
+                    if a.spread.is_some() {
+                        crate::ArrayElement::Spread(e.clone())
+                    } else {
+                        crate::ArrayElement::Expr(e.clone())
+                    }
+                })
+                .collect(),
+        );
+        let ops = (0..n)
+            .map(|i| Expr::IndexGet {
+                element_offset: 0,
+                byte_offset: 0,
+                byte_end: 0,
+                object: Box::new(Expr::LocalGet(tmp)),
+                index: Box::new(Expr::Number(i as f64)),
+            })
+            .collect();
+        return Ok(Some(Expr::ScopedTemp {
+            id: tmp,
+            value: Box::new(value),
+            body: Box::new(ctor(ops)),
+        }));
+    }
+    let extras = lowered.split_off(n);
+    let temps: Vec<LocalId> = (0..n).map(|_| ctx.fresh_local()).collect();
+    let mut body_seq: Vec<Expr> = extras;
+    body_seq.push(ctor(temps.iter().map(|t| Expr::LocalGet(*t)).collect()));
+    let mut body = Expr::Sequence(body_seq);
+    for (t, v) in temps.into_iter().zip(lowered).rev() {
+        body = Expr::ScopedTemp {
+            id: t,
+            value: Box::new(v),
+            body: Box::new(body),
+        };
+    }
+    Ok(Some(body))
+}
+
+
 mod helpers;
 mod member;
 mod non_ident;
@@ -100,7 +167,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 byte_end: 0,
                 callee: Box::new(Expr::PropertyGet {
                     byte_end: 0,
-                    byte_offset: 0,
+                    byte_offset: new_byte_offset,
                     object: Box::new(Expr::GlobalGet(0)),
                     property: name.to_string(),
                 }),
@@ -120,6 +187,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
             Some(("bun", Some("Terminal")))
         ) {
             return Ok(Expr::NativeMethodCall {
+                byte_offset: new_expr.span.lo.0,
                 module: "bun".to_string(),
                 class_name: None,
                 object: None,
@@ -188,6 +256,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 .transpose()?
                 .unwrap_or_default();
             return Ok(Expr::NativeMethodCall {
+                byte_offset: new_expr.span.lo.0,
                 module: "module".to_string(),
                 class_name: None,
                 object: None,
@@ -220,7 +289,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 byte_end: 0,
                 callee: Box::new(Expr::PropertyGet {
                     byte_end: 0,
-                    byte_offset: 0,
+                    byte_offset: new_byte_offset,
                     object: Box::new(Expr::NativeModuleRef("stream".to_string())),
                     property: "Stream".to_string(),
                 }),
@@ -395,20 +464,14 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
             // it also carries the unique registration key for collision-renamed
             // declarations (`h$0`) and named class expressions. All other
             // identifiers continue through the ordinary scope-local rename map.
-            let nearest_local_is_inside_class_binding = ctx
-                .local_decl_scope_depth(ident.sym.as_ref())
-                .zip(ctx.current_class_scope_depth)
-                .is_some_and(|(local_depth, class_depth)| local_depth > class_depth);
-            let is_current_class_self = ctx.current_class_inner_name.as_deref()
-                == Some(ident.sym.as_str())
-                && ctx.current_class.is_some()
-                && !nearest_local_is_inside_class_binding;
+            let class_inner_binding = ctx.resolve_class_inner_binding(ident.sym.as_ref());
+            let is_current_class_self = class_inner_binding.is_some();
             // #10359: a re-dispatched `globalThis.<name>` is the global's own
             // name — never a collision-renamed or enclosing user class key.
             let mut class_name = if force_global_intrinsic {
                 source_class_name.to_string()
-            } else if is_current_class_self {
-                ctx.current_class.clone().unwrap()
+            } else if let Some(class) = class_inner_binding {
+                class
             } else {
                 ctx.resolve_class_name(source_class_name)
             };
@@ -540,6 +603,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 Some(("url", Some("Url")))
             ) {
                 return Ok(Expr::NativeMethodCall {
+                    byte_offset: new_expr.span.lo.0,
                     module: "url".to_string(),
                     class_name: None,
                     object: None,
@@ -565,13 +629,13 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                     byte_end: 0,
                     callee: Box::new(Expr::PropertyGet {
                         byte_end: 0,
-                        byte_offset: 0,
+                        byte_offset: new_byte_offset,
                         object: Box::new(Expr::NativeModuleRef("crypto".to_string())),
                         property: method_name,
                     }),
                     args,
                     type_args: Vec::new(),
-                    byte_offset: 0,
+                    byte_offset: new_byte_offset,
                 });
             }
 
@@ -615,6 +679,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
             if let Some((module_name, export_name)) = construct_fold {
                 let args = lower_optional_args(ctx, new_expr.args.as_deref())?;
                 return Ok(Expr::NativeMethodCall {
+                    byte_offset: new_expr.span.lo.0,
                     module: module_name,
                     class_name: None,
                     object: None,
@@ -637,7 +702,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                     byte_end: 0,
                     callee: Box::new(Expr::PropertyGet {
                         byte_end: 0,
-                        byte_offset: 0,
+                        byte_offset: new_byte_offset,
                         object: Box::new(Expr::NativeModuleRef(module_name)),
                         property: method_name,
                     }),
@@ -668,7 +733,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                     byte_end: 0,
                     callee: Box::new(Expr::PropertyGet {
                         byte_end: 0,
-                        byte_offset: 0,
+                        byte_offset: new_byte_offset,
                         object: Box::new(Expr::NativeModuleRef("http".to_string())),
                         property: export,
                     }),
@@ -692,6 +757,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
             if let Some(agent_module) = http_agent_module {
                 let args = lower_optional_args(ctx, new_expr.args.as_deref())?;
                 return Ok(Expr::NativeMethodCall {
+                    byte_offset: new_expr.span.lo.0,
                     module: agent_module,
                     class_name: None,
                     object: None,
@@ -700,18 +766,30 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 });
             }
 
-            if matches!(
-                ctx.lookup_native_module(&class_name),
-                Some(("v8", Some("GCProfiler")))
-            ) {
+            // Named v8 class imports take the namespace member form, whose
+            // codegen arms build the native instances.
+            let v8_class = match ctx.lookup_native_module(&class_name) {
+                Some((
+                    "v8",
+                    Some(
+                        export @ ("GCProfiler"
+                        | "Serializer"
+                        | "DefaultSerializer"
+                        | "Deserializer"
+                        | "DefaultDeserializer"),
+                    ),
+                )) => Some(export.to_string()),
+                _ => None,
+            };
+            if let Some(export) = v8_class {
                 let args = lower_optional_args(ctx, new_expr.args.as_deref())?;
                 return Ok(Expr::NewDynamic {
                     byte_end: 0,
                     callee: Box::new(Expr::PropertyGet {
                         byte_end: 0,
-                        byte_offset: 0,
+                        byte_offset: new_byte_offset,
                         object: Box::new(Expr::NativeModuleRef("v8".to_string())),
-                        property: "GCProfiler".to_string(),
+                        property: export,
                     }),
                     args,
                     byte_offset: new_byte_offset,
@@ -738,6 +816,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                             .transpose()?
                             .unwrap_or_default();
                         return Ok(Expr::NativeMethodCall {
+                            byte_offset: new_expr.span.lo.0,
                             module: module_name,
                             class_name: None,
                             object: None,
@@ -754,6 +833,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 // generic `new` manufacture a blank ObjectHeader instance.
                 if module_name == "bun" && method_name == Some("SQL") {
                     return Ok(Expr::NativeMethodCall {
+                        byte_offset: new_expr.span.lo.0,
                         module: "bun".to_string(),
                         class_name: None,
                         object: None,
@@ -772,6 +852,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 {
                     let method = method_name.unwrap_or("JSCallback").to_string();
                     return Ok(Expr::NativeMethodCall {
+                        byte_offset: new_expr.span.lo.0,
                         module: "bun:ffi".to_string(),
                         class_name: None,
                         object: None,
@@ -785,6 +866,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                     let method = method_name.unwrap_or("Module").to_string();
                     let args = lower_optional_args(ctx, new_expr.args.as_deref())?;
                     return Ok(Expr::NativeMethodCall {
+                        byte_offset: new_expr.span.lo.0,
                         module: "module".to_string(),
                         class_name: None,
                         object: None,
@@ -926,7 +1008,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                     if args_slice.iter().any(|a| a.spread.is_some()) {
                         let callee = Expr::PropertyGet {
                             byte_end: 0,
-                            byte_offset: 0,
+                            byte_offset: new_byte_offset,
                             object: Box::new(Expr::GlobalGet(0)),
                             property: "Function".to_string(),
                         };
@@ -1140,7 +1222,11 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                     })
                     .transpose()?
                     .unwrap_or_default();
-                return Ok(nonconstructable_builtin_throw_expr(&class_name, args));
+                return Ok(nonconstructable_builtin_throw_expr(
+                    &class_name,
+                    args,
+                    new_byte_offset,
+                ));
             }
             if class_name == "Proxy" && !shadowed_by_user_binding {
                 let args = new_expr
@@ -1241,6 +1327,23 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
             // missing first arg defaults to `undefined`, NOT an empty array.
             // #2836: the third `options` argument carries `{ cause }`.
             if class_name == "AggregateError" && !shadowed_by_user_binding {
+                if let Some(e) = error_ctor_all_operands(
+                    ctx,
+                    new_expr.args.as_deref().unwrap_or(&[]),
+                    3,
+                    |mut ops| {
+                        let options = ops.pop().unwrap();
+                        let message = ops.pop().unwrap();
+                        let errors = ops.pop().unwrap();
+                        Expr::AggregateErrorNew {
+                            errors: Box::new(errors),
+                            message: Box::new(message),
+                            options: Some(Box::new(options)),
+                        }
+                    },
+                )? {
+                    return Ok(e);
+                }
                 let args = new_expr
                     .args
                     .as_ref()
@@ -1280,6 +1383,31 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 // would miss it. Pull `cause` directly from the AST first, then
                 // fall through to the standard argument lowering for other shapes.
                 let ast_args = new_expr.args.as_deref().unwrap_or(&[]);
+                {
+                    let kind: u32 = match class_name.as_str() {
+                        "TypeError" => 1,
+                        "RangeError" => 2,
+                        "ReferenceError" => 3,
+                        "SyntaxError" => 4,
+                        _ => 0,
+                    };
+                    let plain = class_name == "BugIndicatingError";
+                    if let Some(e) = error_ctor_all_operands(ctx, ast_args, 2, |mut ops| {
+                        let options = ops.pop().unwrap();
+                        let message = ops.pop().unwrap();
+                        if plain {
+                            Expr::ErrorNew(Some(Box::new(message)))
+                        } else {
+                            Expr::ErrorNewWithOptions {
+                                kind,
+                                message: Box::new(message),
+                                options: Box::new(options),
+                            }
+                        }
+                    })? {
+                        return Ok(e);
+                    }
+                }
                 // #2836: a 2-argument constructor — `new <ErrorKind>(message,
                 // options)` — applies the ES2022 `{ cause }` option across the
                 // base `Error` AND every native subclass. `BugIndicatingError`
@@ -1330,7 +1458,11 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                                             } else if let Some(local_id) = ctx.lookup_local(&name) {
                                                 Expr::LocalGet(local_id)
                                             } else if ctx.lookup_class(&name).is_some() {
-                                                crate::lower::class_binding_read(ctx, &name)
+                                                crate::lower::class_binding_read(
+                                                    ctx,
+                                                    &name,
+                                                    ident.span.lo.0,
+                                                )
                                             } else {
                                                 continue;
                                             };
@@ -1468,14 +1600,33 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 )?
                 .unwrap());
             }
-            // Handle TextDecoder constructor: new TextDecoder(label?, opts?)
+            // Handle TextDecoder constructor: new TextDecoder(label?, opts?).
+            // Options that are not a plain object literal construct through
+            // the runtime `TextDecoder`, which reads them with [[Get]].
             if class_name == "TextDecoder" && !shadowed_by_user_binding {
-                return Ok(lower_url_encoding_constructor(
-                    ctx,
-                    "TextDecoder",
-                    new_expr.args.as_deref(),
-                )?
-                .unwrap());
+                if let Some(decoder) =
+                    lower_url_encoding_constructor(ctx, "TextDecoder", new_expr.args.as_deref())?
+                {
+                    return Ok(decoder);
+                }
+                // `new globalThis.TextDecoder(...)` reaches here with a bare
+                // callee a same-named user binding would capture.
+                if force_global_intrinsic {
+                    let args = lower_optional_args(ctx, new_expr.args.as_deref())?;
+                    return Ok(global_property_new_dynamic(
+                        "TextDecoder",
+                        args,
+                        new_byte_offset,
+                    ));
+                }
+                let callee = lower_expr(ctx, &new_expr.callee)?;
+                let args = lower_optional_args(ctx, new_expr.args.as_deref())?;
+                return Ok(Expr::NewDynamic {
+                    byte_end: 0,
+                    callee: Box::new(callee),
+                    args,
+                    byte_offset: new_byte_offset,
+                });
             }
 
             // Handle Uint8Array constructor
@@ -1729,6 +1880,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                     && ctx.lookup_local(&class_name).is_none()
                 {
                     return Ok(Expr::NativeMethodCall {
+                        byte_offset: new_expr.span.lo.0,
                         module: "net".to_string(),
                         class_name: None,
                         object: None,
@@ -1746,7 +1898,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                         byte_end: 0,
                         callee: Box::new(Expr::PropertyGet {
                             byte_end: 0,
-                            byte_offset: 0,
+                            byte_offset: new_byte_offset,
                             object: Box::new(Expr::NativeModuleRef(module.to_string())),
                             property: export.to_string(),
                         }),

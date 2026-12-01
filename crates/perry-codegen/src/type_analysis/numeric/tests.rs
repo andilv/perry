@@ -50,7 +50,6 @@ fn ir_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -93,6 +92,7 @@ fn ir_opts() -> CompileOptions {
 
 fn probe_module(name: &str, params: Vec<Param>, body: Vec<Stmt>) -> Module {
     Module {
+        byte_offset: 0,
         name: name.to_string(),
         imports: Vec::new(),
         requested_modules: Vec::new(),
@@ -104,6 +104,7 @@ fn probe_module(name: &str, params: Vec<Param>, body: Vec<Stmt>) -> Module {
         enums: Vec::new(),
         globals: Vec::new(),
         functions: vec![Function {
+            byte_offset: 0,
             id: 1,
             name: "probe".to_string(),
             type_params: Vec::new(),
@@ -118,6 +119,7 @@ fn probe_module(name: &str, params: Vec<Param>, body: Vec<Stmt>) -> Module {
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
         }],
         script_global_functions: Vec::new(),
         references_global_this: false,
@@ -156,6 +158,7 @@ fn emitted_ir(module: Module) -> String {
 
 fn number_let(id: u32, name: &str, mutable: bool, init: Expr) -> Stmt {
     Stmt::Let {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Number,
@@ -166,6 +169,7 @@ fn number_let(id: u32, name: &str, mutable: bool, init: Expr) -> Stmt {
 
 fn mul(left: Expr, right: Expr) -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Mul,
         left: Box::new(left),
         right: Box::new(right),
@@ -174,6 +178,7 @@ fn mul(left: Expr, right: Expr) -> Expr {
 
 fn length_plus_one(object: Expr) -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(Expr::PropertyGet {
             byte_end: 0,
@@ -200,13 +205,14 @@ fn proven_string_literal_length_is_numeric_but_annotations_are_not_proofs() {
         Vec::new(),
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 10,
                 name: "label".to_string(),
                 ty: Type::StringLiteral("abc".to_string()),
                 mutable: false,
                 init: Some(Expr::String("abc".to_string())),
             },
-            Stmt::Return(Some(length_plus_one(Expr::LocalGet(10)))),
+            Stmt::Return(Some(length_plus_one(Expr::LocalGet(10))), 0),
         ],
     ));
     let literal_local = probe_ir(&literal_local);
@@ -219,7 +225,7 @@ fn proven_string_literal_length_is_numeric_but_annotations_are_not_proofs() {
     let generic_receiver = emitted_ir(probe_module(
         "generic_length_receiver_unit.ts",
         vec![typed_param(2, "value", Type::Any)],
-        vec![Stmt::Return(Some(length_plus_one(Expr::LocalGet(2))))],
+        vec![Stmt::Return(Some(length_plus_one(Expr::LocalGet(2))), 0)],
     ));
     let generic_receiver = probe_ir(&generic_receiver);
     assert!(
@@ -232,13 +238,14 @@ fn proven_string_literal_length_is_numeric_but_annotations_are_not_proofs() {
         vec![typed_param(2, "source", Type::Any)],
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 10,
                 name: "label".to_string(),
                 ty: Type::StringLiteral("abc".to_string()),
                 mutable: false,
                 init: Some(Expr::LocalGet(2)),
             },
-            Stmt::Return(Some(length_plus_one(Expr::LocalGet(10)))),
+            Stmt::Return(Some(length_plus_one(Expr::LocalGet(10))), 0),
         ],
     ));
     let false_annotation = probe_ir(&false_annotation);
@@ -252,6 +259,7 @@ fn proven_string_literal_length_is_numeric_but_annotations_are_not_proofs() {
         vec![typed_param(2, "source", Type::Any)],
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 10,
                 name: "label".to_string(),
                 ty: Type::StringLiteral("abc".to_string()),
@@ -259,7 +267,7 @@ fn proven_string_literal_length_is_numeric_but_annotations_are_not_proofs() {
                 init: Some(Expr::String("abc".to_string())),
             },
             Stmt::Expr(Expr::LocalSet(10, Box::new(Expr::LocalGet(2)))),
-            Stmt::Return(Some(length_plus_one(Expr::LocalGet(10)))),
+            Stmt::Return(Some(length_plus_one(Expr::LocalGet(10))), 0),
         ],
     ));
     let reassigned_local = probe_ir(&reassigned_local);
@@ -284,6 +292,7 @@ fn math_result_multiply_stays_inline_fmul() {
             Stmt::For {
                 init: Some(Box::new(number_let(2, "i", true, Expr::Integer(0)))),
                 condition: Some(Expr::Compare {
+                    byte_offset: 0,
                     op: CompareOp::Lt,
                     left: Box::new(Expr::LocalGet(2)),
                     right: Box::new(Expr::LocalGet(3)),
@@ -296,6 +305,7 @@ fn math_result_multiply_stays_inline_fmul() {
                 body: vec![Stmt::Expr(Expr::LocalSet(
                     1,
                     Box::new(Expr::Binary {
+                        byte_offset: 0,
                         op: BinaryOp::Add,
                         left: Box::new(Expr::LocalGet(1)),
                         right: Box::new(mul(
@@ -305,7 +315,7 @@ fn math_result_multiply_stays_inline_fmul() {
                     }),
                 ))],
             },
-            Stmt::Return(Some(Expr::LocalGet(1))),
+            Stmt::Return(Some(Expr::LocalGet(1)), 0),
         ],
     ));
     assert!(
@@ -354,6 +364,7 @@ fn mandelbrot_shaped_body(seed_x: Expr, seed_y: Expr) -> Vec<Stmt> {
         number_let(13, "n", false, Expr::Integer(64)),
         Stmt::While {
             condition: Expr::Compare {
+                byte_offset: 0,
                 op: CompareOp::Lt,
                 left: Box::new(Expr::LocalGet(12)),
                 right: Box::new(Expr::LocalGet(13)),
@@ -364,6 +375,7 @@ fn mandelbrot_shaped_body(seed_x: Expr, seed_y: Expr) -> Vec<Stmt> {
                     "t",
                     false,
                     Expr::Binary {
+                        byte_offset: 0,
                         op: BinaryOp::Sub,
                         left: Box::new(mul(Expr::LocalGet(10), Expr::LocalGet(10))),
                         right: Box::new(mul(Expr::LocalGet(11), Expr::LocalGet(11))),
@@ -384,7 +396,7 @@ fn mandelbrot_shaped_body(seed_x: Expr, seed_y: Expr) -> Vec<Stmt> {
                 }),
             ],
         },
-        Stmt::Return(Some(Expr::LocalGet(10))),
+        Stmt::Return(Some(Expr::LocalGet(10)), 0),
     ]
 }
 
@@ -422,10 +434,13 @@ fn a_number_local_is_a_canonical_raw_double_at_its_reads() {
     // raw-f64 predicate refused them and the array literal re-tested each
     // element against the lowest NaN-box tag (`0x7FF9 << 48`).
     let mut body = mandelbrot_shaped_body(Expr::Number(0.5), Expr::Number(0.25));
-    *body.last_mut().expect("return") = Stmt::Return(Some(Expr::Array(
-        vec![Expr::LocalGet(10), Expr::LocalGet(11)],
-        None,
-    )));
+    *body.last_mut().expect("return") = Stmt::Return(
+        Some(Expr::Array(
+            vec![Expr::LocalGet(10), Expr::LocalGet(11)],
+            None,
+        )),
+        0,
+    );
     let ir = emitted_ir(probe_module(
         "number_local_raw_f64_unit.ts",
         Vec::new(),
@@ -455,6 +470,7 @@ fn a_reassigned_local_seeded_from_a_parameter_keeps_the_dynamic_helper() {
     let ir = emitted_ir(probe_module(
         "reassigned_from_param_unit.ts",
         vec![Param {
+            byte_offset: 0,
             id: 2,
             name: "seed".to_string(),
             ty: Type::Any,
@@ -505,6 +521,7 @@ fn dynamic_operand_multiply_keeps_bigint_aware_helper() {
     let ir = emitted_ir(probe_module(
         "math_dynamic_operand_multiply_unit.ts",
         vec![Param {
+            byte_offset: 0,
             id: 2,
             name: "x".to_string(),
             ty: Type::Any,
@@ -513,10 +530,13 @@ fn dynamic_operand_multiply_keeps_bigint_aware_helper() {
             is_rest: false,
             arguments_object: None,
         }],
-        vec![Stmt::Return(Some(mul(
-            Expr::MathSqrt(Box::new(Expr::Integer(4))),
-            Expr::LocalGet(2),
-        )))],
+        vec![Stmt::Return(
+            Some(mul(
+                Expr::MathSqrt(Box::new(Expr::Integer(4))),
+                Expr::LocalGet(2),
+            )),
+            0,
+        )],
     ));
     assert!(
         ir.contains("call double @js_dynamic_mul"),
@@ -537,6 +557,7 @@ fn dynamic_operand_multiply_keeps_bigint_aware_helper() {
 
 fn mod_(left: Expr, right: Expr) -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Mod,
         left: Box::new(left),
         right: Box::new(right),
@@ -545,6 +566,7 @@ fn mod_(left: Expr, right: Expr) -> Expr {
 
 fn add(left: Expr, right: Expr) -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(left),
         right: Box::new(right),
@@ -567,6 +589,7 @@ fn i64_range_local_reaches_the_integer_modulo_fast_path() {
             Stmt::For {
                 init: Some(Box::new(number_let(3, "i", true, Expr::Integer(0)))),
                 condition: Some(Expr::Compare {
+                    byte_offset: 0,
                     op: CompareOp::Lt,
                     left: Box::new(Expr::LocalGet(3)),
                     right: Box::new(Expr::Integer(64)),
@@ -590,7 +613,7 @@ fn i64_range_local_reaches_the_integer_modulo_fast_path() {
                     )),
                 ],
             },
-            Stmt::Return(Some(Expr::LocalGet(1))),
+            Stmt::Return(Some(Expr::LocalGet(1)), 0),
         ],
     ));
     assert!(
@@ -617,6 +640,7 @@ fn i64_range_local_is_refused_as_a_modulo_divisor() {
             Stmt::For {
                 init: Some(Box::new(number_let(3, "i", true, Expr::Integer(0)))),
                 condition: Some(Expr::Compare {
+                    byte_offset: 0,
                     op: CompareOp::Lt,
                     left: Box::new(Expr::LocalGet(3)),
                     right: Box::new(Expr::Integer(64)),
@@ -637,6 +661,7 @@ fn i64_range_local_is_refused_as_a_modulo_divisor() {
                     Stmt::Expr(Expr::LocalSet(
                         2,
                         Box::new(Expr::Binary {
+                            byte_offset: 0,
                             op: BinaryOp::Sub,
                             left: Box::new(Expr::LocalGet(2)),
                             right: Box::new(Expr::Integer(1)),
@@ -644,7 +669,7 @@ fn i64_range_local_is_refused_as_a_modulo_divisor() {
                     )),
                 ],
             },
-            Stmt::Return(Some(Expr::LocalGet(1))),
+            Stmt::Return(Some(Expr::LocalGet(1)), 0),
         ],
     ));
     assert!(
@@ -665,6 +690,7 @@ fn i64_range_local_is_refused_as_a_modulo_divisor() {
 
 fn typed_param(id: u32, name: &str, ty: Type) -> Param {
     Param {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty,
@@ -698,6 +724,7 @@ fn hash_loop_ir(param_ty: Type) -> String {
         (
             Vec::new(),
             vec![Stmt::Let {
+                byte_offset: 0,
                 id: 1,
                 name: "s".to_string(),
                 ty: Type::String,
@@ -715,6 +742,7 @@ fn hash_loop_ir(param_ty: Type) -> String {
         Stmt::For {
             init: Some(Box::new(number_let(11, "i", true, Expr::Integer(0)))),
             condition: Some(Expr::Compare {
+                byte_offset: 0,
                 op: CompareOp::Lt,
                 left: Box::new(Expr::LocalGet(11)),
                 right: Box::new(Expr::Integer(64)),
@@ -727,8 +755,10 @@ fn hash_loop_ir(param_ty: Type) -> String {
             body: vec![Stmt::Expr(Expr::LocalSet(
                 10,
                 Box::new(Expr::Binary {
+                    byte_offset: 0,
                     op: BinaryOp::BitOr,
                     left: Box::new(Expr::Binary {
+                        byte_offset: 0,
                         op: BinaryOp::BitXor,
                         left: Box::new(Expr::LocalGet(10)),
                         right: Box::new(char_code_at(recv, Expr::LocalGet(11))),
@@ -737,7 +767,7 @@ fn hash_loop_ir(param_ty: Type) -> String {
                 }),
             ))],
         },
-        Stmt::Return(Some(Expr::LocalGet(10))),
+        Stmt::Return(Some(Expr::LocalGet(10)), 0),
     ]);
     emitted_ir(probe_module("char_code_at_unit.ts", params, body))
 }
@@ -888,6 +918,7 @@ mod symbol_keyed_element_reads {
 
     fn array_of_numbers(id: u32) -> Stmt {
         Stmt::Let {
+            byte_offset: 0,
             id,
             name: "a".to_string(),
             ty: Type::Array(Box::new(Type::Number)),
@@ -897,11 +928,15 @@ mod symbol_keyed_element_reads {
     }
 
     fn truthy_return(local: u32) -> Stmt {
-        Stmt::Return(Some(Expr::Conditional {
-            condition: Box::new(Expr::LocalGet(local)),
-            then_expr: Box::new(Expr::Integer(1)),
-            else_expr: Box::new(Expr::Integer(0)),
-        }))
+        Stmt::Return(
+            Some(Expr::Conditional {
+                byte_offset: 0,
+                condition: Box::new(Expr::LocalGet(local)),
+                then_expr: Box::new(Expr::Integer(1)),
+                else_expr: Box::new(Expr::Integer(0)),
+            }),
+            0,
+        )
     }
 
     #[test]
@@ -916,22 +951,23 @@ mod symbol_keyed_element_reads {
             vec![
                 array_of_numbers(1),
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 2,
                     name: "sym".to_string(),
                     ty: Type::Any,
                     mutable: false,
-                    init: Some(Expr::SymbolFor(Box::new(Expr::String(
-                        "@@__perry_wk_iterator".to_string(),
-                    )))),
+                    init: Some(Expr::WellKnownSymbol("iterator")),
                 },
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 3,
                     name: "f".to_string(),
                     ty: Type::Any,
                     mutable: false,
-                    init: Some(Expr::synthetic_index_get(
+                    init: Some(Expr::index_get_at(
                         Box::new(Expr::LocalGet(1)),
                         Box::new(Expr::LocalGet(2)),
+                        0,
                     )),
                 },
                 truthy_return(3),
@@ -976,6 +1012,7 @@ mod symbol_keyed_element_reads {
             vec![
                 array_of_numbers(1),
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 2,
                     name: "i".to_string(),
                     ty: Type::Number,
@@ -983,13 +1020,15 @@ mod symbol_keyed_element_reads {
                     init: Some(Expr::Integer(0)),
                 },
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 3,
                     name: "v".to_string(),
                     ty: Type::Any,
                     mutable: false,
-                    init: Some(Expr::synthetic_index_get(
+                    init: Some(Expr::index_get_at(
                         Box::new(Expr::LocalGet(1)),
                         Box::new(Expr::LocalGet(2)),
+                        0,
                     )),
                 },
                 truthy_return(3),
@@ -1019,6 +1058,7 @@ mod number_result_tests;
 fn char_code_at_byte_store_ir(ty: Type, init: Expr) -> String {
     let body = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 2,
             name: "s".to_string(),
             ty,
@@ -1028,6 +1068,7 @@ fn char_code_at_byte_store_ir(ty: Type, init: Expr) -> String {
         Stmt::For {
             init: Some(Box::new(number_let(11, "i", true, Expr::Integer(0)))),
             condition: Some(Expr::Compare {
+                byte_offset: 0,
                 op: CompareOp::Lt,
                 left: Box::new(Expr::LocalGet(11)),
                 right: Box::new(Expr::Integer(64)),
@@ -1046,7 +1087,7 @@ fn char_code_at_byte_store_ir(ty: Type, init: Expr) -> String {
                 byte_end: 0,
             })],
         },
-        Stmt::Return(Some(Expr::Integer(0))),
+        Stmt::Return(Some(Expr::Integer(0)), 0),
     ];
     emitted_ir(probe_module(
         "char_code_at_byte_store_unit.ts",

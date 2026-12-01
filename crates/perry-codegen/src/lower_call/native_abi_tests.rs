@@ -7,12 +7,14 @@ use perry_hir::{Expr, Function, Module, Stmt};
 fn native_call(module_name: &str, class: Option<&str>, method: &str, receiver: bool) -> String {
     let mut module = Module::new("native_abi_test.ts");
     module.functions.push(Function {
+        byte_offset: 0,
         id: 0,
         name: "probe".into(),
         type_params: Vec::new(),
         params: Vec::new(),
         return_type: Type::Any,
         body: vec![Stmt::Expr(Expr::NativeMethodCall {
+            byte_offset: 0,
             module: module_name.into(),
             class_name: class.map(str::to_owned),
             object: receiver.then(|| Box::new(Expr::Number(1.0))),
@@ -27,6 +29,7 @@ fn native_call(module_name: &str, class: Option<&str>, method: &str, receiver: b
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     String::from_utf8(
         compile_module(
@@ -126,8 +129,8 @@ fn native_abi_agent_accessors_and_websocket_on_use_the_runtime_return_type() {
         };
         call_line(&ir, &format!("double @js_http_agent_{symbol}"));
     }
-    let ir = native_call("__websocket__", None, "on", true);
-    call_line(&ir, "i64 @js_ws_on");
+    let ir = native_call("__websocket__", Some("Client"), "on", true);
+    call_line(&ir, "i64 @js_ws_on_client_i64");
 }
 
 #[test]
@@ -137,6 +140,7 @@ fn native_abi_dynamic_array_assignment_passes_its_own_strictness() {
             "dynamic_array_abi",
             vec![
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 1,
                     name: "array".into(),
                     ty: Type::Array(Box::new(Type::Number)),
@@ -144,6 +148,7 @@ fn native_abi_dynamic_array_assignment_passes_its_own_strictness() {
                     init: Some(Expr::Array(vec![Expr::Number(0.0)], None)),
                 },
                 Stmt::Let {
+                    byte_offset: 0,
                     id: 2,
                     name: "key".into(),
                     ty: Type::Any,

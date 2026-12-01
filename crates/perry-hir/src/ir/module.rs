@@ -187,6 +187,9 @@ pub struct Module {
     /// deferred-import dispatch to chain the init promise rather than
     /// returning a pre-resolved namespace.
     pub has_top_level_await: bool,
+    /// Source offset (`span.lo.0`) of the module construct itself. The
+    /// resumable top-level-await body stands here. Excluded from stable-hashing.
+    pub byte_offset: u32,
     /// Resumable module body; its lexical bindings remain module globals.
     pub async_init_function: Option<crate::types::FuncId>,
     /// Issue #100: eager vs deferred init. Modules reachable from the
@@ -322,6 +325,50 @@ impl Module {
                 || self.globals.iter().any(|g| g.name == name))
     }
 
+    /// The declared function an export publishes under another name
+    /// (`export const addRef = add`, `export { add as a2 }`): `exported_functions`
+    /// records the alias with the function's id.
+    pub fn function_alias_origin(&self, exported: &str) -> Option<&String> {
+        let (_, id) = self
+            .exported_functions
+            .iter()
+            .find(|(name, _)| name == exported)?;
+        self.functions
+            .iter()
+            .find(|f| f.id == *id && f.name != exported)
+            .map(|f| &f.name)
+    }
+
+    /// The exported declaration an importer of `exported` reads under another
+    /// name: a renamed class or an aliased declared function.
+    pub fn declared_export_origin<'a>(
+        &'a self,
+        local: &'a String,
+        exported: &str,
+    ) -> Option<&'a String> {
+        // An origin whose name publicly exports something else is not reachable
+        // by that name.
+        let taken = |name: &str| {
+            self.exports.iter().any(|export| {
+                matches!(export, Export::Named { local, exported }
+                    if exported == name && local != name)
+            })
+        };
+        let origin = self
+            .function_alias_origin(exported)
+            .filter(|name| !taken(name))
+            .unwrap_or(local);
+        let declared = self
+            .classes
+            .iter()
+            .any(|c| c.name == *local && c.is_exported)
+            || self
+                .functions
+                .iter()
+                .any(|f| f.name == *origin && f.is_exported);
+        (origin != exported && declared).then_some(origin)
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -350,6 +397,7 @@ impl Module {
             extern_funcs: Vec::new(),
             init_was_unrolled: false,
             has_top_level_await: false,
+            byte_offset: 0,
             async_init_function: None,
             init_kind: ModuleInitKind::Eager,
             async_step_closures: std::collections::HashSet::new(),
@@ -394,3 +442,7 @@ impl Module {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "function_alias_origin_tests.rs"]
+mod function_alias_origin_tests;

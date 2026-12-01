@@ -56,7 +56,6 @@ fn ir_opts(debug_locations: bool, module_source: Option<&str>) -> CompileOptions
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -108,6 +107,7 @@ fn module_with_nullish_read() -> Module {
     let mut m = Module::new("read.ts");
     m.init = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 1,
             name: "o".to_string(),
             ty: perry_hir::types::Type::Any,
@@ -191,6 +191,7 @@ fn emit_guarded_length_read() -> String {
     let mut module = Module::new("guarded_length_read.ts");
     module.init = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 11,
             name: "values".to_string(),
             ty: perry_hir::types::Type::Array(Box::new(perry_hir::types::Type::Any)),
@@ -200,12 +201,15 @@ fn emit_guarded_length_read() -> String {
             // replacement from folding the length to a literal.
             init: None,
         },
-        Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            object: Box::new(Expr::LocalGet(11)),
-            property: "length".to_string(),
-            byte_offset: 0,
-        })),
+        Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                object: Box::new(Expr::LocalGet(11)),
+                property: "length".to_string(),
+                byte_offset: 0,
+            }),
+            0,
+        ),
     ];
     String::from_utf8(compile_module(&module, ir_opts(false, None)).unwrap())
         .expect("LLVM IR should be UTF-8")
@@ -312,6 +316,7 @@ fn typed_array_length_uses_property_semantics_after_define_property() {
     let mut module = Module::new("typed_array_length_descriptor.ts");
     module.init = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 20,
             name: "view".to_string(),
             ty: perry_hir::types::Type::Named("Uint8Array".to_string()),
@@ -323,12 +328,15 @@ fn typed_array_length_uses_property_semantics_after_define_property() {
             Box::new(Expr::String("length".to_string())),
             Box::new(Expr::Object(vec![])),
         )),
-        Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            object: Box::new(Expr::LocalGet(20)),
-            property: "length".to_string(),
-            byte_offset: 0,
-        })),
+        Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                object: Box::new(Expr::LocalGet(20)),
+                property: "length".to_string(),
+                byte_offset: 0,
+            }),
+            0,
+        ),
     ];
     let ir = String::from_utf8(compile_module(&module, ir_opts(false, None)).unwrap())
         .expect("LLVM IR should be UTF-8");
@@ -343,18 +351,22 @@ fn typed_array_length_keeps_native_load_without_shape_barrier() {
     let mut module = Module::new("typed_array_length_fast.ts");
     module.init = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 21,
             name: "view".to_string(),
             ty: perry_hir::types::Type::Named("Uint8Array".to_string()),
             mutable: false,
             init: Some(Expr::Uint8ArrayNew(Some(Box::new(Expr::Number(3.0))))),
         },
-        Stmt::Return(Some(Expr::PropertyGet {
-            byte_end: 0,
-            object: Box::new(Expr::LocalGet(21)),
-            property: "length".to_string(),
-            byte_offset: 0,
-        })),
+        Stmt::Return(
+            Some(Expr::PropertyGet {
+                byte_end: 0,
+                object: Box::new(Expr::LocalGet(21)),
+                property: "length".to_string(),
+                byte_offset: 0,
+            }),
+            0,
+        ),
     ];
     let ir = String::from_utf8(compile_module(&module, ir_opts(false, None)).unwrap())
         .expect("LLVM IR should be UTF-8");
@@ -369,12 +381,15 @@ fn typed_array_length_keeps_native_load_without_shape_barrier() {
 #[test]
 fn fs_parent_promises_property_initializes_only_its_child_before_export_read() {
     let mut module = Module::new("fs_parent_promises_property.ts");
-    module.init = vec![Stmt::Return(Some(Expr::PropertyGet {
-        byte_end: 0,
-        object: Box::new(Expr::NativeModuleRef("fs".to_string())),
-        property: "promises".to_string(),
-        byte_offset: 0,
-    }))];
+    module.init = vec![Stmt::Return(
+        Some(Expr::PropertyGet {
+            byte_end: 0,
+            object: Box::new(Expr::NativeModuleRef("fs".to_string())),
+            property: "promises".to_string(),
+            byte_offset: 0,
+        }),
+        0,
+    )];
 
     let ir = String::from_utf8(compile_module(&module, ir_opts(false, None)).unwrap())
         .expect("LLVM IR should be UTF-8");
@@ -401,9 +416,10 @@ fn fs_parent_promises_property_initializes_only_its_child_before_export_read() {
 #[test]
 fn fs_promises_native_module_value_uses_submodule_singleton() {
     let mut module = Module::new("fs_promises_native_module_value.ts");
-    module.init = vec![Stmt::Return(Some(Expr::NativeModuleRef(
-        "fs/promises".to_string(),
-    )))];
+    module.init = vec![Stmt::Return(
+        Some(Expr::NativeModuleRef("fs/promises".to_string())),
+        0,
+    )];
 
     let ir = String::from_utf8(compile_module(&module, ir_opts(false, None)).unwrap())
         .expect("LLVM IR should be UTF-8");
@@ -653,17 +669,63 @@ mod nested_namespace_members {
             body.contains("load double, ptr @__perry_ns_ns2_ts"),
             "the read must load the target module's namespace object:\n{body}"
         );
-        // The target's init has to run first, or the namespace is read before
-        // it has been populated and every member comes back undefined.
+        // The namespace must exist before it is loaded, or every member comes
+        // back undefined; building it evaluates nothing, as in Node.
         assert!(
-            body.contains("call void @ns2_ts__init()"),
-            "the target's init must run before its namespace is loaded:\n{body}"
+            body.contains("call void @ns2_ts__ns_populate()") && !body.contains("@ns2_ts__init()"),
+            "the target's namespace, not its init, must run before the load:\n{body}"
+        );
+        assert!(
+            ir.contains("declare void @ns2_ts__ns_populate()"),
+            "the foreign populate must be declared:\n{ir}"
         );
         // The global lives in another module, so this one must declare it or
         // LLVM refuses to parse the IR at all.
         assert!(
             ir.contains("@__perry_ns_ns2_ts = external"),
             "the foreign namespace global must be declared, not just referenced:\n{ir}"
+        );
+    }
+
+    fn emit_namespace_value(deferred: bool) -> String {
+        let mut opts = ir_opts(false, None);
+        opts.namespace_imports = vec!["A".to_string()];
+        opts.namespace_source_prefixes
+            .insert("A".to_string(), "nsa_ts".to_string());
+        if deferred {
+            opts.deferred_namespace_imports.insert("A".to_string());
+        }
+        let mut m = Module::new("nsmain.ts");
+        m.init = vec![Stmt::Expr(Expr::ExternFuncRef {
+            name: "A".to_string(),
+            param_types: Vec::new(),
+            return_type: perry_hir::types::Type::Any,
+        })];
+        m.init_kind = ModuleInitKind::Eager;
+        let ir = String::from_utf8(compile_module(&m, opts).unwrap()).unwrap();
+        entry_body(&ir)
+    }
+
+    #[test]
+    fn a_static_namespace_value_builds_the_namespace_without_the_body() {
+        // #11826: in an import cycle the target's body has not run yet, and
+        // reading its namespace must not run it.
+        let body = emit_namespace_value(false);
+        assert!(
+            body.contains("call void @nsa_ts__ns_populate()")
+                && body.contains("load double, ptr @__perry_ns_nsa_ts")
+                && !body.contains("@nsa_ts__init()"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_deferred_namespace_value_keeps_its_cached_identity() {
+        let body = emit_namespace_value(true);
+        assert!(
+            body.contains("call double @nsa_ts__deferred_namespace()")
+                && !body.contains("@nsa_ts__ns_populate()"),
+            "{body}"
         );
     }
 
@@ -687,6 +749,7 @@ fn module_reading(property: &str) -> Module {
     let mut m = Module::new("read.ts");
     m.init = vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 1,
             name: "o".to_string(),
             ty: perry_hir::types::Type::Any,

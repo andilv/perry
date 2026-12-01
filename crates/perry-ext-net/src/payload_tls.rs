@@ -60,14 +60,14 @@ impl p::TlsAcceptor for ServerTls {
 
 /// The client socket's `checkServerIdentity`, run once the handshake is done.
 fn check_peer_identity(owner: f64) -> f64 {
-    extern "C" {
+    unsafe extern "C" {
         fn js_tls_client_check_identity_from_metadata(owner: i64) -> f64;
     }
     unsafe { js_tls_client_check_identity_from_metadata(p::raw_owner(owner)) }
 }
 
 fn attach_tls_prototype(owner: f64) {
-    extern "C" {
+    unsafe extern "C" {
         fn js_tls_client_attach_socket_prototype(owner: i64);
     }
     unsafe {
@@ -220,31 +220,33 @@ pub(crate) unsafe fn write_proven(
     bytes: &[u8],
     user: u64,
 ) -> Result<usize, tl::NetError> {
-    let link = window.link;
-    let drive = {
-        let payload = &mut *window.payload;
-        let fields = &mut payload.ext;
-        if let Some(layer) = fields.tls.as_mut() {
-            layer.session.write(bytes);
-            layer.pending.push_back(TlsWrite {
-                user,
-                plain_len: bytes.len(),
-                mark: None,
-            });
-            layer.drive
-        } else if fields.direct_tls.is_some() {
-            fields.held_tls_writes.push((bytes.to_vec(), user));
-            return Ok(fields
-                .held_tls_writes
-                .iter()
-                .map(|write| write.0.len())
-                .sum());
-        } else {
-            return tl::link_write(&mut payload.core, link, bytes, user);
-        }
-    };
-    drive(owner);
-    Ok(queued(link))
+    unsafe {
+        let link = window.link;
+        let drive = {
+            let payload = &mut *window.payload;
+            let fields = &mut payload.ext;
+            if let Some(layer) = fields.tls.as_mut() {
+                layer.session.write(bytes);
+                layer.pending.push_back(TlsWrite {
+                    user,
+                    plain_len: bytes.len(),
+                    mark: None,
+                });
+                layer.drive
+            } else if fields.direct_tls.is_some() {
+                fields.held_tls_writes.push((bytes.to_vec(), user));
+                return Ok(fields
+                    .held_tls_writes
+                    .iter()
+                    .map(|write| write.0.len())
+                    .sum());
+            } else {
+                return tl::link_write(&mut payload.core, link, bytes, user);
+            }
+        };
+        drive(owner);
+        Ok(queued(link))
+    }
 }
 
 pub(crate) fn shutdown(owner: f64, user: u64) -> Result<(), tl::NetError> {
@@ -632,47 +634,8 @@ fn fail(owner: f64, message: &str, closing: bool) {
     let error = if closing {
         p::undefined()
     } else {
-        {
-            let (code, text) = message
-                .split_once(':')
-                .unwrap_or(("ERR_TLS_HANDSHAKE_FAILED", message));
-            socket::error(code, &node_failure_message(code, text.trim_start()))
-        }
+        let (code, text) = crate::turnloop_tls::node_failure(message);
+        socket::error(code, &text)
     };
     socket::destroy(owner.get(), error);
-}
-
-/// Node's message for a handshake failure's cause code. Node reports these as
-/// an `Error` carrying `.code` and OpenSSL's text; rustls has its own text, so
-/// the codes Node users test for get Node's words and anything else keeps
-/// rustls's.
-fn node_failure_message(code: &str, rustls_message: &str) -> String {
-    match code {
-        "UNABLE_TO_VERIFY_LEAF_SIGNATURE" => "unable to verify the first certificate".to_string(),
-        "CERT_HAS_EXPIRED" => "certificate has expired".to_string(),
-        "CERT_NOT_YET_VALID" => "certificate is not yet valid".to_string(),
-        "CERT_REVOKED" => "certificate revoked".to_string(),
-        "ERR_TLS_CERT_ALTNAME_INVALID" => {
-            format!("Hostname/IP does not match certificate's altnames: {rustls_message}")
-        }
-        _ => rustls_message.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod node_text_tests {
-    use super::node_failure_message;
-
-    #[test]
-    fn node_codes_get_node_text() {
-        let _serial = crate::test_serial();
-        assert_eq!(
-            node_failure_message("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "x"),
-            "unable to verify the first certificate"
-        );
-        assert_eq!(
-            node_failure_message("ERR_SSL_PROTOCOL_ERROR", "rustls text"),
-            "rustls text"
-        );
-    }
 }

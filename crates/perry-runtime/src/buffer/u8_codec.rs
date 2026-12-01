@@ -133,7 +133,9 @@ unsafe fn read_written_object(read: usize, written: usize) -> f64 {
     obj.with_mut_ptr(|obj| js_object_set_field_by_name(obj, read_key, read as f64));
     let written_key = crate::string::js_string_from_bytes(b"written".as_ptr(), 7);
     obj.with_mut_ptr(|obj| js_object_set_field_by_name(obj, written_key, written as f64));
-    crate::value::js_nanbox_pointer(obj.get_raw_mut_ptr::<crate::object::ObjectHeader>() as i64)
+    obj.with_mut_ptr::<crate::object::ObjectHeader, _>(|obj_ptr| {
+        crate::value::js_nanbox_pointer(obj_ptr as i64)
+    })
 }
 
 /// Read the `alphabet` option ("base64" | "base64url") from an options object.
@@ -464,7 +466,7 @@ fn base64_max_bytes(input: &[u8]) -> usize {
 // ---------------------------------------------------------------------------
 
 /// `Uint8Array.prototype.toBase64({ alphabet?, omitPadding? })`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_u8_to_base64(addr: i64, opts_bits: f64) -> *mut StringHeader {
     unsafe {
         let buf = buffer_from_addr(addr as usize);
@@ -483,7 +485,7 @@ pub extern "C" fn js_u8_to_base64(addr: i64, opts_bits: f64) -> *mut StringHeade
 }
 
 /// `Uint8Array.prototype.toHex()`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_u8_to_hex(addr: i64) -> *mut StringHeader {
     unsafe {
         let buf = buffer_from_addr(addr as usize);
@@ -497,7 +499,7 @@ pub extern "C" fn js_u8_to_hex(addr: i64) -> *mut StringHeader {
 }
 
 /// `Uint8Array.fromBase64(str, { alphabet?, lastChunkHandling? })`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_u8_from_base64(str_handle: i64, opts_bits: f64) -> *mut BufferHeader {
     unsafe {
         let Some(input) = string_bytes(str_handle) else {
@@ -523,7 +525,7 @@ pub extern "C" fn js_u8_from_base64(str_handle: i64, opts_bits: f64) -> *mut Buf
 }
 
 /// `Uint8Array.fromHex(str)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_u8_from_hex(str_handle: i64) -> *mut BufferHeader {
     unsafe {
         let Some(input) = string_bytes(str_handle) else {
@@ -546,7 +548,7 @@ pub extern "C" fn js_u8_from_hex(str_handle: i64) -> *mut BufferHeader {
 
 /// `Uint8Array.prototype.setFromBase64(str, { alphabet?, lastChunkHandling? })`.
 /// Returns `{ read, written }`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_u8_set_from_base64(addr: i64, str_handle: i64, opts_bits: f64) -> f64 {
     unsafe {
         let buf = buffer_from_addr(addr as usize);
@@ -574,7 +576,7 @@ pub extern "C" fn js_u8_set_from_base64(addr: i64, str_handle: i64, opts_bits: f
 }
 
 /// `Uint8Array.prototype.setFromHex(str)`. Returns `{ read, written }`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_u8_set_from_hex(addr: i64, str_handle: i64) -> f64 {
     unsafe {
         let buf = buffer_from_addr(addr as usize);
@@ -597,7 +599,7 @@ pub extern "C" fn js_u8_set_from_hex(addr: i64, str_handle: i64) -> f64 {
     }
 }
 
-// Keepalive anchors: these `#[no_mangle]` symbols are only referenced from
+// Keepalive anchors: these `#[unsafe(no_mangle)]` symbols are only referenced from
 // generated `.o` files, so the auto-optimize whole-program-LLVM bitcode
 // rebuild would dead-strip them without an `#[used]` reference. See
 // project_auto_optimize_keepalive_3320.

@@ -5,8 +5,60 @@
 
 use super::*;
 
+/// The bridge an own-property reflection call runs, with its arguments in order. WASM
+/// and async (JS) bodies call the same one.
+pub(in crate::emit) fn reflection_bridge(expr: &Expr) -> Option<(&'static str, Vec<&Expr>)> {
+    Some(match expr {
+        Expr::ObjectGetOwnPropertyDescriptor(obj, key) => {
+            ("object_get_own_property_descriptor", vec![obj, key])
+        }
+        Expr::ObjectGetOwnPropertyDescriptors(obj) => {
+            ("object_get_own_property_descriptors", vec![obj])
+        }
+        Expr::ObjectGetOwnPropertyNames(obj) => ("object_get_own_property_names", vec![obj]),
+        Expr::ObjectGetOwnPropertySymbols(obj) => ("object_get_own_property_symbols", vec![obj]),
+        Expr::ObjectHasOwn(obj, key) => ("object_has_own", vec![obj, key]),
+        Expr::ReflectHas { target, key } => ("reflect_has", vec![target, key]),
+        Expr::ReflectOwnKeys(target) => ("reflect_own_keys", vec![target]),
+        Expr::ReflectGetOwnPropertyDescriptor { target, key } => {
+            ("reflect_get_own_property_descriptor", vec![target, key])
+        }
+        Expr::ReflectDefineProperty {
+            target,
+            key,
+            descriptor,
+        } => ("reflect_define_property", vec![target, key, descriptor]),
+        Expr::ReflectGet {
+            target,
+            key,
+            receiver,
+        } => ("reflect_get", vec![target, key, receiver]),
+        Expr::ReflectSet {
+            target,
+            key,
+            value,
+            receiver,
+        } => ("reflect_set", vec![target, key, value, receiver]),
+        Expr::ReflectDelete { target, key } => ("reflect_delete_property", vec![target, key]),
+        Expr::ReflectIsExtensible(target) => ("reflect_is_extensible", vec![target]),
+        Expr::ReflectPreventExtensions(target) => ("reflect_prevent_extensions", vec![target]),
+        Expr::ReflectSetPrototypeOf { target, proto } => {
+            ("reflect_set_prototype_of", vec![target, proto])
+        }
+        _ => return None,
+    })
+}
+
 impl<'a> FuncEmitCtx<'a> {
     pub(super) fn try_emit_expr_objects(&mut self, func: &mut Function, expr: &Expr) -> bool {
+        if let Some((bridge, args)) = reflection_bridge(expr) {
+            self.emit_frame_begin(func, args.len() as u32);
+            for (slot, arg) in args.iter().enumerate() {
+                self.emit_store_arg(func, slot as u32, arg);
+            }
+            self.emit_memcall(func, bridge, args.len() as u32);
+            return true;
+        }
         match expr {
             // `super[key](args)` in an object-literal method: `home` is the literal, and
             // the lookup starts at its [[Prototype]]. A class method's home is its class.
@@ -16,6 +68,7 @@ impl<'a> FuncEmitCtx<'a> {
                 key,
                 receiver,
                 args,
+                ..
             } if self.current_class.is_none() => {
                 // Call frame: 0 the callee read below, 1 receiver, 2 key, 3 args.
                 self.emit_frame_begin(func, 4);
@@ -53,11 +106,49 @@ impl<'a> FuncEmitCtx<'a> {
                 self.emit_store_arg(func, 2, key);
                 self.emit_memcall(func, "object_super_get", 3);
             }
+            Expr::ObjectCreate(proto, props) => {
+                self.emit_frame_begin(func, 2);
+                self.emit_store_arg(func, 0, proto);
+                match props {
+                    Some(props) => self.emit_store_arg(func, 1, props),
+                    None => self.emit_store_const(func, 1, f64::from_bits(TAG_UNDEFINED)),
+                }
+                self.emit_memcall(func, "object_create", 2);
+            }
+            Expr::ObjectDefineProperty(obj, key, desc) => {
+                self.emit_frame_begin(func, 3);
+                self.emit_store_arg(func, 0, obj);
+                self.emit_store_arg(func, 1, key);
+                self.emit_store_arg(func, 2, desc);
+                self.emit_memcall(func, "object_define_property", 3);
+            }
+            Expr::ObjectDefineProperties(obj, props) => {
+                self.emit_frame_begin(func, 2);
+                self.emit_store_arg(func, 0, obj);
+                self.emit_store_arg(func, 1, props);
+                self.emit_memcall(func, "object_define_properties", 2);
+            }
             Expr::ObjectSetPrototypeOf(obj, proto) => {
                 self.emit_frame_begin(func, 2);
                 self.emit_store_arg(func, 0, obj);
                 self.emit_store_arg(func, 1, proto);
                 self.emit_memcall(func, "object_set_prototype_of", 2);
+            }
+            Expr::ObjectGetPrototypeOf(obj) => {
+                self.emit_frame_begin(func, 1);
+                self.emit_store_arg(func, 0, obj);
+                self.emit_memcall(func, "object_get_prototype_of", 1);
+            }
+            Expr::ReflectGetPrototypeOf(obj) => {
+                self.emit_frame_begin(func, 1);
+                self.emit_store_arg(func, 0, obj);
+                self.emit_memcall(func, "reflect_get_prototype_of", 1);
+            }
+            Expr::ObjectIs(a, b) => {
+                self.emit_frame_begin(func, 2);
+                self.emit_store_arg(func, 0, a);
+                self.emit_store_arg(func, 1, b);
+                self.emit_memcall(func, "object_is", 2);
             }
             Expr::Object(fields) => {
                 self.emit_frame_begin(func, 0);
@@ -181,6 +272,9 @@ impl<'a> FuncEmitCtx<'a> {
                 // including .length: `W.length` is a module member here, not
                 // a string/array length.
                 if let Expr::ExternFuncRef { name, .. } = object.as_ref() {
+                    if self.emit_namespace_class_member(func, name, property) {
+                        return true;
+                    }
                     let key = (
                         self.emitter.current_mod_idx,
                         format!("{}.{}", name, property),
@@ -194,16 +288,7 @@ impl<'a> FuncEmitCtx<'a> {
                     // mirroring the ExternFuncRef value arm in classes.rs.
                     // (Direct calls take the fast path in calls.rs instead.)
                     if let Some(&func_idx) = self.emitter.imported_ns_funcs.get(&key) {
-                        let table_idx = self
-                            .emitter
-                            .func_to_table_idx
-                            .get(&func_idx)
-                            .copied()
-                            .unwrap_or(func_idx);
-                        self.emit_frame_begin(func, 2);
-                        self.emit_store_const(func, 0, table_idx as f64);
-                        self.emit_store_const(func, 1, 0.0);
-                        self.emit_memcall(func, "closure_new", 2);
+                        self.emit_function_value(func, func_idx);
                         return true;
                     }
                 }
@@ -304,7 +389,7 @@ impl<'a> FuncEmitCtx<'a> {
                 self.emit_member_update(func, "class_get_field", "class_set_field", op, *prefix);
             }
 
-            Expr::IndexGet { object, index, .. } => {
+            Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
                 self.emit_frame_begin(func, 2);
                 self.emit_store_arg(func, 0, object);
                 self.emit_store_arg(func, 1, index);
@@ -410,6 +495,12 @@ impl<'a> FuncEmitCtx<'a> {
                 );
             }
 
+            // `for (k in o)` walks the snapshot this returns (see `lower/stmt_loops.rs`).
+            Expr::ForInKeys(obj) => {
+                self.emit_frame_begin(func, 1);
+                self.emit_store_arg(func, 0, obj);
+                self.emit_memcall(func, "for_in_keys", 1);
+            }
             Expr::ObjectKeys(obj) => {
                 self.emit_frame_begin(func, 1);
                 self.emit_store_arg(func, 0, obj);
@@ -425,9 +516,15 @@ impl<'a> FuncEmitCtx<'a> {
                 self.emit_store_arg(func, 0, obj);
                 self.emit_memcall(func, "object_entries", 1);
             }
-            Expr::ObjectRest { object, .. } => {
-                // For now, just return a copy of the object (approximate)
-                self.emit_expr(func, object);
+            Expr::ObjectRest {
+                object,
+                exclude_keys,
+            } => {
+                let keys = exclude_keys.iter().cloned().map(Expr::String).collect();
+                self.emit_frame_begin(func, 2);
+                self.emit_store_arg(func, 0, object);
+                self.emit_store_arg(func, 1, &Expr::Array(keys, None));
+                self.emit_memcall(func, "object_rest", 2);
             }
             Expr::Delete(expr) => match expr.as_ref() {
                 Expr::PropertyGet {
@@ -454,7 +551,7 @@ impl<'a> FuncEmitCtx<'a> {
                     self.emit_memcall_void(func, "object_delete", 2);
                     func.instruction(&Instruction::I64Const(TAG_TRUE as i64));
                 }
-                Expr::IndexGet { object, index, .. } => {
+                Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
                     self.emit_frame_begin(func, 2);
                     self.emit_store_arg(func, 0, object);
                     self.emit_store_arg(func, 1, index);
@@ -465,11 +562,44 @@ impl<'a> FuncEmitCtx<'a> {
                     func.instruction(&Instruction::I64Const(TAG_TRUE as i64));
                 }
             },
+            Expr::ObjectCoerce(val) => {
+                self.emit_frame_begin(func, 1);
+                self.emit_store_arg(func, 0, val);
+                self.emit_memcall(func, "object_coerce", 1);
+            }
+            Expr::SymbolFor(key) => {
+                self.emit_frame_begin(func, 1);
+                self.emit_store_arg(func, 0, key);
+                self.emit_memcall(func, "symbol_for", 1);
+            }
+            Expr::WellKnownSymbol(name) => {
+                self.emit_frame_begin(func, 1);
+                self.emit_store_arg(func, 0, &Expr::String(name.to_string()));
+                self.emit_memcall(func, "symbol_well_known", 1);
+            }
+            Expr::SymbolNew(desc) => {
+                let argc = desc.is_some() as u32;
+                self.emit_frame_begin(func, argc);
+                if let Some(desc) = desc {
+                    self.emit_store_arg(func, 0, desc);
+                }
+                self.emit_memcall(func, "symbol_new", argc);
+            }
+            Expr::SymbolKeyFor(sym) => {
+                self.emit_frame_begin(func, 1);
+                self.emit_store_arg(func, 0, sym);
+                self.emit_memcall(func, "symbol_key_for", 1);
+            }
             Expr::In { property, object } => {
+                // JS evaluates the property before the object.
+                let (object, bridge) = match object.as_ref() {
+                    Expr::ObjectCoerce(inner) => (inner.as_ref(), "object_coerce_has_property"),
+                    other => (other, "object_has_property"),
+                };
                 self.emit_frame_begin(func, 2);
-                self.emit_store_arg(func, 0, object);
                 self.emit_store_arg(func, 1, property);
-                self.emit_memcall_i32(func, "object_has_property", 2);
+                self.emit_store_arg(func, 0, object);
+                self.emit_memcall_i32(func, bridge, 2);
                 // Convert i32 to NaN-boxed boolean
                 func.instruction(&Instruction::If(wasm_encoder::BlockType::Result(
                     ValType::I64,

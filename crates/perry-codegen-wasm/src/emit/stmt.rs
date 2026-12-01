@@ -127,9 +127,14 @@ impl<'a> FuncEmitCtx<'a> {
     pub(super) fn emit_stmt(&mut self, func: &mut Function, stmt: &Stmt, in_returning_func: bool) {
         self.returns_value = in_returning_func;
         match stmt {
-            Stmt::Let { id, init, .. } => {
+            Stmt::Let { id, name, init, .. } => {
                 if let Some(init_expr) = init {
                     self.emit_expr(func, init_expr);
+                } else if name == "__platform__" {
+                    // `declare const __platform__` keeps an initializer-less `Let`
+                    // (perry-hir `lower::ambient`); the target supplies its value.
+                    func.instruction(&f64_const(WEB_PLATFORM_ID));
+                    func.instruction(&Instruction::I64ReinterpretF64);
                 } else {
                     // Default: undefined
                     func.instruction(&Instruction::I64Const(TAG_UNDEFINED as i64));
@@ -145,7 +150,9 @@ impl<'a> FuncEmitCtx<'a> {
                     if !self.is_boxed(id) {
                         func.instruction(&Instruction::LocalSet(idx));
                     } else if self.preallocated.contains(id) {
-                        self.emit_box_set(func, idx);
+                        // `box_init`, not `box_set`: the declaration ends a dead zone
+                        // that an assignment would throw in.
+                        self.emit_box_init(func, idx);
                         func.instruction(&Instruction::Drop);
                     } else {
                         self.emit_box_call(func, "box_new");
@@ -159,7 +166,7 @@ impl<'a> FuncEmitCtx<'a> {
                 self.emit_expr(func, expr);
                 func.instruction(&Instruction::Drop);
             }
-            Stmt::Return(expr) => {
+            Stmt::Return(expr, _) => {
                 if let Some(expr) = expr {
                     self.emit_expr(func, expr);
                 } else {
@@ -301,6 +308,34 @@ impl<'a> FuncEmitCtx<'a> {
                 update,
                 body,
             } => {
+                // The cursor loop runs inside a `catch` and a `finally` that release its
+                // cursor; the flag lets the wrapped copy of this loop through on the way back.
+                if !std::mem::take(&mut self.cursor_loop_wrapped) {
+                    let release = |threw| {
+                        condition
+                            .as_ref()
+                            .and_then(|c| collection_cursor_release(c, threw))
+                    };
+                    if let (Some((step, on_throw)), Some((_, on_exit))) =
+                        (release(true), release(false))
+                    {
+                        self.cursor_loop_wrapped = true;
+                        // The step local is dead once the loop ends, so it holds the error.
+                        let wrapped = Stmt::Try {
+                            // Built by codegen after facts: no fact keys this wrapper.
+                            byte_offset: 0,
+                            body: vec![stmt.clone()],
+                            catch: Some(perry_hir::CatchClause {
+                                param: Some((step, String::new())),
+                                body: vec![Stmt::Expr(on_throw), Stmt::Throw(Expr::LocalGet(step))],
+                            }),
+                            finally: Some(vec![Stmt::Expr(on_exit)]),
+                            forof_completion: None,
+                        };
+                        self.emit_stmt(func, &wrapped, in_returning_func);
+                        return;
+                    }
+                }
                 // <init>
                 // block $break
                 //   loop $loop_top
@@ -442,7 +477,13 @@ impl<'a> FuncEmitCtx<'a> {
                     self.emit_frame_begin(func, 0);
                     self.emit_memcall(func, "get_exception", 0);
                     if let Some((param_id, _)) = &catch_clause.param {
-                        if let Some(&idx) = self.local_map.get(param_id) {
+                        let key = (self.emitter.current_mod_idx, *param_id);
+                        // A Set/Map cursor loop's step local holds its error; at module
+                        // level that local is a WASM global (`collection_cursor_release`).
+                        if self.emitter.module_let_globals.contains_key(&key) {
+                            self.emit_local_tee(func, param_id);
+                            func.instruction(&Instruction::Drop);
+                        } else if let Some(&idx) = self.local_map.get(param_id) {
                             if self.is_boxed(param_id) {
                                 self.emit_box_call(func, "box_new");
                             }
@@ -479,6 +520,7 @@ impl<'a> FuncEmitCtx<'a> {
             Stmt::Switch {
                 discriminant,
                 cases,
+                ..
             } => {
                 // Compile switch as cascading if/else blocks
                 // Strategy: store discriminant in a local-like pattern, compare each case
@@ -524,13 +566,28 @@ impl<'a> FuncEmitCtx<'a> {
                 func.instruction(&Instruction::End);
             }
             // A closure created before its captured binding's `Let` runs shares the cell
-            // made here, and the `Let` fills it. A TDZ cell starts as `undefined`: the
-            // wasm target does not throw on a read inside the dead zone.
+            // made here, and the `Let` fills it. A TDZ cell holds the binding's name in
+            // its dead zone, where `box_get` / `box_set` throw a ReferenceError.
             Stmt::PreallocateBoxes(ids) | Stmt::PreallocateTdzBoxes(ids) => {
+                let tdz = matches!(stmt, Stmt::PreallocateTdzBoxes(_));
                 for id in ids {
                     if let Some(&idx) = self.local_map.get(id).filter(|_| self.is_boxed(id)) {
-                        func.instruction(&Instruction::I64Const(TAG_UNDEFINED as i64));
-                        self.emit_box_call(func, "box_new");
+                        let name = self
+                            .emitter
+                            .tdz_names
+                            .get(&(self.emitter.current_mod_idx, *id))
+                            .filter(|_| tdz);
+                        match name.and_then(|n| self.emitter.string_map.get(n.as_str())) {
+                            Some(&key_id) => {
+                                let name_bits = (STRING_TAG << 48) | (key_id as u64);
+                                func.instruction(&Instruction::I64Const(name_bits as i64));
+                                self.emit_box_call(func, "box_new_tdz");
+                            }
+                            None => {
+                                func.instruction(&Instruction::I64Const(TAG_UNDEFINED as i64));
+                                self.emit_box_call(func, "box_new");
+                            }
+                        }
                         func.instruction(&Instruction::LocalSet(idx));
                         self.preallocated.insert(*id);
                     }
@@ -541,10 +598,45 @@ impl<'a> FuncEmitCtx<'a> {
     }
 }
 
+/// A Set/Map `for...of` cursor loop (`map_set_delete_safe_for_of` in perry-hir) owns a
+/// host cursor; this is the call that releases it, built from the loop's condition
+/// `nx = js_*_cursor_next(coll, idx, ep); ...`, with the step local `nx`. The emitters run
+/// it in a `catch` (`threw`) and a `finally` around the loop, so a `break`, `return` or
+/// `throw` closes the iterator and cannot leave the cursor behind.
+pub(super) fn collection_cursor_release(condition: &Expr, threw: bool) -> Option<(LocalId, Expr)> {
+    let Expr::Sequence(steps) = condition else {
+        return None;
+    };
+    let Some(Expr::LocalSet(step, next)) = steps.first() else {
+        return None;
+    };
+    let Expr::Call { callee, args, .. } = next.as_ref() else {
+        return None;
+    };
+    let Expr::ExternFuncRef { name, .. } = callee.as_ref() else {
+        return None;
+    };
+    let [coll, _, ep] = args.as_slice() else {
+        return None;
+    };
+    let release = Expr::Call {
+        byte_end: 0,
+        callee: Box::new(Expr::ExternFuncRef {
+            name: "js_collection_cursor_release".to_string(),
+            param_types: Vec::new(),
+            return_type: perry_hir::types::Type::Number,
+        }),
+        args: vec![coll.clone(), ep.clone(), Expr::Bool(threw)],
+        type_args: Vec::new(),
+        byte_offset: 0,
+    };
+    matches!(name.as_str(), "js_set_cursor_next" | "js_map_cursor_next").then_some((*step, release))
+}
+
 /// Check if a statement or its children contain a return statement
 pub(super) fn has_return(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Return(_) => true,
+        Stmt::Return(_, _) => true,
         Stmt::If {
             then_branch,
             else_branch,

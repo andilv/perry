@@ -192,14 +192,18 @@ mod macos_bundle_tests {
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(bundle.join("Contents/Info.plist"),
             "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>engine</string></dict></plist>").unwrap();
-        let thread = std::thread::current();
+        let module = module_path!()
+            .split_once("::")
+            .map_or("", |(_crate, module)| module);
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                thread.name().unwrap(),
-                "--nocapture",
-                "--test-threads=1",
-            ])
+            // Enters libtest's per-test process (`panic-abort-tests`) directly:
+            // its runner would replace stdin and hide the body's exit status.
+            .env(
+                "__RUST_TEST_INVOKE",
+                format!(
+                    "{module}::launch_bundle_preserves_arguments_terminal_streams_and_exit_status"
+                ),
+            )
             .env(CHILD, &bundle)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -247,8 +251,7 @@ pub fn launch_ios_simulator(
         println!();
     }
 
-    let launch = Command::new("xcrun")
-        .args(["simctl", "launch", "--console-pty", udid, bundle_id])
+    let launch = simctl_launch_command(udid, bundle_id, perry_env())
         .status()
         .map_err(|e| anyhow!("Failed to run xcrun simctl launch: {}", e))?;
 
@@ -285,17 +288,7 @@ pub fn launch_ios_device(
         println!();
     }
 
-    let launch = Command::new("xcrun")
-        .args([
-            "devicectl",
-            "device",
-            "process",
-            "launch",
-            "--console",
-            "--device",
-            udid,
-            bundle_id,
-        ])
+    let launch = devicectl_launch_command(udid, bundle_id, perry_env())
         .status()
         .map_err(|e| anyhow!("Failed to run xcrun devicectl launch: {}", e))?;
 
@@ -303,6 +296,124 @@ pub fn launch_ios_device(
         return Err(anyhow!("App exited with error on device"));
     }
     Ok(())
+}
+
+/// The `PERRY_*` variables of this process, sorted. Only this prefix is
+/// forwarded: the app runs in its own sandbox with its own PATH and HOME.
+/// `vars_os`, because `vars` panics on any non-UTF-8 entry, PERRY_ or not.
+fn perry_env() -> Vec<(String, String)> {
+    let mut vars: Vec<_> = std::env::vars_os()
+        .filter(|(k, _)| k.as_encoded_bytes().starts_with(b"PERRY_"))
+        .filter_map(|(k, v)| match (k.into_string(), v.into_string()) {
+            (Ok(k), Ok(v)) => Some((k, v)),
+            (k, _) => {
+                eprintln!("warning: not forwarding non-UTF-8 variable {k:?} to the app");
+                None
+            }
+        })
+        .collect();
+    vars.sort();
+    vars
+}
+
+/// simctl hands the launched app every variable of its own environment
+/// prefixed `SIMCTL_CHILD_`, with the prefix stripped.
+fn simctl_launch_command(udid: &str, bundle_id: &str, vars: Vec<(String, String)>) -> Command {
+    let mut cmd = Command::new("xcrun");
+    cmd.args(["simctl", "launch", "--console-pty", udid, bundle_id]);
+    for (key, value) in vars {
+        cmd.env(format!("SIMCTL_CHILD_{key}"), value);
+    }
+    cmd
+}
+
+/// devicectl takes the app environment as one JSON object argument.
+fn devicectl_launch_command(udid: &str, bundle_id: &str, vars: Vec<(String, String)>) -> Command {
+    let mut cmd = Command::new("xcrun");
+    cmd.args([
+        "devicectl",
+        "device",
+        "process",
+        "launch",
+        "--console",
+        "--device",
+        udid,
+    ]);
+    if !vars.is_empty() {
+        let env: serde_json::Map<_, _> = vars
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect();
+        cmd.arg("--environment-variables")
+            .arg(serde_json::Value::Object(env).to_string());
+    }
+    cmd.arg(bundle_id);
+    cmd
+}
+
+#[cfg(test)]
+mod apple_launch_env_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn vars() -> Vec<(String, String)> {
+        vec![
+            ("PERRY_UI_TEST_MODE".into(), "1".into()),
+            ("PERRY_Q".into(), "a\"b".into()),
+        ]
+    }
+
+    #[test]
+    fn simctl_launch_forwards_perry_vars_with_the_simctl_child_prefix() {
+        let cmd = simctl_launch_command("UDID", "com.x.app", vars());
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            ["simctl", "launch", "--console-pty", "UDID", "com.x.app"]
+        );
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(
+            OsStr::new("SIMCTL_CHILD_PERRY_UI_TEST_MODE"),
+            Some(OsStr::new("1"))
+        )));
+        assert!(envs.contains(&(OsStr::new("SIMCTL_CHILD_PERRY_Q"), Some(OsStr::new("a\"b")))));
+    }
+
+    #[test]
+    fn devicectl_launch_passes_perry_vars_as_one_json_object_before_the_bundle() {
+        let cmd = devicectl_launch_command("UDID", "com.x.app", vars());
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_string())
+            .collect();
+        let n = args.len();
+        assert_eq!(args[n - 3], "--environment-variables");
+        assert_eq!(args[n - 1], "com.x.app");
+        let json: serde_json::Value = serde_json::from_str(&args[n - 2]).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"PERRY_UI_TEST_MODE": "1", "PERRY_Q": "a\"b"})
+        );
+    }
+
+    #[test]
+    fn devicectl_launch_without_perry_vars_omits_the_environment_flag() {
+        let cmd = devicectl_launch_command("UDID", "com.x.app", Vec::new());
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "devicectl",
+                "device",
+                "process",
+                "launch",
+                "--console",
+                "--device",
+                "UDID",
+                "com.x.app"
+            ]
+        );
+    }
 }
 
 /// Launch a web build: open HTML in browser

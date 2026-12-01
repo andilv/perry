@@ -1,4 +1,4 @@
-//! P2 (DESIGN-p2-typed-signatures rev 2.3 §3–§5): typed functions.
+//! P2: typed functions.
 //!
 //! A function is typed when wpfacts gives it a non-Boxed `Signature`, at
 //! least one same-module `typed_calls` site reaches it, and no excluded tier
@@ -34,28 +34,30 @@ use crate::types::{LlvmType, DOUBLE, I1, I32, I64};
 use crate::verify_facts::Fact;
 
 thread_local! {
-    /// The byte offset of the direct call being lowered (`with_direct_call`).
-    static DIRECT_CALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The site of the direct call being lowered (`with_direct_call`).
+    static DIRECT_CALL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// Lower direct call `f` with its own byte offset visible to
-/// `try_emit_typed_call` (the `typed_calls` key is the call's HIR offset).
-pub(crate) fn with_direct_call<R>(byte_offset: u32, f: impl FnOnce() -> R) -> R {
-    let saved = DIRECT_CALL.with(|s| s.replace(byte_offset));
+/// Lower direct call `f` with its own site visible to `try_emit_typed_call`
+/// (the `typed_calls` key is the call's HIR offset; a split region's call
+/// has no site).
+pub(crate) fn with_direct_call<R>(site: Option<u32>, f: impl FnOnce() -> R) -> R {
+    let saved = DIRECT_CALL.with(|s| s.replace(site));
     let out = f();
     DIRECT_CALL.with(|s| s.set(saved));
     out
 }
 
-/// The byte offset of the direct call being lowered (0: none).
-pub(crate) fn direct_call_offset() -> u32 {
+/// The site of the direct call being lowered (`None`: no call, or one with
+/// no site).
+pub(crate) fn direct_call_offset() -> Option<u32> {
     DIRECT_CALL.with(|s| s.get())
 }
 
 thread_local! {
     /// ONCHG2: the facts site offset of the named method call being lowered
     /// (`with_method_site`).
-    static METHOD_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static METHOD_SITE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Lower the named method call `o.k(args)` with its facts site offset
@@ -64,7 +66,7 @@ thread_local! {
 /// calls in the arguments set and restore their own.
 pub(crate) fn with_method_site<R>(callee: &Expr, f: impl FnOnce() -> R) -> R {
     let off = match callee {
-        Expr::PropertyGet { byte_offset, .. } if *byte_offset != 0 => *byte_offset,
+        Expr::PropertyGet { byte_offset, .. } => Some(*byte_offset),
         _ => direct_call_offset(),
     };
     let saved = METHOD_SITE.with(|s| s.replace(off));
@@ -74,7 +76,7 @@ pub(crate) fn with_method_site<R>(callee: &Expr, f: impl FnOnce() -> R) -> R {
 }
 
 /// The facts site offset of the named method call being lowered (0: none).
-pub(crate) fn method_site_offset() -> u32 {
+pub(crate) fn method_site_offset() -> Option<u32> {
     METHOD_SITE.with(|s| s.get())
 }
 
@@ -95,6 +97,7 @@ pub(crate) fn is_default_prologue(s: &Stmt, id: u32) -> bool {
                 op: CompareOp::Eq,
                 left,
                 right,
+                ..
             },
         then_branch,
         else_branch: None,
@@ -169,7 +172,7 @@ fn typed_plan_or(
     if sig.params.len() != f.params.len() {
         return Err("the signature and the parameters differ in number");
     }
-    // DESIGN-p4l4 VR-3b: a record slot the `value_records` rewrite lowered
+    // VR-3b: a record slot the `value_records` rewrite lowered
     // is the record's lanes (`record_sig`).
     let record_fn = cm.wpfacts.record_fns.contains_key(&f.id);
     if !record_fn
@@ -196,7 +199,7 @@ fn typed_plan_or(
     if cm.typed_i1_functions.contains(&f.id)
         || cm.typed_string_functions.contains(&f.id)
         || cm.funcs_reading_dynamic_this.contains(&f.id)
-        // DESIGN-p4l4 VR-3b: a record function leaves the arena tier
+        // VR-3b: a record function leaves the arena tier
         // (`select`). The births that made it a self-recursive allocator
         // are the copies of its records, which `F$sig` and its typed calls
         // never birth.
@@ -206,7 +209,7 @@ fn typed_plan_or(
     }
     // CWN 11-09 (T6 as the selector): every tier `F$sig` would subsume must
     // be no more precise than the signature, parameter by parameter.
-    // DESIGN-p4l4 VR-3b: not for a record function. Without its `$sig` the
+    // VR-3b: not for a record function. Without its `$sig` the
     // record crosses boxed (a birth at each call and key reads in the
     // body), which no subsumed tier's precision pays for.
     let all = |want: FactsRep| sig.params.iter().all(|r| at_least(*r, want));
@@ -329,7 +332,7 @@ pub(crate) fn select(
     triple: &str,
 ) {
     let facts = cm.wpfacts.clone();
-    if facts.interp_guard || facts.signatures.is_empty() {
+    if facts.signatures.is_empty() {
         return;
     }
     let reached: HashSet<u32> = facts.typed_calls.values().copied().collect();
@@ -477,7 +480,7 @@ pub(crate) fn select_methods(
     class_ids: &std::collections::HashMap<String, u32>,
 ) {
     let facts = cm.wpfacts.clone();
-    if facts.interp_guard || facts.signatures.is_empty() {
+    if facts.signatures.is_empty() {
         return;
     }
     let reached: HashSet<u32> = facts.typed_calls.values().copied().collect();
@@ -543,7 +546,7 @@ pub(crate) fn select_methods(
                 probe(&class.name, &m.name, sig, Some("default"));
                 continue;
             }
-            // DESIGN-p4l4 VR-3b: the lane signature of a record plan.
+            // VR-3b: the lane signature of a record plan.
             let (lane_sig, record) = match super::record_sig::expand(sig, m, &facts, &defaults) {
                 Some((lanes, record)) => (lanes, Some(record)),
                 None => (sig.clone(), None),
@@ -614,7 +617,7 @@ pub(crate) fn select_methods(
             } else {
                 None
             };
-            // DESIGN-p4l4 VR-3b: not for a record method (`typed_plan`).
+            // VR-3b: not for a record method (`typed_plan`).
             if less_precise.is_some() && record.is_none() {
                 probe(&class.name, &m.name, sig, less_precise);
                 continue;
@@ -815,10 +818,8 @@ pub(crate) fn try_emit_typed_call(
     args: &[Expr],
     lowered: &[String],
 ) -> Option<String> {
-    let offset = DIRECT_CALL.with(|s| s.get());
-    if offset == 0
-        || ctx.wpfacts_off
-        || ctx.wpfacts.interp_guard
+    let offset = DIRECT_CALL.with(|s| s.get())?;
+    if ctx.wpfacts_off
         || ctx.wpfacts.typed_calls.get(&offset) != Some(&fid)
     {
         return None;
@@ -885,12 +886,8 @@ pub(crate) fn try_lower_typed_method_call(
     else {
         return Ok(None);
     };
-    let offset = if *byte_offset != 0 {
-        *byte_offset
-    } else {
-        DIRECT_CALL.with(|s| s.get())
-    };
-    if offset == 0 || ctx.wpfacts_off || ctx.wpfacts.interp_guard {
+    let offset = *byte_offset;
+    if ctx.wpfacts_off {
         return Ok(None);
     }
     let Some(&mid) = ctx.wpfacts.typed_calls.get(&offset) else {
@@ -1058,7 +1055,7 @@ fn emit_entry(
     params.extend(f.params.iter().map(|p| (DOUBLE, format!("%arg{}", p.id))));
     let sig_name = super::spec_entry_name(public_name, plan);
     let check = crate::verify_facts::enabled();
-    // DESIGN-p4l4 VR-3b (`record_sig`): the lanes of a record slot have the
+    // VR-3b (`record_sig`): the lanes of a record slot have the
     // slot's own site, and the entry of a record-returning function is one
     // false proof.
     let record = plan.record.as_ref();

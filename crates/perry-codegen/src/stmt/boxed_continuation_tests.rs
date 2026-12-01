@@ -5,6 +5,7 @@ use perry_hir::{Expr, Function, Module, Param, Stmt};
 fn branch(initialized: bool) -> Vec<Stmt> {
     vec![
         Stmt::Let {
+            byte_offset: 0,
             id: 101,
             name: "callback".into(),
             ty: Type::Any,
@@ -12,11 +13,14 @@ fn branch(initialized: bool) -> Vec<Stmt> {
             init: initialized.then_some(Expr::Integer(40)),
         },
         Stmt::Let {
+            byte_offset: 0,
             id: 102,
             name: "writer".into(),
             ty: Type::Any,
             mutable: false,
             init: Some(Expr::Closure {
+                type_params: Vec::new(),
+                byte_offset: 0,
                 func_id: 2,
                 params: Vec::new(),
                 return_type: Type::Any,
@@ -25,6 +29,7 @@ fn branch(initialized: bool) -> Vec<Stmt> {
                 mutable_captures: vec![101],
                 captures_this: false,
                 captures_new_target: false,
+                construct_only: false,
                 enclosing_class: None,
                 is_arrow: true,
                 is_async: false,
@@ -32,7 +37,7 @@ fn branch(initialized: bool) -> Vec<Stmt> {
                 is_strict: true,
             }),
         },
-        Stmt::Return(Some(Expr::LocalGet(101))),
+        Stmt::Return(Some(Expr::LocalGet(101)), 0),
     ]
 }
 
@@ -40,10 +45,12 @@ fn assert_each_continuation_allocates(initialized: bool) {
     let _shadow = crate::codegen::helpers::NativeRootsPin::shadow();
     let mut module = Module::new("boxed_continuation.ts");
     module.functions.push(Function {
+        byte_offset: 0,
         id: 1,
         name: "resume".into(),
         type_params: Vec::new(),
         params: vec![Param {
+            byte_offset: 0,
             id: 100,
             name: "state".into(),
             ty: Type::Any,
@@ -66,6 +73,7 @@ fn assert_each_continuation_allocates(initialized: bool) {
         decorators: Vec::new(),
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
     });
     let ir = String::from_utf8(
         crate::compile_module(&module, super::prealloc_module_global_tests::ir_opts()).unwrap(),

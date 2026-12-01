@@ -1,4 +1,4 @@
-//! VR-1 (DESIGN-p4l4 §2): the value-record verdicts, one rule at a time,
+//! VR-1: the value-record verdicts, one rule at a time,
 //! each with its negative control. Most sources birth their record in the
 //! body that uses it; the record signature slots (VR-3b) have their own
 //! tests.
@@ -357,8 +357,10 @@ fn a_retaining_helper_rejects() {
     );
 }
 
+/// Owner rule 2026-11-29: interpreted code withholds no fact, so a value
+/// record is no longer refused because it may run (was `R0Interp`).
 #[test]
-fn interpreted_code_admits_nothing() {
+fn interpreted_code_refuses_no_record() {
     let cfg = FactsConfig {
         value_records: true,
         dynamic_code: Some("eval".into()),
@@ -366,10 +368,7 @@ fn interpreted_code_admits_nothing() {
     };
     let src = format!("{U}const g: any = globalThis;\nconsole.log(u.a, g[\"ev\" + \"al\"](\"1\"), eval(\"2\"));\n");
     let v = verdict(&src, &["a", "b"], cfg);
-    assert!(
-        matches!(v, Err(ref e) if e.starts_with("R0Interp(") || e.starts_with("R5")),
-        "{v:?}"
-    );
+    assert!(v.is_ok(), "{v:?}");
 }
 
 #[test]
@@ -566,4 +565,22 @@ fn the_array_join_sabotage_types_a_mixed_binding() {
     // `undos` and `len`'s parameter.
     assert_eq!(exported(Some("vrarrjoin")), (2, false));
     assert_eq!(exported(None), (0, true));
+}
+
+#[test]
+fn a_record_array_in_a_function_body_is_admitted() {
+    // The reads after `const xs = []` and `const x = ...` see the
+    // assignment's version node (`Gen::narrow_assigned`): reads of the
+    // same name, typed by the binding as at top level.
+    for body in [
+        "let s = 0;\nfor (const x of xs) s += x.a;\nconsole.log(s);",
+        "const x = xs[0];\nconsole.log(x === undefined ? 0 : x.a);",
+    ] {
+        let src = format!("function main() {{ {U}{XS}{body} }}\nmain();\n");
+        assert_eq!(
+            verdict(&src, &["a", "b"], on()).as_deref(),
+            Ok("a:f64,b:imm"),
+            "{src}"
+        );
+    }
 }

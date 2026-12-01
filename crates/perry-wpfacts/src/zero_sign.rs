@@ -1,4 +1,4 @@
-//! −0 tolerance (representation RFC §10.3 as amended, PR D; owner decision
+//! −0 tolerance (`internals/representation.md` §3, PR D; owner decision
 //! 2026-11-10).
 //!
 //! A Number node may be I32 when every value it holds is an integer in the
@@ -125,10 +125,16 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         | Cons::Fulfil { dst }
         | Cons::Falsy { dst }
         | Cons::NotBuffer { dst, .. }
+        | Cons::NotObjectProto { dst }
+        | Cons::NotError { dst, .. }
         | Cons::NotRegExp { dst }
         | Cons::ProtoObjects { dst }
         | Cons::NotNull { dst }
  | Cons::RecordEntry { dst }
+ | Cons::ArrayRecordEntry { dst }
+ | Cons::SpreadOther { dst }
+ | Cons::SpreadPosSrc { dst }
+ | Cons::SpreadForeign { dst, .. }
         | Cons::TypeIs { dst, .. }
         | Cons::Objects { dst }
         | Cons::NotUndefined { dst } => Use::To(dst),
@@ -156,20 +162,27 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         | Cons::StoreKeyed { .. }
         | Cons::StoreIndexed { .. }
         | Cons::DefineKeyed { .. }
+        | Cons::DeleteKeyed { .. }
         | Cons::ElemUndef { .. }
         | Cons::LenIndex { .. }
         | Cons::LenPermuted { .. }
         | Cons::ArrayLenArg { .. }
         | Cons::CaseMap { .. }
         | Cons::ConsoleFormat { .. }
-        | Cons::Raise { .. }
+        | Cons::Raise { .. } | Cons::HandRaise { .. }
         | Cons::Identity { .. }
+        | Cons::Detached
         | Cons::HasProp { .. }
         | Cons::OwnProp { .. }
+        | Cons::DeleteIdx { .. }
+        | Cons::Meta { .. }
         | Cons::Hard { .. }
+        | Cons::DeleteEnum { .. }
         | Cons::TopIfTop { .. }
         | Cons::OwnTest { .. }
-        | Cons::OwnGate { .. } => Use::Absorb,
+        | Cons::OwnGate { .. }
+        // JSON-RT: `-0` serializes as `0` (25.5.2.2 step 9, Number::toString).
+        | Cons::JsonCopy { .. } => Use::Absorb,
         // Constraints of objects: a store's value reaches its slot by an
         // edge (`Store`, `BirthField`, spreads, iteration, `Array.from`);
         // calling, constructing or defining on a Number throws or does
@@ -194,6 +207,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         | Cons::NewNamed { .. }
         | Cons::CallArgs { .. }
         | Cons::BuiltinCallee
+        | Cons::ProxyCallee { .. }
         | Cons::ThisTo { .. }
         | Cons::DeleteKey { .. }
         | Cons::DefineKey { .. }
@@ -208,6 +222,11 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         | Cons::AnyAccessors { .. }
         | Cons::UnnamedSet { .. }
         | Cons::StoreTopProto { .. }
+        | Cons::ChainSet { .. }
+        | Cons::ChainRecv { .. }
+        | Cons::FwdLoad { .. }
+        | Cons::FwdStore { .. }
+        | Cons::DefineOwn { .. }
         | Cons::SuperCtor { .. }
         | Cons::SuperCtorParent { .. }
         | Cons::Accessor { .. }
@@ -235,8 +254,10 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         | Cons::ForInKeys { .. }
         | Cons::EnumKeyStore { .. }
         | Cons::EnumKeyAny { .. }
+        | Cons::DeleteEnumWhen { .. }
         // A key list reads no Number (rule EK).
         | Cons::OwnKeys { .. }
+        | Cons::OwnNames { .. }
         | Cons::CjsPublish { .. } => Use::Absorb,
         // A property read or a method call on a Number runs its prototype's
         // code with the Number as `this` (`(-0).toLocaleString()` is "-0");
@@ -245,6 +266,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         Cons::Load { .. }
         | Cons::ProtoKey { .. }
         | Cons::OwnValues { .. }
+        | Cons::MapEntryAt { .. }
         | Cons::OwnDescValues { .. }
         | Cons::Chain { .. }
         | Cons::EnumChain { .. }
@@ -267,6 +289,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         | Cons::BoundCall { .. }
         | Cons::Miss { .. }
         | Cons::TopSink { .. }
+        | Cons::InterpRuns { .. }
         | Cons::RuntimeStore { .. }
         | Cons::HandOver { .. }
         | Cons::StoreOut { .. }
@@ -275,7 +298,8 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         | Cons::ContractThis { .. }
         | Cons::OverrideThis { .. }
         | Cons::TopIfAny { .. }
-        | Cons::RequireSpec { .. } => Use::Observe,
+        | Cons::RequireSpec { .. }
+        | Cons::ImportSpec { .. } => Use::Observe,
     }
 }
 

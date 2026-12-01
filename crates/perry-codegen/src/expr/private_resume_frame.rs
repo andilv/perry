@@ -73,6 +73,7 @@ fn birth(ctx: &mut FnCtx<'_>, link: &Expr) -> Result<String> {
         captures,
         captures_this: false,
         captures_new_target: false,
+        construct_only: false,
         mutable_captures,
         ..
     } = obj.as_ref()
@@ -189,6 +190,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, method: &str, args: &[Expr]) -> Result<
         return crate::rooting::with_rooted_group(ctx, 1, |ctx, group| {
             let incoming = group.lower(ctx, &args[3], true)?;
             let close = Expr::NativeMethodCall {
+                byte_offset: 0, /*HPOS*/
                 module: "__perry_runtime".into(),
                 class_name: None,
                 object: None,
@@ -198,6 +200,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, method: &str, args: &[Expr]) -> Result<
             crate::stmt::lower_stmt(
                 ctx,
                 &perry_hir::Stmt::Try {
+                    byte_offset: 0, /*HPOS*/
                     body: vec![perry_hir::Stmt::Expr(close)],
                     catch: Some(perry_hir::CatchClause {
                         param: None,
@@ -397,6 +400,7 @@ fn async_birth(ctx: &mut FnCtx<'_>, closure: &Expr) -> Result<String> {
         mutable_captures,
         captures_this: false,
         captures_new_target: false,
+        construct_only: false,
         enclosing_class: None,
         ..
     } = closure

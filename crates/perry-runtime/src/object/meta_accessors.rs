@@ -10,8 +10,6 @@ use super::*;
 /// or it is `RuntimeBornOnly`, which debug builds check at the funnel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetaReason {
-    /// An `arguments` object's birth word and exotic state.
-    Arguments,
     Spill,
     SpillReserve,
     Overflow,
@@ -105,7 +103,6 @@ impl MetaReason {
             MetaReason::ArrayIteratorBrand => RuntimeBornOnly,
             MetaReason::ClosureProps => RuntimeBornOnly,
             MetaReason::CellExpando => RuntimeBornOnly,
-            MetaReason::Arguments => RuntimeBornOnly,
         }
     }
 }
@@ -264,7 +261,7 @@ pub(crate) unsafe fn gc_object_meta_slot(user_ptr: usize) -> Option<*mut u64> {
 #[cold]
 #[optimize(size)]
 #[inline(never)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) unsafe fn a1_internal_error(obj: *const ObjectHeader, reason: MetaReason) -> ! {
     let family = layout_desc::family_desc_of(obj).map_or(0, |desc| desc.family);
     eprintln!(

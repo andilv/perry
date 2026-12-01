@@ -103,6 +103,9 @@ pub(crate) struct Narrow {
     /// The test implies `local < a.length` for this local `a`
     /// (`gen/in_bounds.rs`).
     below_length: Option<u32>,
+    /// The test implies `local < b` for this local `b` (rule CU,
+    /// `Gen::code_unit_read`).
+    below_local: Option<u32>,
     /// Pushed by an assignment (`Gen::narrow_assigned`), not by a test:
     /// it implies no interval or presence of the local.
     assigned: bool,
@@ -121,6 +124,18 @@ impl Narrow {
 
     pub(crate) fn below_length_of(&self) -> Option<u32> {
         self.below_length
+    }
+
+    pub(crate) fn below_local_of(&self) -> Option<u32> {
+        self.below_local
+    }
+}
+
+/// The local `b` of a clip `< b`.
+fn below_local(kind: u8, bound: &Bound) -> Option<u32> {
+    match bound {
+        Bound::Local(b) if kind == crate::model::range::CLIP_LT => Some(*b),
+        _ => None,
     }
 }
 
@@ -219,8 +234,10 @@ impl<'a> Gen<'a> {
         // One clip per comparison, chained: the reads see their meet.
         let mut start = i;
         let mut below = None;
+        let mut below_l = None;
         for (kind, bound) in clips {
             below = below.or(below_length(kind, &bound));
+            below_l = below_l.or(below_local(kind, &bound));
             let b = self.bound_node(mi, bound);
             let dst = self.tmp("narrow");
             self.zs_carrier(dst);
@@ -243,17 +260,19 @@ impl<'a> Gen<'a> {
             jumps: self.jumps,
             tries: self.tries,
             below_length: below,
+            below_local: below_l,
             assigned: false,
         });
         true
     }
 
-    /// Walking the update (`true`) or the body (`false`) of the innermost
-    /// narrowing.
-    pub(crate) fn narrow_in_update(&mut self, on: bool) {
-        if let Some(n) = self.narrow.last_mut() {
-            n.in_update = on;
-            n.written = on;
+    /// Walking the update (`true`) or the body (`false`) of the `n`
+    /// innermost narrowings (the ones a `for` loop pushed).
+    pub(crate) fn narrow_in_update(&mut self, n: usize, on: bool) {
+        let len = self.narrow.len();
+        for x in &mut self.narrow[len - n..] {
+            x.in_update = on;
+            x.written = on;
         }
     }
 
@@ -272,42 +291,77 @@ impl<'a> Gen<'a> {
     }
 
     /// The node a read of local `id` sees under a narrowing, if any.
-    pub(crate) fn narrowed_read(&self, mi: u32, id: u32) -> Option<NodeId> {
-        let f = self.m.cur_fn;
-        self.narrow
+    ///
+    /// An outlined for-in body (`Gen::for_in_body`) runs in place, between
+    /// the enclosing loops' tests and their updates: its read of the
+    /// enclosing function's local sees that function's narrowings, as its
+    /// write reaches them (`narrowed_write`, `write_fns`), as a capture of
+    /// the narrowed node.
+    pub(crate) fn narrowed_read(&mut self, mi: u32, id: u32) -> Option<NodeId> {
+        let cur = self.m.cur_fn;
+        let fs = self.write_fns(cur);
+        let n = self
+            .narrow
             .iter()
             .rev()
-            .find(|n| n.mi == mi && n.id == id && n.f == f)
-            .map(|n| if n.written { n.end } else { n.start })
+            .find(|n| n.mi == mi && n.id == id && fs.contains(&n.f))
+            .map(|n| if n.written { n.end } else { n.start })?;
+        if cur != NO_FN && self.m.node_fn[n as usize] != cur {
+            self.m.captures.insert((n, cur));
+        }
+        Some(n)
     }
 
     /// A write of `vn` into local `id`: it reaches every narrowing's end
     /// node, and later reads see the end.
+    ///
+    /// An outlined for-in body (`Gen::for_in_body`) is its own function but
+    /// runs the enclosing function's statements: its write of the enclosing
+    /// function's local reaches that function's narrowings and collectors
+    /// too, as a capture of their nodes (the body's runs copy them per run
+    /// of the enclosing function, as they do the local's node).
     pub(crate) fn narrowed_write(&mut self, mi: u32, id: u32, vn: NodeId) {
-        let f = self.m.cur_fn;
+        let cur = self.m.cur_fn;
+        let fs = self.write_fns(cur);
         let ends: Vec<NodeId> = self
             .narrow
             .iter_mut()
-            .filter(|n| n.mi == mi && n.id == id && n.f == f && !n.in_update)
+            .filter(|n| n.mi == mi && n.id == id && fs.contains(&n.f) && !n.in_update)
             .map(|n| {
                 n.written = true;
                 n.end
             })
             .collect();
-        for e in ends {
-            self.m.edge(vn, e);
-        }
         // Rule DA: the write reaches the collector of every `if`/`switch`
         // being walked that writes the local on each normal completion.
         let cs: Vec<NodeId> = self
             .def_collect
             .iter()
-            .filter(|c| c.0 == mi && c.1 == id && c.2 == f)
+            .filter(|c| c.0 == mi && c.1 == id && fs.contains(&c.2))
             .map(|c| c.3)
             .collect();
-        for c in cs {
-            self.m.edge(vn, c);
+        for e in ends.into_iter().chain(cs) {
+            if self.m.node_fn[e as usize] != cur {
+                self.m.captures.insert((e, cur));
+            }
+            self.m.edge(vn, e);
         }
+    }
+
+    /// The functions whose locals a write in `f` writes: `f`, and while `f`
+    /// is an outlined for-in body being walked, the function enclosing it.
+    fn write_fns(&self, mut f: crate::model::FnIdx) -> Vec<crate::model::FnIdx> {
+        let mut fs = vec![f];
+        while f != NO_FN
+            && self
+                .for_in_key
+                .iter()
+                .any(|&(_, _, k)| self.m.node_fn[k as usize] == f)
+        {
+            f = self.m.funcs[f as usize].parent;
+            fs.push(f);
+        }
+        fs
     }
 
     /// Before walking a branch of an `if`: each narrowing's `written`.
@@ -534,9 +588,44 @@ impl<'a> Gen<'a> {
         body: &[Stmt],
         captures: &[u32],
     ) -> Scope {
+        self.narrow_enter(mi, f, params, body, captures, None)
+    }
+
+    /// A module's top-level body (`init_fn`): its locals are the top-level
+    /// `let`s, which the module's functions and class members name too, so
+    /// a local one of them writes is not the body's own.
+    pub(crate) fn narrow_enter_top(&mut self, mi: u32, f: FnIdx) -> Scope {
+        let m = self.modules[mi as usize].1;
+        let mut outside = crate::pts::FxHashSet::default();
+        let mut note = |e: &Expr| {
+            if let Expr::LocalSet(l, _) | Expr::Update { id: l, .. } = e {
+                outside.insert(*l);
+            }
+        };
+        for func in &m.functions {
+            perry_hir::tdz_check::for_each_function_expr(func, &mut note);
+        }
+        for c in &m.classes {
+            perry_hir::tdz_check::for_each_class_expr(c, &mut note);
+        }
+        self.narrow_enter(mi, f, &[], &m.init, &[], Some(&outside))
+    }
+
+    fn narrow_enter(
+        &mut self,
+        mi: u32,
+        f: FnIdx,
+        params: &[perry_hir::Param],
+        body: &[Stmt],
+        captures: &[u32],
+        outside: Option<&crate::pts::FxHashSet<u32>>,
+    ) -> Scope {
         let mut own = Vec::new();
         let scope = (self.int_ranges || self.guard_presence).then(|| {
             let mut ls = scope_locals(params, body);
+            if let Some(outside) = outside {
+                ls.retain(|id| !outside.contains(id));
+            }
             // `this` of a body with its own binding (not an arrow's, which
             // is its enclosing body's).
             // PERRY_WPF_NO_THIS_HOST: diagnostic switch (default off) that
@@ -579,7 +668,7 @@ pub(crate) fn always_exits(ss: &[Stmt]) -> bool {
     matches!(
         ss.last(),
         Some(
-            Stmt::Return(_)
+            Stmt::Return(_, _)
                 | Stmt::Throw(_)
                 | Stmt::Break
                 | Stmt::Continue
@@ -646,7 +735,7 @@ pub(crate) fn may_complete(ss: &[Stmt]) -> bool {
             body,
             ..
         } => !breaks_out(body),
-        Stmt::Return(_) | Stmt::Throw(_) => true,
+        Stmt::Return(_, _) | Stmt::Throw(_) => true,
         Stmt::If {
             then_branch,
             else_branch: Some(else_branch),
@@ -785,6 +874,49 @@ pub(crate) enum Presence {
     /// the bare global name (`Cons::NotBuffer`): no built-in buffer object
     /// of that kind, while the global holds the intrinsic constructor.
     NotBuffer(bool),
+    /// Rule T7: `local !== Object.prototype` true, the bare global name
+    /// (`Cons::NotObjectProto`): not `%Object.prototype%`, while the global
+    /// holds the intrinsic constructor.
+    NotObjectProto,
+    /// Rule NOT-ERROR: `local instanceof Error` failed, the bare global
+    /// name (`Cons::NotError`): no value whose prototype chain surely
+    /// reaches `%Error.prototype%`, while the global holds the intrinsic
+    /// constructor.
+    NotError,
+    /// Rule RP2: `arrayRecordNeedsIterator(local)` true (`Cons::RecordEntry`):
+    /// no Array the runtime takes the array arm for.
+    RecordProtocol,
+    /// Rule RP2-false: `arrayRecordNeedsIterator(local)` false
+    /// (`Cons::ArrayRecordEntry`): only a value the runtime may take the
+    /// array arm for.
+    ArrayRecord,
+}
+
+/// What `arrayRecordNeedsIterator(t)` decided `needs` tells of `t`: rule
+/// RP2 (true) or RP2-false (false).
+fn record_presence(needs: bool) -> Presence {
+    match needs {
+        true => Presence::RecordProtocol,
+        false => Presence::ArrayRecord,
+    }
+}
+
+/// The source local of `arrayRecordNeedsIterator(t)`: the test of a guarded
+/// for-of (`perry-hir` `lower/for_of_guard.rs` `source_for_of`), whose
+/// IteratorRecord arm runs only when it is true.
+fn needs_iterator_of(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::NativeMethodCall {
+            module,
+            method,
+            object: None,
+            args,
+            ..
+        } if module == "__perry_runtime" && method == "arrayRecordNeedsIterator" && args.len() == 1 => {
+            args.first()
+        }
+        _ => None,
+    }
 }
 
 /// What condition `c` implies when it is `positive`ly true (false): a clip
@@ -809,6 +941,7 @@ fn implied<'p>(
             op: LogicalOp::And,
             left,
             right,
+            ..
         } if positive => {
             let mut l = Vec::new();
             implied(left, true, subst, pred, depth, &mut l);
@@ -819,6 +952,7 @@ fn implied<'p>(
             op: LogicalOp::Or,
             left,
             right,
+            ..
         } if !positive => {
             let mut l = Vec::new();
             implied(left, false, subst, pred, depth, &mut l);
@@ -831,7 +965,7 @@ fn implied<'p>(
         } => implied(operand, !positive, subst, pred, depth, out),
         // A predicate's result is its body's: what the body implies of its
         // parameters, it implies of the arguments that are locals.
-        Expr::Call { callee, args, .. } if depth < 2 => {
+        Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } if depth < 2 => {
             let Expr::FuncRef(fid) = callee.as_ref() else {
                 return;
             };
@@ -852,6 +986,31 @@ fn implied<'p>(
             implied(body, positive, &inner, pred, depth + 1, &mut found);
             // Only a fact of a parameter that the call binds to a local.
             out.extend(found);
+        }
+        // Rule RP2: `arrayRecordNeedsIterator(t)` decided true, bare or
+        // compared with a Boolean constant (ECMA-262 7.2.16: only `b` is
+        // `b`): what runs there never sees `t` an Array the runtime takes
+        // the array arm for. Rule RP2-false: decided false, what runs there
+        // sees `t` only as a value the runtime answers false for, an Array
+        // object (`js_array_record_needs_iterator`).
+        Expr::Compare {
+            op: op @ (CompareOp::Eq | CompareOp::Ne),
+            left,
+            right,
+            ..
+        } if needs_iterator_of(left).is_some() && matches!(right.as_ref(), Expr::Bool(_)) => {
+            let Expr::Bool(b) = right.as_ref() else {
+                return;
+            };
+            let needs = *b == ((*op == CompareOp::Eq) == positive);
+            if let Some(id) = needs_iterator_of(left).and_then(|t| host_of(t, subst, depth)) {
+                out.push(Implied::Present(id, record_presence(needs)));
+            }
+        }
+        Expr::NativeMethodCall { .. } if needs_iterator_of(c).is_some() => {
+            if let Some(id) = needs_iterator_of(c).and_then(|t| host_of(t, subst, depth)) {
+                out.push(Implied::Present(id, record_presence(positive)));
+            }
         }
         // Rule G2: a truthy `local.key` (module docs, "Guards"); rule
         // G2-false: a falsy one, through the same forms negated.
@@ -875,6 +1034,7 @@ fn implied<'p>(
             op: op @ (CompareOp::Eq | CompareOp::Ne),
             left,
             right,
+            ..
         } if matches!(
             (left.as_ref(), right.as_ref()),
             (Expr::Bool(_), Expr::PropertyGet { .. }) | (Expr::PropertyGet { .. }, Expr::Bool(_))
@@ -921,18 +1081,62 @@ fn implied<'p>(
             ty_expr: Some(rhs),
             ..
         } if !positive => {
-            let shared = match rhs.as_ref() {
+            // Rule NOT-ERROR: `Error` the same way; the runtime answers a
+            // native Error by its brand and any other object by its chain
+            // (`Cons::NotError`).
+            let presence = match rhs.as_ref() {
                 Expr::PropertyGet {
                     object, property, ..
                 } if matches!(object.as_ref(), Expr::GlobalGet(0)) => match property.as_str() {
-                    "ArrayBuffer" => Some(false),
-                    "SharedArrayBuffer" => Some(true),
+                    "ArrayBuffer" => Some(Presence::NotBuffer(false)),
+                    "SharedArrayBuffer" => Some(Presence::NotBuffer(true)),
+                    "Error" => Some(Presence::NotError),
                     _ => None,
                 },
                 _ => None,
             };
-            if let (Some(shared), Some(Bound::Local(id))) = (shared, bound_of(expr, subst)) {
-                out.push(Implied::Present(id, Presence::NotBuffer(shared)));
+            if let (Some(presence), Some(Bound::Local(id))) = (presence, bound_of(expr, subst)) {
+                out.push(Implied::Present(id, presence));
+            }
+        }
+        // Rule T7: `local !== Object.prototype` true (`===` false; `!=`
+        // true, `==` false), the right-hand side the `prototype` read of the
+        // bare global `Object`: the local is not `%Object.prototype%`. The
+        // intrinsic constructor's `prototype` is non-writable and
+        // non-configurable (ECMA-262 20.1.2.21); an object equals an object
+        // only when it is that object (7.2.15 step 1, 7.2.16 step 2). The
+        // global's other values let every value through
+        // (`guard::NOT_OBJECT_CTOR`).
+        Expr::Compare { op, left, right, .. } if object_prototype(left) || object_prototype(right) => {
+            let x = if object_prototype(right) { left } else { right };
+            let holds = matches!(
+                (op, positive),
+                (CompareOp::Ne | CompareOp::LooseNe, true)
+                    | (CompareOp::Eq | CompareOp::LooseEq, false)
+            );
+            if let (true, Some(Bound::Local(id))) = (holds, bound_of(x, subst)) {
+                out.push(Implied::Present(id, Presence::NotObjectProto));
+            }
+        }
+        // Rule T7: `local !== Object.prototype` true (`===` false; `!=`
+        // true, `==` false), the right-hand side the `prototype` read of the
+        // bare global `Object`: the local is not `%Object.prototype%`. The
+        // intrinsic constructor's `prototype` is non-writable and
+        // non-configurable (ECMA-262 20.1.2.21); an object equals an object
+        // only when it is that object (7.2.15 step 1, 7.2.16 step 2). The
+        // global's other values let every value through
+        // (`guard::NOT_OBJECT_CTOR`).
+        Expr::Compare {
+            op, left, right, ..
+        } if object_prototype(left) || object_prototype(right) => {
+            let x = if object_prototype(right) { left } else { right };
+            let holds = matches!(
+                (op, positive),
+                (CompareOp::Ne | CompareOp::LooseNe, true)
+                    | (CompareOp::Eq | CompareOp::LooseEq, false)
+            );
+            if let (true, Some(Bound::Local(id))) = (holds, bound_of(x, subst)) {
+                out.push(Implied::Present(id, Presence::NotObjectProto));
             }
         }
         // A truthy local is neither `null` nor `undefined`.
@@ -947,6 +1151,7 @@ fn implied<'p>(
             op: op @ (CompareOp::Eq | CompareOp::Ne),
             left,
             right,
+            ..
         } if (matches!(op, CompareOp::Eq) == positive)
             && match (left.as_ref(), right.as_ref()) {
                 (Expr::PropertyGet { .. }, l) | (l, Expr::PropertyGet { .. }) => {
@@ -998,6 +1203,7 @@ fn implied<'p>(
             op: op @ (CompareOp::Eq | CompareOp::Ne),
             left,
             right,
+            ..
         } if typeof_unbound_global(left, right).is_some() => {
             use crate::model::guard;
             let Some(name) = typeof_unbound_global(left, right) else {
@@ -1018,6 +1224,7 @@ fn implied<'p>(
             op: op @ (CompareOp::Eq | CompareOp::Ne),
             left,
             right,
+            ..
         } if (matches!(op, CompareOp::Eq) == positive)
             && typeof_member_test(left, right).is_some() =>
         {
@@ -1041,6 +1248,7 @@ fn implied<'p>(
             op: op @ (CompareOp::Eq | CompareOp::Ne),
             left,
             right,
+            ..
         } if (matches!(op, CompareOp::Eq) == positive)
             && typeof_local_mask(left, right).is_some() =>
         {
@@ -1065,6 +1273,7 @@ fn implied<'p>(
             op: op @ (CompareOp::Eq | CompareOp::Ne | CompareOp::LooseEq | CompareOp::LooseNe),
             left,
             right,
+            ..
         } if (matches!(op, CompareOp::Ne | CompareOp::LooseNe) == positive)
             && matches!(
                 (left.as_ref(), right.as_ref()),
@@ -1105,9 +1314,10 @@ fn implied<'p>(
         // `undefined`. Rule T1: `local === null` false, `!==` true: not
         // `null` (7.2.16: only `null` is strictly equal to `null`;
         // `undefined` passes). `!= null` excludes both (7.2.15 steps 2-3).
-        Expr::Compare { op, left, right }
-            if matches!(left.as_ref(), Expr::Undefined | Expr::Null)
-                || matches!(right.as_ref(), Expr::Undefined | Expr::Null) =>
+        Expr::Compare {
+            op, left, right, ..
+        } if matches!(left.as_ref(), Expr::Undefined | Expr::Null)
+            || matches!(right.as_ref(), Expr::Undefined | Expr::Null) =>
         {
             let (x, nil) = match (left.as_ref(), right.as_ref()) {
                 (n @ (Expr::Undefined | Expr::Null), x) => (x, n),
@@ -1129,7 +1339,9 @@ fn implied<'p>(
                 out.push(Implied::Present(id, p));
             }
         }
-        Expr::Compare { op, left, right } => {
+        Expr::Compare {
+            op, left, right, ..
+        } => {
             // The clip of `local OP bound`, `OP` read for a true comparison.
             let k = |op: &CompareOp, positive: bool| -> Option<u8> {
                 Some(match (op, positive) {
@@ -1187,6 +1399,21 @@ pub(crate) const GLOBAL_LOCAL: u32 = u32::MAX - 2;
 /// `this` is a narrowing host of rule G1 only (`this.f === b`), not of
 /// rule G2 (`if (this.f)`); `PERRY_WPF_THIS_HOST=all` makes it a host of
 /// both.
+/// Rule T7: `Object.prototype`, `Object` the bare global name (HIR:
+/// `PropertyGet { PropertyGet { GlobalGet(0), "Object" }, "prototype" }`).
+fn object_prototype(e: &Expr) -> bool {
+    match e {
+        Expr::PropertyGet {
+            object, property, ..
+        } if property == "prototype" => matches!(
+            object.as_ref(),
+            Expr::PropertyGet { object, property, .. }
+                if property == "Object" && matches!(object.as_ref(), Expr::GlobalGet(0))
+        ),
+        _ => false,
+    }
+}
+
 fn this_host_bool() -> bool {
     !std::env::var("PERRY_WPF_THIS_HOST").is_ok_and(|v| v == "all")
 }
@@ -1218,7 +1445,8 @@ fn typeof_unbound_global<'e>(a: &'e Expr, b: &'e Expr) -> Option<&'e String> {
     if s != "undefined" {
         return None;
     }
-    let Expr::Call { callee, args, .. } = o.as_ref() else {
+    let (Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. }) = o.as_ref()
+    else {
         return None;
     };
     let Expr::ExternFuncRef { name, .. } = callee.as_ref() else {
@@ -1300,7 +1528,7 @@ fn case_leaves(c: &perry_hir::SwitchCase) -> bool {
                 | Stmt::Continue
                 | Stmt::LabeledBreak(_)
                 | Stmt::LabeledContinue(_)
-                | Stmt::Return(_)
+                | Stmt::Return(_, _)
                 | Stmt::Throw(_)
         )
     )
@@ -1342,7 +1570,9 @@ fn bound_of(e: &Expr, subst: &dyn Fn(u32) -> Option<Bound>) -> Option<Bound> {
             },
             _ => None,
         },
-        Expr::Binary { op, left, right } => {
+        Expr::Binary {
+            op, left, right, ..
+        } => {
             let op = match op {
                 BinaryOp::Add => RangeOp::Add,
                 BinaryOp::Sub => RangeOp::Sub,
@@ -1380,7 +1610,7 @@ pub(crate) fn predicate_of(f: &perry_hir::Function) -> Option<Predicate<'_>> {
     match f.body.as_slice() {
         // A write in the expression would make a later read of a parameter
         // no longer the argument.
-        [Stmt::Return(Some(e))]
+        [Stmt::Return(Some(e), _)]
             if !expr_has(e, &mut |x| {
                 matches!(
                     x,
@@ -1437,6 +1667,18 @@ impl<'a> Gen<'a> {
     /// (false) for the code walked next (module docs, "Guards"); how many
     /// narrowings to pop after it (`narrow_pop`).
     pub(crate) fn narrow_guard(&mut self, fx: &Fx, cond: &Expr, positive: bool) -> usize {
+        self.narrow_guard_skip(fx, cond, positive, None)
+    }
+
+    /// `narrow_guard` without the facts of local `skip` (a `for` counter
+    /// `narrow_for` narrows).
+    pub(crate) fn narrow_guard_skip(
+        &mut self,
+        fx: &Fx,
+        cond: &Expr,
+        positive: bool,
+        skip: Option<u32>,
+    ) -> usize {
         if !self.guard_ranges && !self.guard_presence {
             return 0;
         }
@@ -1467,6 +1709,7 @@ impl<'a> Gen<'a> {
         // only (a unit does not see the other units' stores into it).
         let unit_mode = self.m.unit_mode;
         facts.retain(|x| match x {
+            Implied::Clip(id, ..) | Implied::Present(id, _) if Some(*id) == skip => false,
             Implied::Clip(..) => self.guard_ranges && local_scope,
             Implied::Present(GLOBAL_LOCAL, _) => self.guard_presence && !unit_mode,
             Implied::Present(..) => self.guard_presence && local_scope,
@@ -1518,9 +1761,11 @@ impl<'a> Gen<'a> {
             let start = self.tmp("guard");
             self.zs_carrier(start);
             let mut below = None;
+            let mut below_l = None;
             match fact {
                 Implied::Clip(_, kind, bound) => {
                     below = below_length(kind, &bound);
+                    below_l = below_local(kind, &bound);
                     let is_char = matches!(bound, Bound::Char(_));
                     let b = self.bound_node(mi, bound);
                     let op = match is_char {
@@ -1540,6 +1785,12 @@ impl<'a> Gen<'a> {
                 }
                 Implied::Present(_, Presence::NotNull) => {
                     self.m.cons(src, Cons::NotNull { dst: start })
+                }
+                Implied::Present(_, Presence::RecordProtocol) => {
+                    self.m.cons(src, Cons::RecordEntry { dst: start })
+                }
+                Implied::Present(_, Presence::ArrayRecord) => {
+                    self.m.cons(src, Cons::ArrayRecordEntry { dst: start })
                 }
                 Implied::Present(_, Presence::TypeIs(mask)) => {
                     self.m.cons(src, Cons::TypeIs { mask, dst: start })
@@ -1565,6 +1816,48 @@ impl<'a> Gen<'a> {
                         ctor,
                         Cons::Guard {
                             test,
+                            from: src,
+                            dst: start,
+                        },
+                    );
+                }
+                Implied::Present(_, Presence::NotObjectProto) => {
+                    self.m.cons(src, Cons::NotObjectProto { dst: start });
+                    // The global's value (`globalThis.Object`, the read the
+                    // right-hand side makes): any value but the intrinsic
+                    // constructor lets every value through.
+                    let global = self.expr(fx, &Expr::GlobalGet(0));
+                    let ctor = self.tmp("object-ctor");
+                    let key = Key::Named(self.m.atom("Object"));
+                    self.m.cons(global, Cons::Load { key, dst: ctor });
+                    self.m.cons(
+                        ctor,
+                        Cons::Guard {
+                            test: crate::model::guard::NOT_OBJECT_CTOR,
+                            from: src,
+                            dst: start,
+                        },
+                    );
+                }
+                Implied::Present(_, Presence::NotError) => {
+                    // The global's value (`globalThis.Error`, the read the
+                    // right-hand side makes): any value but the intrinsic
+                    // constructor lets every value through. `hook`: what
+                    // `GetMethod(Error, @@hasInstance)` may find (13.10.2
+                    // step 2); a program-installed one lets every value
+                    // through as well (`Model::not_error_drops`).
+                    let global = self.expr(fx, &Expr::GlobalGet(0));
+                    let ctor = self.tmp("instanceof-ctor");
+                    let key = Key::Named(self.m.atom("Error"));
+                    self.m.cons(global, Cons::Load { key, dst: ctor });
+                    let hook = self.tmp("instanceof-hook");
+                    let hk = Key::Named(self.m.atom(crate::model::WK_HAS_INSTANCE));
+                    self.m.cons(ctor, Cons::Load { key: hk, dst: hook });
+                    self.m.cons(src, Cons::NotError { hook, dst: start });
+                    self.m.cons(
+                        ctor,
+                        Cons::Guard {
+                            test: crate::model::guard::NOT_ERROR_CTOR,
                             from: src,
                             dst: start,
                         },
@@ -1600,6 +1893,7 @@ impl<'a> Gen<'a> {
                 jumps: self.jumps,
                 tries: self.tries,
                 below_length: below,
+                below_local: below_l,
                 assigned: false,
             });
             pushed += 1;
@@ -1618,6 +1912,7 @@ impl<'a> Gen<'a> {
         disc: &Expr,
         cases: &[perry_hir::SwitchCase],
         i: usize,
+        byte_offset: u32,
     ) -> usize {
         if !matches!(disc, Expr::PropertyGet { .. }) {
             return 0;
@@ -1643,6 +1938,7 @@ impl<'a> Gen<'a> {
             return 0;
         };
         let cond = Expr::Compare {
+            byte_offset,
             op: CompareOp::Eq,
             left: Box::new(disc.clone()),
             right: Box::new(lit.clone()),
@@ -1665,18 +1961,39 @@ impl<'a> Gen<'a> {
     /// stays the join of all its writes for every other read. Whether it
     /// pushed one.
     pub(crate) fn narrow_assigned(&mut self, fx: &Fx, s: &Stmt) -> usize {
-        let Some((mi, id, vn, guard)) = self.last_local_set.take() else {
-            return 0;
-        };
-        let direct = match s {
-            Stmt::Expr(Expr::LocalSet(l, _)) => *l == id,
+        let target = match s {
+            Stmt::Expr(Expr::LocalSet(l, _)) => Some(*l),
             Stmt::Let {
                 id: l,
                 init: Some(_),
                 ..
-            } => *l == id,
-            _ => false,
+            } => Some(*l),
+            _ => None,
         };
+        self.narrow_assigned_to(fx, target)
+    }
+
+    /// After element `e` of a comma expression is walked (`Expr::Sequence`):
+    /// when `e` is a direct write `x = v` of a local `narrow_assigned`
+    /// admits, the later elements of the sequence read `v`'s node until the
+    /// next write of `x` on the way. The elements run in order and no jump
+    /// lands between two of them (ECMA-262 13.16.1: the comma operator
+    /// evaluates its left operand, then its right one), so they are a
+    /// statement list for this purpose. The caller pops what this pushed
+    /// when the sequence ends. Whether it pushed one.
+    pub(crate) fn narrow_assigned_expr(&mut self, fx: &Fx, e: &Expr) -> usize {
+        let target = match e {
+            Expr::LocalSet(l, _) => Some(*l),
+            _ => None,
+        };
+        self.narrow_assigned_to(fx, target)
+    }
+
+    fn narrow_assigned_to(&mut self, fx: &Fx, target: Option<u32>) -> usize {
+        let Some((mi, id, vn, guard)) = self.last_local_set.take() else {
+            return 0;
+        };
+        let direct = target == Some(id);
         if !direct
             || mi != fx.module
             || !self
@@ -1731,6 +2048,7 @@ impl<'a> Gen<'a> {
             jumps: self.jumps,
             tries: self.tries,
             below_length: None,
+            below_local: None,
             assigned: true,
         });
         1
@@ -1776,7 +2094,7 @@ fn da_list(ss: &[Stmt], x: u32, sw: bool) -> Da {
 fn da_stmt(s: &Stmt, x: u32, sw: bool) -> Da {
     match s {
         Stmt::Expr(Expr::LocalSet(l, _)) if *l == x => Da::Assigns,
-        Stmt::Return(_) | Stmt::Throw(_) | Stmt::Continue => Da::Exits,
+        Stmt::Return(_, _) | Stmt::Throw(_) | Stmt::Continue => Da::Exits,
         Stmt::Break if sw => Da::Escape,
         Stmt::Break => Da::Exits,
         Stmt::LabeledBreak(_) | Stmt::LabeledContinue(_) => Da::Escape,
@@ -1913,6 +2231,7 @@ impl<'a> Gen<'a> {
                 jumps: self.jumps,
                 tries: self.tries,
                 below_length: None,
+                below_local: None,
                 assigned: true,
             });
         }

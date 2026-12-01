@@ -31,7 +31,7 @@ use crate::object::ObjectHeader;
 use crate::string::js_string_from_bytes;
 use crate::value::JSValue;
 
-// Symbol retention: these `#[no_mangle]` entry points are emitted only by
+// Symbol retention: these `#[unsafe(no_mangle)]` entry points are emitted only by
 // codegen's `node:v8` dispatch — no Rust caller references them, so the
 // auto-optimize whole-program-LLVM build would dead-strip them without an
 // anchor (see node_stream_keepalive.rs). Pin each via a `#[used]` static.
@@ -77,7 +77,7 @@ static KEEP_V8_GC_PROFILER_REPORT: extern "C" fn() -> f64 = js_v8_gc_profiler_re
 static KEEP_V8_SERIALIZER_NEW: extern "C" fn(f64) -> f64 = js_v8_serializer_new;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
-static KEEP_V8_DESERIALIZER_NEW: extern "C" fn(f64) -> f64 = js_v8_deserializer_new;
+static KEEP_V8_DESERIALIZER_NEW: extern "C" fn(f64, f64) -> f64 = js_v8_deserializer_new;
 // #3679: lifecycle / diagnostic-control surface.
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
@@ -185,43 +185,47 @@ fn string_value(value: &str) -> f64 {
 fn snapshot_readable_stream(json: &str) -> f64 {
     // This producer can create a Readable without a node:stream import; arm
     // its constructor attachment before the static constructor bag is sealed.
-    extern "C" {
+    unsafe extern "C" {
         fn js_nm_install_stream();
     }
     unsafe { js_nm_install_stream() };
     let scope = crate::gc::RuntimeHandleScope::new();
     let chunk = scope.root_nanbox_f64(bytes_to_buffer(json.as_bytes()));
     let chunks = scope.root_raw_mut_ptr(crate::array::js_array_alloc(1));
-    chunks.set_raw_mut_ptr(crate::array::js_array_push_f64(
-        chunks.get_raw_mut_ptr(),
-        chunk.get_nanbox_f64(),
-    ));
+    let grown = chunks.with_mut_ptr(|c| crate::array::js_array_push_f64(c, chunk.get_nanbox_f64()));
+    chunks.set_raw_mut_ptr(grown);
     let opts = scope.root_raw_mut_ptr(crate::object::js_object_alloc(0, 1));
     let object_mode_key = b"objectMode";
     let object_mode = scope.root_raw_mut_ptr(js_string_from_bytes(
         object_mode_key.as_ptr(),
         object_mode_key.len() as u32,
     ));
-    crate::object::js_object_set_field_by_name(
-        opts.get_raw_mut_ptr(),
-        object_mode.get_raw_mut_ptr(),
-        f64::from_bits(JSValue::bool(false).bits()),
-    );
+    opts.with_mut_ptr(|opts| {
+        object_mode.with_mut_ptr(|key| {
+            crate::object::js_object_set_field_by_name(
+                opts,
+                key,
+                f64::from_bits(JSValue::bool(false).bits()),
+            )
+        })
+    });
+    let chunks = chunks.with_mut_ptr::<u8, _>(|p| JSValue::pointer(p as *mut u8).bits());
+    let opts = opts.with_mut_ptr::<u8, _>(|p| JSValue::pointer(p as *mut u8).bits());
     crate::node_stream::js_node_stream_readable_from_options(
-        f64::from_bits(JSValue::pointer(chunks.get_raw_mut_ptr::<u8>()).bits()),
-        f64::from_bits(JSValue::pointer(opts.get_raw_mut_ptr::<u8>()).bits()),
+        f64::from_bits(chunks),
+        f64::from_bits(opts),
     )
 }
 
 /// `v8.serialize(value)` → Node `Buffer` holding the structured-clone payload.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_serialize(value: f64) -> f64 {
     let bytes = crate::child_process::v8_serialize(value);
     crate::buffer::bytes::from_slice(crate::buffer::bytes::Brand::Buffer, &bytes)
 }
 
 /// `v8.deserialize(buffer)` → reconstructed JS value.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_deserialize(value: f64) -> f64 {
     let bytes = unsafe { input_bytes(value) };
     match bytes {
@@ -234,7 +238,7 @@ pub extern "C" fn js_v8_deserialize(value: f64) -> f64 {
 }
 
 /// `v8.getHeapStatistics()` — Node-shaped heap stats with numeric values.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_get_heap_statistics() -> f64 {
     let mut heap_used: u64 = 0;
     let mut heap_total: u64 = 0;
@@ -267,7 +271,7 @@ pub extern "C" fn js_v8_get_heap_statistics() -> f64 {
 }
 
 /// `v8.getHeapCodeStatistics()` — Node-shaped code stats (numeric values).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_get_heap_code_statistics() -> f64 {
     unsafe {
         build_object(&[
@@ -280,7 +284,7 @@ pub extern "C" fn js_v8_get_heap_code_statistics() -> f64 {
 }
 
 /// `v8.getHeapSpaceStatistics()` — array of space-stat objects.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_get_heap_space_statistics() -> f64 {
     let mut heap_used: u64 = 0;
     let mut heap_total: u64 = 0;
@@ -330,7 +334,7 @@ pub extern "C" fn js_v8_get_heap_space_statistics() -> f64 {
 }
 
 /// `v8.cachedDataVersionTag()` — a stable numeric tag for this build.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_cached_data_version_tag() -> f64 {
     // Node returns a uint32 derived from V8/flags; we return a stable
     // build-specific tag. The contract only requires a number. A plain
@@ -357,7 +361,7 @@ pub(crate) fn heap_snapshot_json() -> String {
 /// the collector itself traces. The JSON must be fully built BEFORE
 /// any JS-heap allocation (the stream below) happens — see the safety
 /// note in `gc/heap_snapshot.rs`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_get_heap_snapshot(options: f64) -> f64 {
     validate_heap_snapshot_options(options);
     let json = heap_snapshot_json();
@@ -365,7 +369,7 @@ pub extern "C" fn js_v8_get_heap_snapshot(options: f64) -> f64 {
 }
 
 /// `v8.writeHeapSnapshot([filename[, options]])` → written filename.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_write_heap_snapshot(filename: f64, options: f64) -> f64 {
     let filename_value = JSValue::from_bits(filename.to_bits());
     let path = if filename_value.is_undefined() {
@@ -402,34 +406,47 @@ pub extern "C" fn js_v8_write_heap_snapshot(filename: f64, options: f64) -> f64 
 /// field[1] = registry `id`. NOT cached (every `new` must be a fresh instance).
 unsafe fn build_v8_instance(module: &str, id: usize) -> f64 {
     crate::object::install_native_module_vtable();
-    let obj = crate::object::js_object_alloc(crate::object::NATIVE_MODULE_CLASS_ID, 2);
+    // `new v8.Serializer()` lowers straight to its factory without reading the
+    // namespace, so arm the v8 attach hook before the constructor below is minted.
+    crate::object::nm_register_v8_constructor_hooks();
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let constructor = crate::object::bound_native_callable_export_value(
+        "v8",
+        module.strip_prefix("v8.").expect("v8 instance module"),
+    );
+    let constructor = scope.root_nanbox_f64(constructor);
+    let prototype =
+        crate::object::js_function_prototype_value_for_read(constructor.get_nanbox_f64());
+    let prototype = scope.root_nanbox_f64(prototype);
+    let obj = scope.root_raw_mut_ptr(crate::object::js_object_alloc(
+        crate::object::NATIVE_MODULE_CLASS_ID,
+        2,
+    ));
     let mname = js_string_from_bytes(module.as_ptr(), module.len() as u32);
-    crate::object::js_object_set_field(obj, 0, JSValue::string_ptr(mname));
-    crate::object::js_object_set_field(obj, 1, JSValue::number(id as f64));
-    let mut keys = crate::array::js_array_alloc(2);
+    let mname = scope.root_string_ptr(mname);
+    obj.with_mut_ptr(|obj| {
+        mname.with_mut_ptr(|mname| {
+            crate::object::js_object_set_field(obj, 0, JSValue::string_ptr(mname))
+        })
+    });
+    obj.with_mut_ptr(|obj| crate::object::js_object_set_field(obj, 1, JSValue::number(id as f64)));
+    let keys = scope.root_raw_mut_ptr(crate::array::js_array_alloc(2));
     for k in [b"__module__".as_slice(), b"__v8_id__".as_slice()] {
         let kp = js_string_from_bytes(k.as_ptr(), k.len() as u32);
-        keys = crate::array::js_array_push(keys, JSValue::string_ptr(kp));
+        let kp = scope.root_string_ptr(kp);
+        let pushed = keys.with_mut_ptr(|keys| {
+            kp.with_mut_ptr(|kp| crate::array::js_array_push(keys, JSValue::string_ptr(kp)))
+        });
+        keys.set_raw_mut_ptr(pushed);
     }
-    crate::object::js_object_set_keys(obj, keys);
-    // The receiver's [[Prototype]] is its constructor's prototype: the methods
-    // `serde_prototypes::attach` installs there are then visible on the
-    // instance, and `Object.getPrototypeOf(s) === v8.Serializer.prototype`
-    // holds, which is what makes them reachable through ordinary lookup.
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let instance = scope.root_nanbox_f64(f64::from_bits(JSValue::pointer(obj as *const u8).bits()));
-    let name = module.strip_prefix("v8.").unwrap_or(module);
-    let constructor = scope.root_nanbox_f64(crate::object::bound_native_callable_export_value(
-        "v8", name,
-    ));
-    let prototype = scope.root_nanbox_f64(crate::object::js_function_prototype_value_for_read(
-        constructor.get_nanbox_f64(),
-    ));
-    crate::object::js_object_set_prototype_of(
-        instance.get_nanbox_f64(),
-        prototype.get_nanbox_f64(),
-    );
-    instance.get_nanbox_f64()
+    obj.with_mut_ptr(|obj| keys.with_mut_ptr(|keys| crate::object::js_object_set_keys(obj, keys)));
+    obj.with_mut_ptr::<ObjectHeader, _>(|obj| {
+        crate::object::prototype_chain::object_set_static_prototype(
+            obj as usize,
+            prototype.get_nanbox_u64(),
+        )
+    });
+    obj.with_const_ptr::<ObjectHeader, _>(|obj| crate::value::js_nanbox_pointer(obj as i64))
 }
 
 /// Read the registry id out of a v8 instance object's field[1].
@@ -452,28 +469,20 @@ pub(crate) fn v8_instance_id_from_value(val: f64) -> usize {
 /// `new v8.Serializer()` / `new v8.DefaultSerializer()` (the `flag` selects the
 /// module tag; both share the same backing codec — our writer already treats
 /// ArrayBufferViews as host objects, matching `DefaultSerializer`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_serializer_new(default_flag: f64) -> f64 {
     let id = crate::child_process::v8_class_serializer_new();
-    // `default_flag` is TAG_TRUE for the `DefaultSerializer` subclass.
-    let module = if default_flag.to_bits() == 0x7FFC_0000_0000_0004 {
+    let module = if default_flag.to_bits() == crate::value::TAG_TRUE {
         "v8.DefaultSerializer"
     } else {
         "v8.Serializer"
     };
-    let instance = unsafe { build_v8_instance(module, id) };
-    // Install the real prototype methods on the constructor this instance names
-    // (`writeHeader`, `writeValue`, …), so `s.writeHeader` and
-    // `v8.Serializer.prototype.writeHeader` are the same function.
-    let name = module.strip_prefix("v8.").expect("v8 instance module");
-    let constructor = crate::object::bound_native_callable_export_value("v8", name);
-    let _ = unsafe { serde_prototypes::attach(name, constructor) };
-    instance
+    unsafe { build_v8_instance(module, id) }
 }
 
 /// `new v8.Deserializer(buffer)` / `new v8.DefaultDeserializer(buffer)`.
-#[no_mangle]
-pub extern "C" fn js_v8_deserializer_new(buffer: f64) -> f64 {
+#[unsafe(no_mangle)]
+pub extern "C" fn js_v8_deserializer_new(buffer: f64, default_flag: f64) -> f64 {
     let bytes = unsafe { input_bytes(buffer) };
     let Some(bytes) = bytes else {
         crate::fs::validate::throw_type_error_with_code(
@@ -482,10 +491,12 @@ pub extern "C" fn js_v8_deserializer_new(buffer: f64) -> f64 {
         );
     };
     let id = crate::child_process::v8_class_deserializer_new(bytes);
-    let instance = unsafe { build_v8_instance("v8.Deserializer", id) };
-    let constructor = crate::object::bound_native_callable_export_value("v8", "Deserializer");
-    let _ = unsafe { serde_prototypes::attach("Deserializer", constructor) };
-    instance
+    let module = if default_flag.to_bits() == crate::value::TAG_TRUE {
+        "v8.DefaultDeserializer"
+    } else {
+        "v8.Deserializer"
+    };
+    unsafe { build_v8_instance(module, id) }
 }
 
 /// Wrap a byte vector into a Node `Buffer` value.
@@ -531,12 +542,35 @@ pub(crate) fn v8_serializer_write_double(recv: f64, value: f64) -> f64 {
 }
 
 pub(crate) fn v8_serializer_write_raw_bytes(recv: f64, buffer: f64) -> f64 {
-    if let Some(bytes) = unsafe { input_bytes(buffer) } {
-        crate::child_process::v8_class_serializer_write_raw_bytes(
-            v8_instance_id_from_value(recv),
-            &bytes,
+    let bytes = is_array_buffer_view(buffer)
+        .then(|| unsafe { input_bytes(buffer) })
+        .flatten();
+    let Some(bytes) = bytes else {
+        crate::fs::validate::throw_type_error_with_code(
+            "source must be a TypedArray or a DataView",
+            "ERR_INVALID_ARG_TYPE",
+        );
+    };
+    crate::child_process::v8_class_serializer_write_raw_bytes(
+        v8_instance_id_from_value(recv),
+        &bytes,
+    );
+    undefined()
+}
+
+/// `serializer.transferArrayBuffer(id, arrayBuffer)`.
+pub(crate) fn v8_serializer_transfer_array_buffer(recv: f64, id: f64, buffer: f64) -> f64 {
+    if !buffer_address(buffer).is_some_and(crate::buffer::is_array_buffer) {
+        crate::fs::validate::throw_type_error_with_code(
+            "arrayBuffer must be an ArrayBuffer",
+            "ERR_INVALID_ARG_TYPE",
         );
     }
+    crate::child_process::v8_class_serializer_transfer_array_buffer(
+        v8_instance_id_from_value(recv),
+        as_u32(crate::builtins::js_number_coerce(id)),
+        buffer,
+    );
     undefined()
 }
 
@@ -553,18 +587,43 @@ pub(crate) fn v8_deserializer_read_header(recv: f64) -> f64 {
     f64::from_bits(0x7FFC_0000_0000_0004)
 }
 
+/// `deserializer.transferArrayBuffer(id, arrayBuffer)`.
+pub(crate) fn v8_deserializer_transfer_array_buffer(recv: f64, id: f64, buffer: f64) -> f64 {
+    if !buffer_address(buffer).is_some_and(crate::buffer::is_any_array_buffer) {
+        crate::fs::validate::throw_type_error_with_code(
+            "arrayBuffer must be an ArrayBuffer or SharedArrayBuffer",
+            "ERR_INVALID_ARG_TYPE",
+        );
+    }
+    crate::child_process::v8_class_deserializer_transfer_array_buffer(
+        v8_instance_id_from_value(recv),
+        as_u32(crate::builtins::js_number_coerce(id)),
+        buffer,
+    );
+    undefined()
+}
+
+/// `deserializer.getWireFormatVersion()`: `0` until `readHeader()` reads one.
+pub(crate) fn v8_deserializer_get_wire_format_version(recv: f64) -> f64 {
+    crate::child_process::v8_class_deserializer_wire_format_version(v8_instance_id_from_value(recv))
+        as f64
+}
+
 pub(crate) fn v8_deserializer_read_value(recv: f64) -> f64 {
     crate::child_process::v8_class_deserializer_read_value(v8_instance_id_from_value(recv))
+        .unwrap_or_else(|| read_failed("Unable to deserialize cloned data."))
 }
 
 pub(crate) fn v8_deserializer_read_uint32(recv: f64) -> f64 {
-    crate::child_process::v8_class_deserializer_read_uint32(v8_instance_id_from_value(recv)) as f64
+    crate::child_process::v8_class_deserializer_read_uint32(v8_instance_id_from_value(recv))
+        .unwrap_or_else(|| read_failed("ReadUint32() failed")) as f64
 }
 
 pub(crate) fn v8_deserializer_read_uint64(recv: f64) -> f64 {
     // Node returns `[hi, lo]`.
     let (hi, lo) =
-        crate::child_process::v8_class_deserializer_read_uint64(v8_instance_id_from_value(recv));
+        crate::child_process::v8_class_deserializer_read_uint64(v8_instance_id_from_value(recv))
+            .unwrap_or_else(|| read_failed("ReadUint64() failed"));
     {
         let arr = crate::array::js_array_alloc(2);
         crate::array::js_array_push_f64(arr, hi as f64);
@@ -575,15 +634,45 @@ pub(crate) fn v8_deserializer_read_uint64(recv: f64) -> f64 {
 
 pub(crate) fn v8_deserializer_read_double(recv: f64) -> f64 {
     crate::child_process::v8_class_deserializer_read_double(v8_instance_id_from_value(recv))
+        .unwrap_or_else(|| read_failed("ReadDouble() failed"))
 }
 
 pub(crate) fn v8_deserializer_read_raw_bytes(recv: f64, len: f64) -> f64 {
-    let n = as_u32(len) as usize;
-    let bytes = crate::child_process::v8_class_deserializer_read_raw_bytes(
-        v8_instance_id_from_value(recv),
-        n,
-    );
+    // Node reads `ToNumber(length)` bytes; a negative length, or one past the
+    // end of the buffer, fails.
+    let n = crate::builtins::js_number_coerce(len);
+    let n = if n.is_nan() { 0.0 } else { n.trunc() };
+    let bytes = (n >= 0.0)
+        .then(|| {
+            crate::child_process::v8_class_deserializer_read_raw_bytes(
+                v8_instance_id_from_value(recv),
+                n as usize,
+            )
+        })
+        .flatten()
+        .unwrap_or_else(|| read_failed("ReadRawBytes() failed"));
     bytes_to_buffer(&bytes)
+}
+
+/// The plain `Error` (no `code`) Node's Deserializer throws when a read fails:
+/// past the end of its buffer, or on a transfer id nobody registered.
+fn read_failed(message: &str) -> ! {
+    let msg = js_string_from_bytes(message.as_ptr(), message.len() as u32);
+    crate::exception::throw_core(crate::error::CoreError::error(msg))
+}
+
+/// The heap address of a pointer-tagged `value`, if it is one.
+fn buffer_address(value: f64) -> Option<usize> {
+    let jsv = JSValue::from_bits(value.to_bits());
+    (jsv.is_pointer() && !jsv.is_any_string())
+        .then(|| (value.to_bits() & crate::value::POINTER_MASK) as usize)
+        .filter(|&addr| !crate::value::addr_class::is_handle_band(addr))
+}
+
+/// A Buffer, TypedArray or DataView (Node's `ArrayBufferView`); key
+/// material is not a view.
+fn is_array_buffer_view(value: f64) -> bool {
+    crate::object::view_brand::view_brand(value).is_some()
 }
 
 /// Coerce a NaN-boxed JS value to a u32 (int32-tagged fast path + double).
@@ -593,7 +682,8 @@ fn as_u32(value: f64) -> u32 {
     if jsv.is_number() {
         let n = jsv.as_number();
         if n.is_finite() {
-            return n as i64 as u32;
+            // ToUint32: modulo 2^32, so `2 ** 64` is 0 rather than saturating.
+            return n.trunc().rem_euclid(4294967296.0) as u32;
         }
     }
     0
@@ -612,7 +702,7 @@ fn as_u32(value: f64) -> u32 {
 /// A callable that returns `undefined` (setFlagsFromString / takeCoverage /
 /// stopCoverage / promiseHooks.onInit&c. registration → returns a stop fn that
 /// is itself this no-op).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_noop_undefined() -> f64 {
     undefined()
 }
@@ -628,21 +718,21 @@ extern "C" fn v8_noop_undefined_body(
 
 /// `v8.startupSnapshot.isBuildingSnapshot()` — Node returns the *number* `0`
 /// (never building a snapshot under Perry), NOT a boolean.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_is_building_snapshot() -> f64 {
     0.0
 }
 
 /// Build a `v8.<sub>` native-module namespace object (startupSnapshot /
 /// promiseHooks). Method calls on it dispatch through the native-module table.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_namespace(name_ptr: *const u8, name_len: usize) -> f64 {
     crate::object::js_create_native_module_namespace(name_ptr, name_len)
 }
 
 /// `v8.startupSnapshot.addSerializeCallback()` &c. outside a snapshot-building
 /// context — Node throws `ERR_NOT_BUILDING_SNAPSHOT`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_throw_not_building_snapshot() -> f64 {
     // #3141: Node's `ERR_NOT_BUILDING_SNAPSHOT` is a plain `Error` (name
     // "Error"), not a `TypeError` — use the generic Error-with-code thrower.
@@ -655,7 +745,7 @@ pub extern "C" fn js_v8_throw_not_building_snapshot() -> f64 {
 /// `v8.promiseHooks.onInit(fn)` &c. — Node returns a callable that removes the
 /// hook. We have no real promise-lifecycle hooks, so return a no-op callable so
 /// `const stop = onInit(fn); stop()` round-trips.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_promise_hook_register() -> f64 {
     let c = crate::closure::js_closure_alloc_singleton(crate::fn_info!(v8_noop_undefined_body, 0));
     crate::value::js_nanbox_pointer(c as i64)
@@ -685,7 +775,7 @@ pub(crate) unsafe fn attach_v8_constructor(
     _closure_addr: usize,
 ) -> f64 {
     if name != "GCProfiler" {
-        return constructor;
+        return serde_prototypes::attach(name, constructor);
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let constructor = scope.root_nanbox_f64(constructor);
@@ -697,35 +787,37 @@ pub(crate) unsafe fn attach_v8_constructor(
         0
     ));
     let method = scope.root_raw_mut_ptr(method);
-    crate::object::native_module::set_bound_native_closure_name(
-        method.get_raw_mut_ptr(),
-        "[Symbol.dispose]",
-    );
-    crate::object::native_module::set_builtin_closure_length(
-        method.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-        0,
-    );
+    method.with_mut_ptr(|method| {
+        crate::object::native_module::set_bound_native_closure_name(method, "[Symbol.dispose]")
+    });
+    method.with_mut_ptr::<crate::closure::ClosureHeader, _>(|method| {
+        crate::object::native_module::set_builtin_closure_length(method as usize, 0)
+    });
     let symbol = crate::symbol::well_known_symbol("dispose");
     let symbol = scope.root_raw_mut_ptr(symbol);
+    let symbol_value = symbol.with_mut_ptr::<crate::symbol::SymbolHeader, _>(|symbol| {
+        crate::value::js_nanbox_pointer(symbol as i64)
+    });
+    let method_value = method.with_mut_ptr::<crate::closure::ClosureHeader, _>(|method| {
+        crate::value::js_nanbox_pointer(method as i64)
+    });
     crate::symbol::js_object_set_symbol_property(
         prototype.get_nanbox_f64(),
-        crate::value::js_nanbox_pointer(
-            symbol.get_raw_mut_ptr::<crate::symbol::SymbolHeader>() as i64
-        ),
-        crate::value::js_nanbox_pointer(
-            method.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as i64
-        ),
+        symbol_value,
+        method_value,
     );
-    crate::symbol::set_symbol_property_attrs(
-        crate::value::js_nanbox_get_pointer(prototype.get_nanbox_f64()) as usize,
-        symbol.get_raw_mut_ptr::<crate::symbol::SymbolHeader>() as usize,
-        crate::object::PropertyAttrs::new(true, false, true),
-    );
+    symbol.with_mut_ptr::<crate::symbol::SymbolHeader, _>(|symbol| {
+        crate::symbol::set_symbol_property_attrs(
+            crate::value::js_nanbox_get_pointer(prototype.get_nanbox_f64()) as usize,
+            symbol as usize,
+            crate::object::PropertyAttrs::new(true, false, true),
+        )
+    });
     constructor.get_nanbox_f64()
 }
 
 /// `new v8.GCProfiler()` → fresh profiler object.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_gc_profiler_new() -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let module = "v8.GCProfiler";
@@ -739,29 +831,30 @@ pub extern "C" fn js_v8_gc_profiler_new() -> f64 {
     let module_name = scope.root_string_ptr(module_name);
     let obj = crate::object::js_object_alloc(crate::object::NATIVE_MODULE_CLASS_ID, 2);
     let obj = scope.root_raw_mut_ptr(obj);
-    crate::object::js_object_set_field(
-        obj.get_raw_mut_ptr(),
-        0,
-        JSValue::string_ptr(module_name.get_raw_mut_ptr()),
-    );
-    crate::object::js_object_set_field(obj.get_raw_mut_ptr(), 1, JSValue::bool(false));
+    obj.with_mut_ptr(|obj| {
+        module_name.with_mut_ptr(|name| {
+            crate::object::js_object_set_field(obj, 0, JSValue::string_ptr(name))
+        })
+    });
+    obj.with_mut_ptr(|obj| crate::object::js_object_set_field(obj, 1, JSValue::bool(false)));
 
     let keys = crate::array::js_array_alloc(1);
     let keys = scope.root_raw_mut_ptr(keys);
     let key = b"__module__";
     let key_ptr = js_string_from_bytes(key.as_ptr(), key.len() as u32);
     let key_ptr = scope.root_string_ptr(key_ptr);
-    let pushed = crate::array::js_array_push(
-        keys.get_raw_mut_ptr(),
-        JSValue::string_ptr(key_ptr.get_raw_mut_ptr()),
-    );
+    let pushed = keys.with_mut_ptr(|keys| {
+        key_ptr.with_mut_ptr(|key| crate::array::js_array_push(keys, JSValue::string_ptr(key)))
+    });
     keys.set_raw_mut_ptr(pushed);
-    crate::object::js_object_set_keys(obj.get_raw_mut_ptr(), keys.get_raw_mut_ptr());
-    crate::object::prototype_chain::object_set_static_prototype(
-        obj.get_raw_mut_ptr::<ObjectHeader>() as usize,
-        prototype.get_nanbox_f64().to_bits(),
-    );
-    crate::value::js_nanbox_pointer(obj.get_raw_mut_ptr::<ObjectHeader>() as i64)
+    obj.with_mut_ptr(|obj| keys.with_mut_ptr(|keys| crate::object::js_object_set_keys(obj, keys)));
+    obj.with_mut_ptr::<ObjectHeader, _>(|obj| {
+        crate::object::prototype_chain::object_set_static_prototype(
+            obj as usize,
+            prototype.get_nanbox_f64().to_bits(),
+        )
+    });
+    obj.with_mut_ptr::<ObjectHeader, _>(|obj| crate::value::js_nanbox_pointer(obj as i64))
 }
 
 fn gc_profiler_object(recv: f64) -> Option<*mut ObjectHeader> {
@@ -777,7 +870,7 @@ fn gc_profiler_object(recv: f64) -> Option<*mut ObjectHeader> {
 }
 
 /// `(new v8.GCProfiler()).start()` → `undefined`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_gc_profiler_start(recv: f64) -> f64 {
     if let Some(obj) = gc_profiler_object(recv) {
         crate::object::js_object_set_field(obj, 1, JSValue::bool(true));
@@ -786,7 +879,7 @@ pub extern "C" fn js_v8_gc_profiler_start(recv: f64) -> f64 {
 }
 
 /// `(new v8.GCProfiler()).stop()` → report after start, otherwise `undefined`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_gc_profiler_stop(recv: f64) -> f64 {
     let Some(obj) = gc_profiler_object(recv) else {
         return undefined();
@@ -800,7 +893,7 @@ pub extern "C" fn js_v8_gc_profiler_stop(recv: f64) -> f64 {
 }
 
 /// `(new v8.GCProfiler()).stop()` report object.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_v8_gc_profiler_report() -> f64 {
     let now = crate::clock::wall_millis();
     let statistics = crate::array::js_array_alloc(0);
@@ -881,5 +974,27 @@ mod snapshot_thread_name_tests {
             std::process::id(),
             crate::agent::current_thread_native_id()
         )));
+    }
+}
+
+/// Dynamic aliases and Reflect.construct use the same factories as direct new.
+pub(crate) unsafe fn serde_constructor(
+    _module: &str,
+    name: &str,
+    args: *const f64,
+    len: usize,
+) -> Option<f64> {
+    let default = f64::from_bits(JSValue::bool(name.starts_with("Default")).bits());
+    match name {
+        "Serializer" | "DefaultSerializer" => Some(js_v8_serializer_new(default)),
+        "Deserializer" | "DefaultDeserializer" => {
+            let buffer = if args.is_null() || len == 0 {
+                undefined()
+            } else {
+                *args
+            };
+            Some(js_v8_deserializer_new(buffer, default))
+        }
+        _ => None,
     }
 }

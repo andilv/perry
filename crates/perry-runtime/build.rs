@@ -614,6 +614,19 @@ fn write_family_bits(out: &Path) {
     std::fs::write(out.join("family_bits.rs"), text).expect("emit family bits");
 }
 
+/// The Worker's shape (`messaging/worker_metadata.rs`): its own keys, in
+/// the order perry-stdlib's `worker_object` sets them, and the metadata
+/// getters on `Worker.prototype`, both from the one declaration the compiler
+/// reads (`perry_runtime_manifest::worker_shape`).
+fn write_worker_shape(out: &Path) {
+    use perry_runtime_manifest::worker_shape::{WORKER_OWN_KEYS, WORKER_PROTOTYPE_ACCESSORS};
+    let text = format!(
+        "pub const WORKER_OWN_KEYS: &[&str] = &{WORKER_OWN_KEYS:?};\n\
+         const WORKER_PROTOTYPE_ACCESSORS: &[&str] = &{WORKER_PROTOTYPE_ACCESSORS:?};\n"
+    );
+    std::fs::write(out.join("worker_shape.rs"), text).expect("emit worker shape");
+}
+
 fn main() {
     static_exports_build::emit(Path::new(&std::env::var("OUT_DIR").unwrap()));
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -622,6 +635,7 @@ fn main() {
     realm_info_exports::write(&realm, &out).expect("emit realm info export link test");
     write_family_table(&out);
     write_family_bits(&out);
+    write_worker_shape(&out);
 
     println!("cargo:rerun-if-env-changed=PERRY_CHECK_CONTRACTS");
     println!("cargo:rustc-check-cfg=cfg(wasm_discard)");
@@ -677,6 +691,12 @@ fn main() {
     // landing-pad shim `perry_trap.ll`; WASI catches through the wasm
     // catchpad shim `perry_wasm_trap.ll` (#13337), with no setjmp.
     println!("cargo:rerun-if-changed=src/ffi/perry_trap.ll");
+    // The crate is an rlib: the flag reaches only its test executables, whose
+    // single-threaded run uses the main thread (1 MiB by default on Windows,
+    // less than an unoptimized realm bootstrap takes).
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/STACK:8388608");
+    }
     // WASI uses the standardized wasm EH proposal (try_table/throw_ref), the
     // same lowering as generated code.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("wasi") {
@@ -801,7 +821,7 @@ fn emit_stub(out: &mut String, stub: &perry_runtime_manifest::Stub) {
         rust_opt_str_lit(stub.issue),
     );
 
-    writeln!(out, "#[no_mangle]").unwrap();
+    writeln!(out, "#[unsafe(no_mangle)]").unwrap();
     match ret_ty {
         Some(ty) => {
             writeln!(

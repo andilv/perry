@@ -139,6 +139,7 @@ mod tests {
 
     fn function(id: u32, name: &str) -> Function {
         Function {
+            byte_offset: 0,
             id,
             name: name.to_string(),
             type_params: Vec::new(),
@@ -152,6 +153,7 @@ mod tests {
             decorators: Vec::new(),
             was_plain_async: false,
             was_unrolled: false,
+            construct_only: false,
             is_strict: false,
         }
     }

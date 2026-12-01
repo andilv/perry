@@ -468,6 +468,8 @@ fn phase2_v35_widget_set_hidden_in_closure_emits_state_binding() {
     //                       formContainer])})
     let body_id: LocalId = 101;
     let onclick = Expr::Closure {
+        type_params: Vec::new(),
+        byte_offset: 0,
         func_id: 0,
         params: vec![],
         return_type: perry_hir::types::Type::Any,
@@ -479,6 +481,7 @@ fn phase2_v35_widget_set_hidden_in_closure_emits_state_binding() {
         mutable_captures: vec![],
         captures_this: false,
         captures_new_target: false,
+        construct_only: false,
         enclosing_class: None,
         is_arrow: false,
         is_async: false,

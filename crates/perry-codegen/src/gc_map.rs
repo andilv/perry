@@ -283,6 +283,13 @@ const SYMBOL_ATTRIBUTE_DIRECTIVES: &[&str] = &[
     ".cold",
     // COFF
     ".weak_anti_dep",
+    // COFF symbol definitions (`MCAsmStreamer::beginCOFFSymbolDef` and friends):
+    // `.def sym; .scl 2; .type 32; .endef` describes a function symbol and emits
+    // no bytes. LLVM can print one for the next function inside the stack-map
+    // block, ahead of that function's section switch. (`.type` is listed above.)
+    ".def",
+    ".scl",
+    ".endef",
 ];
 
 fn is_zero_width_directive(directive: &str) -> bool {
@@ -1651,8 +1658,9 @@ fn assemble(
 ) -> Result<()> {
     // Mirror the codegen's CPU selection onto the assembler.
     //
-    // Perry compiles with `-mcpu=native`, so on a host with SVE (Graviton, and
-    // any aarch64 server part) LLVM emits SVE instructions -- `mov z1.d, #…`.
+    // With `--march native` (or a CPU name such as `neoverse-n2`) on a host
+    // with SVE (Graviton, and any aarch64 server part) LLVM emits SVE
+    // instructions -- `mov z1.d, #…`.
     // Assembling that text with a clang that was given no `-mcpu` fails with
     // `instruction requires: sve or sme`, because the assembler defaults to the
     // portable baseline while the code generator did not.

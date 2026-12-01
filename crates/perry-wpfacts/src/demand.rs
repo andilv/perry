@@ -1,4 +1,4 @@
-//! Int demand (representation RFC §10.3): a node has int demand when one of
+//! Int demand (`internals/representation.md` §3): a node has int demand when one of
 //! the values it holds can reach an int consumer.
 //!
 //! An int consumer is an operand the language converts to an integer: an
@@ -96,7 +96,7 @@ pub(crate) fn int32_constant(e: &perry_hir::Expr) -> bool {
         && v <= f64::from(i32::MAX)
 }
 
-/// I32 at rest (RFC §10.7, PR A): the at-rest facts are on. Demand is then
+/// I32 at rest (`internals/representation.md` §7, PR A): the at-rest facts are on. Demand is then
 /// solved before the derive, so a field's representation can read it
 /// (`lib.rs`). `PERRY_FACTS_AT_REST=0` restores main's facts.
 pub(crate) fn at_rest_demand() -> bool {
@@ -140,9 +140,15 @@ pub(crate) fn solve(m: &mut Model) {
                     | Cons::Fulfil { dst }
                     | Cons::Defined { dst }
                     | Cons::NotBuffer { dst, .. }
+                    | Cons::NotObjectProto { dst }
+                    | Cons::NotError { dst, .. }
                     | Cons::NotRegExp { dst }
                     | Cons::NotNull { dst }
                     | Cons::RecordEntry { dst }
+                    | Cons::ArrayRecordEntry { dst }
+                    | Cons::SpreadOther { dst }
+                    | Cons::SpreadPosSrc { dst }
+                    | Cons::SpreadForeign { dst, .. }
                     | Cons::TypeIs { dst, .. }
                     | Cons::NotUndefined { dst }
                     | Cons::Falsy { dst }
@@ -192,6 +198,12 @@ pub(crate) fn solve(m: &mut Model) {
                     f(orig, copy)
                 }
             });
+        }
+        // A read of a local that sees a node of its own (`Model::name_of`: a
+        // narrowing's or an `if` arm's version of it) reads the local's
+        // slot: demand on the read is demand on the local.
+        for (&r, &l) in &m.name_of {
+            f(l, r);
         }
         // PR D (`filters`): an index read reads `num_fields`, the element
         // facts read the aggregate `all_fields` (`bindings::tok_arr_rep`):

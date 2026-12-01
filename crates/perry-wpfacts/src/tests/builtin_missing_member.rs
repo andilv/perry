@@ -86,7 +86,10 @@ fn namespace_inherited_program_store_is_called() {
 #[test]
 fn namespace_unknown_key_store_is_called() {
     check("Object[process.argv[2]] = g; N.zap(o);", false);
-    check("unknown()[process.argv[2]] = g; N.zap(o);", false);
+    // A store into ⊤ writes a built-in object only once that object, or the
+    // global object, was handed to unknown code (`native_protocol::written_by`,
+    // `top_store_handed_builtins`): `Object` was not, `N.zap` stays absent.
+    check("unknown()[process.argv[2]] = g; N.zap(o);", true);
 }
 
 #[test]
@@ -107,15 +110,31 @@ fn namespace_replaced_chain_is_called() {
     check("Object.__proto__ = { zap: g }; N.zap(o);", false);
 }
 
+/// Interpreted code writes no builtin member, a realm-declared global such as
+/// `Object` included (owner rule 2026-11-29), so
+/// `N.zap` stays absent and the call throws; what it may write is what it is
+/// handed. A direct eval is handed the module scope: it may write `o.field`
+/// itself. A `Function` body runs as global code and sees no module binding.
 #[test]
-fn dynamic_code_keeps_missing_member_open() {
+fn dynamic_code_writes_only_what_it_is_handed() {
     check("eval(process.argv[2]); N.zap(o);", false);
-    check("new Function(process.argv[2])(); N.zap(o);", false);
+    check("new Function(process.argv[2])(); N.zap(o);", true);
+    // A global the realm does not declare is the program's own: interpreted
+    // code holding the global object may replace it.
+    check(
+        "(globalThis as any).P = N; new Function(process.argv[2])(); (globalThis as any).P.zap(o);",
+        false,
+    );
 }
 
+/// A namespace handed to code the program does not see gains no member:
+/// whole program that code is the runtime and the host, which add no
+/// property to an intrinsic (owner premise 2026-11-19, `escape_writes`), or
+/// interpreted code, which writes no builtin member either (owner rule
+/// 2026-11-29). `N.zap` is absent, the call throws and `o` reaches no one.
 #[test]
-fn published_namespace_keeps_missing_member_open() {
-    check("external(N); N.zap(o);", false);
+fn published_namespace_gains_no_member() {
+    check("external(N); N.zap(o);", true);
 }
 
 #[test]
@@ -124,7 +143,9 @@ fn declared_and_undescribed_namespace_keep_their_models() {
         "Object.assign(o, { get field() { g(o); return 2; } });",
         false,
     );
-    check("const P: any = process; P.zap(o);", false);
+    // REALMVAL: `process` declares no `zap` and the program stores none:
+    // the call has no callee (TypeError), `o` reaches no one.
+    check("const P: any = process; P.zap(o);", true);
 }
 
 fn natives(body: &str, proven: bool) {
@@ -189,12 +210,28 @@ fn native_accessors_are_called() {
 #[test]
 fn native_unknown_key_stores_are_called() {
     natives("f[process.argv[2]] = g; f.zap(o);", false);
-    natives("unknown()[process.argv[2]] = g; f.zap(o);", false);
+    // A store into ⊤ writes a built-in object only once that object, or the
+    // global object, was handed to unknown code (`native_protocol::written_by`):
+    // `hasOwnProperty` was not, `f.zap` stays absent.
+    check(
+        "const f: any = Object.prototype.hasOwnProperty; unknown()[process.argv[2]] = g; f.zap(o);",
+        true,
+    );
+    // TODO(imprecise, sound): the `[1].map` arm still escapes `o` ("passed to
+    // foreign code"): the opaque-member replay of a native function's missing
+    // key (`replay_native_missing`) does not take the `written_by` rule the
+    // `hasOwnProperty` arm takes. Kept unproven until it does.
+    check(
+        "const f: any = [1].map; unknown()[process.argv[2]] = g; f.zap(o);",
+        false,
+    );
 }
 
+/// A builtin function handed to code the program does not see gains no
+/// member, as a namespace does not (`published_namespace_gains_no_member`).
 #[test]
-fn published_native_keeps_missing_member_open() {
-    natives("external(f); f.zap(o);", false);
+fn published_native_gains_no_member() {
+    natives("external(f); f.zap(o);", true);
 }
 
 #[test]
@@ -286,26 +323,51 @@ fn namespace_symbol_iterator_absent_runs_nothing() {
 /// the call on what it added (the generator yields an unknown value).
 #[test]
 fn namespace_symbol_iterator_program_added_is_called() {
-    let gen = "function* () { yield unknown(); }";
+    let r#gen = "function* () { yield unknown(); }";
     for setup in [
         format!("(Object as any)[Symbol.iterator] = {gen};"),
         format!("(Object as any)[process.argv[3]] = {gen};"),
-        format!("unknown()[Symbol.iterator] = {gen};"),
         format!("Object.defineProperty(Object, Symbol.iterator, {{ get() {{ return {gen}; }} }});"),
         format!("Object.setPrototypeOf(Object, {{ [Symbol.iterator]: {gen} }});"),
-        "external(N);".to_string(),
         "eval(process.argv[3]);".to_string(),
     ] {
         sym_iter(&setup, "N", false);
     }
+    // Handed to code the program does not see, `Object` gains no @@iterator
+    // (`published_namespace_gains_no_member`): GetIterator throws.
+    sym_iter("external(N);", "N", true);
+    // A store into ⊤ writes a built-in object only once that object, or the
+    // global object, was handed to unknown code (`native_protocol::written_by`):
+    // `Object` was not, so it gains no @@iterator.
+    sym_iter(&format!("unknown()[Symbol.iterator] = {gen};"), "N", true);
 }
 
-/// Control: a namespace whose own keys are undescribed (the statics of
-/// the `RegExp` constructor) keeps the any-key path.
+/// The `RegExp` constructor owns its realm declaration only (`length`,
+/// `name`, `prototype`, `escape`, `@@species`), then `Function.prototype`'s
+/// chain: no `@@iterator`, so GetIterator throws (7.4.3) and nothing runs.
+/// A program store of `@@iterator` on it is called as it is.
 #[test]
-fn undescribed_namespace_symbol_iterator_stays_open() {
-    sym_iter("", "RegExp", false);
+fn regexp_namespace_symbol_iterator_absent_runs_nothing() {
+    sym_iter("", "RegExp", true);
+    sym_iter(
+        "(RegExp as any)[Symbol.iterator] = function* () { yield unknown(); };",
+        "RegExp",
+        false,
+    );
 }
+
+/// The source paths of the builtin summaries `builtins.rs` declares, by
+/// which a birth injection is booked to an opaque builtin.
+const BUILTIN_SUMMARY_FILES: [&str; 8] = [
+    "src/builtins.rs",
+    "src/builtins/call_effects/",
+    "src/builtins/intrinsic/",
+    "src/builtins/namespace_calls/",
+    "src/builtins/namespace_lookup.rs",
+    "src/builtins/namespace_members/",
+    "src/builtins/promise_settle.rs",
+    "src/builtins/proto_chain/",
+];
 
 /// The callees of the iteration call of `for (const v of N)`, as the solve
 /// records them: an opaque builtin summary run for the call (the census'
@@ -336,7 +398,9 @@ fn iteration_callees(iterated: &str) -> Vec<String> {
             if l.starts_with("{\"record\":\"unknown-call\"") {
                 Some(format!("unknown callee (call {})", field(l, "call")?))
             } else if l.starts_with("{\"record\":\"birth-injection\"")
-                && field(l, "injector")?.ends_with("src/builtins.rs")
+                && BUILTIN_SUMMARY_FILES
+                    .iter()
+                    .any(|f| field(l, "injector").is_some_and(|i| i.contains(f)))
                 && field(l, "call")? != u32::MAX.to_string()
             {
                 Some(format!("opaque builtin: {}", field(l, "why")?))
@@ -351,17 +415,17 @@ fn iteration_callees(iterated: &str) -> Vec<String> {
 }
 
 /// Fact level: the iteration call of a described namespace has no callee
-/// (GetIterator throws: no unknown callee, no opaque summary); an
-/// undescribed namespace's (`RegExp`'s statics) keeps the any-key callee.
+/// (GetIterator throws: no unknown callee, no opaque summary). `RegExp`'s
+/// statics are its realm declaration, which holds no `@@iterator`.
 #[test]
 fn namespace_iteration_call_callee_set() {
-    for ns in ["Object", "Function", "Object.prototype.hasOwnProperty"] {
+    for ns in [
+        "Object",
+        "Function",
+        "Object.prototype.hasOwnProperty",
+        "RegExp",
+    ] {
         let c = iteration_callees(ns);
         assert!(c.is_empty(), "{ns}: {c:?}");
     }
-    let c = iteration_callees("RegExp");
-    assert!(
-        c.iter().any(|c| c.contains("builtin RegExp[computed]")),
-        "RegExp: {c:?}"
-    );
 }

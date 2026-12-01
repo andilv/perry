@@ -600,7 +600,7 @@ fn classify_inner(
                 .map(|t| (r.line, matching_nodes(g, &spell, t)))
         })
         .collect();
-    for (&i, rule) in &ordered {
+    for &(&i, ref rule) in &ordered {
         if let Some(targets) = target_matches.get(&rule.line) {
             if targets.is_empty() {
                 bail!(
@@ -983,7 +983,7 @@ fn classify_inner(
         unused_exemptions: rules
             .iter()
             .filter(|r| {
-                ["indirect", "extern", "unwind"].contains(&r.kind.as_str())
+                ["indirect", "indirect-all", "extern", "unwind"].contains(&r.kind.as_str())
                     && !hits.contains_key(&r.line)
             })
             .map(Rule::description)

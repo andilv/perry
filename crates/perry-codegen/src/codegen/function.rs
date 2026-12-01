@@ -796,7 +796,7 @@ pub(super) fn compile_function(
     let sig_return = spec_entry
         .and_then(|plan| plan.signature.as_ref())
         .map(|sig| sig.ret);
-    // DESIGN-p4l4 VR-3b: a record result is written to the caller's result
+    // VR-3b: a record result is written to the caller's result
     // words (`record_sig::RESULT_PARAM`); the value returned is its presence.
     let sig_record_return = spec_entry
         .and_then(|plan| plan.record.as_ref())
@@ -1390,6 +1390,7 @@ pub(super) fn compile_function(
     };
 
     let mut ctx = FnCtx {
+        compound_get: None,
         for_in_facts: Default::default(),
         for_in_snapshots: Default::default(),
         for_in_keys_locals: Default::default(),
@@ -1460,6 +1461,7 @@ pub(super) fn compile_function(
         inline_ctor_return: Vec::new(),
         recv_run: None,
         recv_run_store_member: false,
+        fn_ctor_run: None,
         new_target_stack: Vec::new(),
         class_stack: Vec::new(),
         in_static_member: false,
@@ -1531,7 +1533,6 @@ pub(super) fn compile_function(
         namespace_member_nested: &cross_module.namespace_member_nested,
         cjs_interop_namespaces: &cross_module.cjs_interop_namespaces,
         namespace_member_origin_names: &cross_module.namespace_member_origin_names,
-        imported_async_funcs: &cross_module.imported_async_funcs,
         local_async_funcs: &cross_module.local_async_funcs,
         local_generator_funcs: &cross_module.local_generator_funcs,
         fixed_generator_funcs: &cross_module.fixed_generator_funcs,
@@ -1663,6 +1664,10 @@ pub(super) fn compile_function(
         fusible_uppercase_locals: native_facts.fusible_uppercase_locals().clone(),
         suffix_cursor_locals: native_facts.suffix_cursor_locals().clone(),
         suffix_cursors: std::collections::HashMap::new(),
+        utf16_cursors: crate::collectors::unrebound_params(&f.params, &f.body)
+            .into_iter()
+            .map(|id| (id, None))
+            .collect(),
         non_escaping_object_literals: native_facts.non_escaping_object_literals().clone(),
         non_escaping_object_literal_used_fields: native_facts
             .non_escaping_object_literal_used_fields()
@@ -1863,6 +1868,7 @@ pub(super) fn compile_function(
                     native_owned: None,
                     pointer_state: BufferViewPointerState::Stable,
                     storage_inline_proven: true,
+                    inline_until_exposed: false,
                     // Every call site passes a sealed binding.
                     length_fixed: true,
                 },

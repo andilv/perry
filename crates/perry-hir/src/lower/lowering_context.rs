@@ -175,7 +175,6 @@ pub struct LoweringContext {
     /// Global variables: name -> (id, type)
     // #854: initialized in `new` but currently unread (globals tracked
     // elsewhere). Retained alongside `next_global_id` for the global table.
-    #[allow(dead_code)]
     pub(crate) globals: Vec<(String, GlobalId, Type)>,
     /// Functions: name -> id
     pub(crate) functions: Vec<(String, FuncId)>,
@@ -385,6 +384,11 @@ pub struct LoweringContext {
     /// binding name (the synthetic dedup key it receives is not the
     /// user-visible name). Consumed (taken) at the start of lowering.
     pub(crate) pending_class_inner_name: Option<String>,
+    /// Inner-name bindings of the classes lexically enclosing the class being
+    /// lowered, outermost first: (inner name, class key, scope depth). A
+    /// nested class's heritage and body still see an enclosing class's own
+    /// name, exactly like any other binding of that enclosing class scope.
+    pub(crate) enclosing_class_inner_names: Vec<(String, String, Option<usize>)>,
     /// Active lexical self-bindings for named class expressions that can be
     /// evaluated more than once. The source name is deliberately separate
     /// from the compiler-private local so the binding remains visible only
@@ -1070,6 +1074,8 @@ pub struct LoweringContext {
     /// Spans of the class definitions evaluated at most once
     /// (`lower::run_once`), computed once per module before lowering.
     pub(crate) run_once_class_spans: HashSet<(u32, u32)>,
+    /// Spans of functions referenced only as `new` callees (`pre_scan::construct_only`).
+    pub(crate) construct_only_fn_spans: HashSet<(u32, u32)>,
     /// Enum IIFEs whose object is fresh (`lower::enum_image`), keyed by the
     /// call's span, computed once per module before lowering.
     pub(crate) enum_image_sites: HashMap<(u32, u32), super::enum_image::EnumImagePlan>,
@@ -1083,6 +1089,12 @@ pub struct LoweringContext {
     /// function body (it evaluates to a fresh class object per evaluation);
     /// consumed by the next `lower_class_from_ast`.
     pub(crate) pending_fresh_class_expr: bool,
+    /// Set by `lower_class_expr` with `pending_fresh_class_expr`: the local
+    /// that holds this evaluation's class object, which `this` in a static
+    /// field initializer reads (ClassDefinitionEvaluation: the class being
+    /// defined is this evaluation, not the shared template). Consumed by the
+    /// next `lower_class_from_ast`.
+    pub(crate) pending_class_static_this: Option<LocalId>,
     /// #6604/#6654: capturing class EXPRESSIONS lowered while the CURRENT
     /// function body is being lowered —
     /// `(per_evaluation_owner_local, captured_outer_ids)`,
@@ -1102,7 +1114,7 @@ pub struct LoweringContext {
     /// never leak into an enclosing body's refresh statements.
     /// The third element names the template class when it keeps its
     /// captures in the class environment, so the refresh rewrites that too.
-    pub(crate) body_class_expr_captures: Vec<(LocalId, Vec<LocalId>, Option<String>)>,
+    pub(crate) body_class_expr_captures: Vec<(LocalId, Vec<LocalId>, Option<String>, u32)>,
     /// Issue #740: `let_name → class_name` for `let/const/var <name> = <ClassRef>`
     /// initializers. Lets `Expr::New { class_name }` (where `class_name` is
     /// the source-level identifier of an alias binding) resolve to the
@@ -1268,7 +1280,8 @@ pub struct LoweringContext {
     /// local `require` bindings on this path.
     pub(crate) require_local_is_create_require: bool,
     /// One module-owned loader shared by first-class import.meta.require reads.
-    pub(crate) import_meta_require_local: Option<LocalId>,
+    /// With the offset of the first read, which creates it.
+    pub(crate) import_meta_require_local: Option<(LocalId, u32)>,
     /// Pre-scanned constant environment for `new Function` / `Function(...)`
     /// argument resolution (single-assignment module vars, `toString`-bearing
     /// object literals, counters). Built once per module in

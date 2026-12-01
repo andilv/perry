@@ -27,8 +27,9 @@
 //!   is not provably inside i32 but can only leave it UPWARD, past a guard
 //!   `i < B` / `i <= B` whose bound is an int32: there the exact value fails
 //!   the guard, so the loop exits, and the counter (scoped to the loop) is
-//!   never observed again. `stmt/loops.rs` lowers such a counter's init and
-//!   step with overflow-checked arithmetic and leaves the loop on overflow,
+//!   never observed again. `stmt/loops/overflow_exit/lower.rs` lowers such a
+//!   counter's init and step with overflow-checked arithmetic and leaves the
+//!   loop on overflow,
 //!   so the slot holds the exact value at every point the program reads it.
 //!
 //! Anything unproven keeps the boxed double, which is always exact.
@@ -219,10 +220,11 @@ fn collect_counter_ceilings(
                             op: op @ (CompareOp::Lt | CompareOp::Le),
                             left,
                             right,
+                            ..
                         },
                     ) = (floors.get(id).is_some_and(|f| *f >= 0), cond)
                     {
-                        let squared = matches!(left.as_ref(), Expr::Binary { op: BinaryOp::Mul, left: l, right: r }
+                        let squared = matches!(left.as_ref(), Expr::Binary { op: BinaryOp::Mul, left: l, right: r, .. }
                             if matches!((l.as_ref(), r.as_ref()), (Expr::LocalGet(a), Expr::LocalGet(b)) if a == id && b == id));
                         let bound = match right.as_ref() {
                             Expr::Integer(n) => Some(*n),
@@ -329,9 +331,9 @@ pub(crate) fn exact_range(
     }
     match e {
         Expr::LocalGet(id) => local(*id),
-        Expr::Binary { op, left, right }
-            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) =>
-        {
+        Expr::Binary {
+            op, left, right, ..
+        } if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
             let l = exact_range(left, local, leaf)?;
             let r = exact_range(right, local, leaf)?;
             combine(*op, l, r)
@@ -354,7 +356,10 @@ pub(crate) fn exact_range(
 /// bounded for any operand: `x >>> k` for a literal `k` in `1..32` and
 /// `x & m` for a non-negative literal mask. `None` for every other shape.
 pub(crate) fn wrapped_operator_range(e: &Expr) -> Option<Range> {
-    let Expr::Binary { op, left, right } = e else {
+    let Expr::Binary {
+        op, left, right, ..
+    } = e
+    else {
         return None;
     };
     match op {
@@ -402,6 +407,7 @@ fn for_step(update: &Expr) -> Option<(u32, Step<'_>)> {
                 op: BinaryOp::Add,
                 left,
                 right,
+                ..
             } => match (left.as_ref(), right.as_ref()) {
                 (Expr::LocalGet(l), s) if l == id => Some((*id, Step::Up(StepBy::Expr(s)))),
                 (s, Expr::LocalGet(r)) if r == id => Some((*id, Step::Up(StepBy::Expr(s)))),
@@ -411,6 +417,7 @@ fn for_step(update: &Expr) -> Option<(u32, Step<'_>)> {
                 op: BinaryOp::Sub,
                 left,
                 right,
+                ..
             } => match left.as_ref() {
                 Expr::LocalGet(l) if l == id => Some((*id, Step::Down(StepBy::Expr(right)))),
                 _ => None,
@@ -429,11 +436,14 @@ fn guard_conjuncts(cond: &Expr, counter: u32, out: &mut Vec<(CompareOp, Expr)>) 
             op: LogicalOp::And,
             left,
             right,
+            ..
         } => {
             guard_conjuncts(left, counter, out);
             guard_conjuncts(right, counter, out);
         }
-        Expr::Compare { op, left, right } => match (left.as_ref(), right.as_ref()) {
+        Expr::Compare {
+            op, left, right, ..
+        } => match (left.as_ref(), right.as_ref()) {
             (Expr::LocalGet(id), bound) if *id == counter => out.push((*op, bound.clone())),
             (bound, Expr::LocalGet(id)) if *id == counter => {
                 let flipped = match op {
@@ -460,7 +470,7 @@ fn local_gets(e: &Expr, out: &mut Vec<u32>) {
 
 /// Range of a loop-guard bound. A `.length` read is a typed-array, buffer or
 /// array length; perry's i32 loop lowering already materialises those as i32
-/// (`stmt/loops.rs` hoists `arr.length` into an `icmp slt i32` bound), so the
+/// (`stmt/loops/length_hoist/` hoists `arr.length` into an `icmp slt i32` bound), so the
 /// bound is `[0, i32::MAX]`. That is a model assumption shared with the hoist:
 /// typed arrays and buffers cannot be longer, but a sparse JS array whose
 /// `length` is set past `2^31 - 1` is outside it for both.
@@ -592,7 +602,10 @@ fn squared_guard_fits(
         StepBy::Expr(Expr::Integer(n)) if (0..=I32_MAX).contains(n) => *n,
         StepBy::Expr(_) => return None,
     };
-    let Expr::Compare { op, left, right } = cond else {
+    let Expr::Compare {
+        op, left, right, ..
+    } = cond
+    else {
         return None;
     };
     if !matches!(op, CompareOp::Lt | CompareOp::Le) {
@@ -602,6 +615,7 @@ fn squared_guard_fits(
         op: BinaryOp::Mul,
         left: l,
         right: r,
+        ..
     } = left.as_ref()
     else {
         return None;
@@ -652,6 +666,7 @@ pub(crate) fn is_nonneg_exit_init(
         op: BinaryOp::Add | BinaryOp::Mul,
         left,
         right,
+        ..
     } = e
     else {
         return false;
@@ -667,7 +682,8 @@ pub(crate) fn is_nonneg_exit_init(
 /// int32 and whose init either fits i32 or is one non-negative `+`/`*`
 /// ([`is_nonneg_exit_init`]). Every exact value it can take that leaves i32
 /// is above `i32::MAX >= B`, so the guard is false for it: the overflow-exit
-/// lowering (`stmt/loops.rs`) leaves the loop instead of storing it.
+/// lowering (`stmt/loops/overflow_exit/lower.rs::lower_overflow_exit_for`)
+/// leaves the loop instead of storing it.
 ///
 /// Only a counter declared by the loop's own `let` qualifies — it is not
 /// observable after the loop — and nothing but the update may write it.
@@ -748,6 +764,7 @@ mod tests {
 
     fn bin(op: BinaryOp, l: Box<Expr>, r: Box<Expr>) -> Box<Expr> {
         Box::new(Expr::Binary {
+            byte_offset: 0,
             op,
             left: l,
             right: r,
@@ -788,11 +805,13 @@ mod tests {
             prefix: false,
         };
         let lt = Expr::Compare {
+            byte_offset: 0,
             op: CompareOp::Lt,
             left: lg(1),
             right: lg(2),
         };
         let le = Expr::Compare {
+            byte_offset: 0,
             op: CompareOp::Le,
             left: lg(1),
             right: lg(2),
@@ -801,6 +820,7 @@ mod tests {
         assert_eq!(for_step_fits(None, Some(&lt), &upd, &[], &mut r), Some(1));
         assert_eq!(for_step_fits(None, Some(&le), &upd, &[], &mut r), None);
         let small = Expr::Compare {
+            byte_offset: 0,
             op: CompareOp::Le,
             left: lg(1),
             right: Box::new(Expr::Integer(100)),
@@ -816,6 +836,7 @@ mod tests {
         // `for (…; j <= n; j += i)` with int32 `n` and `i`: `n + i` can exceed i32.
         let upd = Expr::LocalSet(1, bin(BinaryOp::Add, lg(1), lg(3)));
         let le = Expr::Compare {
+            byte_offset: 0,
             op: CompareOp::Le,
             left: lg(1),
             right: lg(2),
@@ -826,6 +847,7 @@ mod tests {
 
     fn let_counter(init: Expr) -> Stmt {
         Stmt::Let {
+            byte_offset: 0,
             id: 1,
             name: "i".to_string(),
             ty: perry_hir::types::Type::Any,
@@ -836,6 +858,7 @@ mod tests {
 
     fn square_guard(op: CompareOp, bound: Expr) -> Expr {
         Expr::Compare {
+            byte_offset: 0,
             op,
             left: bin(BinaryOp::Mul, lg(1), lg(1)),
             right: Box::new(bound),
@@ -934,6 +957,7 @@ mod tests {
         );
         // Not the whole condition.
         let conj = Expr::Logical {
+            byte_offset: 0,
             op: LogicalOp::And,
             left: Box::new(cond.clone()),
             right: Box::new(Expr::Bool(true)),
@@ -952,6 +976,7 @@ mod tests {
 
     fn length_bound(op: CompareOp) -> Expr {
         Expr::Compare {
+            byte_offset: 0,
             op,
             left: lg(1),
             right: Box::new(Expr::PropertyGet {
@@ -1009,6 +1034,7 @@ mod tests {
 
     fn square_guard_plain(op: CompareOp, bound: Expr) -> Expr {
         Expr::Compare {
+            byte_offset: 0,
             op,
             left: lg(1),
             right: Box::new(bound),

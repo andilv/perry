@@ -82,9 +82,8 @@ pub const NATIVE_MODULES: &[&str] = &[
     // #2875: internal module backing DisposableStack/AsyncDisposableStack
     // instance-method dispatch (no JS import surface).
     "__disposable__",
-    // Internal module backing the global `WebSocket` client's instance-method
-    // dispatch (perry-ext-ws; no JS import surface). npm `ws` compiles from
-    // source.
+    // Internal module backing the upgrade-path `Client` handle's instance
+    // methods (perry-ext-ws; no JS import surface).
     "__websocket__",
     "readline",       // line-by-line stdin reading
     "repl",           // REPL surface
@@ -462,6 +461,13 @@ const fn p_any(name: &'static str) -> ParamSpec {
         optional: false,
     }
 }
+
+/// `bcrypt.genSalt` / `genSaltSync`: rounds is optional (node defaults to 10).
+const BCRYPT_ROUNDS: ParamSpec = ParamSpec::Named {
+    name: "rounds",
+    ty: TypeSpec::Number,
+    optional: true,
+};
 
 /// #1843 — every `zlib.create*` Transform-stream factory shares the same
 /// shape: an optional `options` object in, a stream handle (`Any`) out.

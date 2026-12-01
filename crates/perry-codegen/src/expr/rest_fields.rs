@@ -1,4 +1,4 @@
-//! I32 at rest, PR C (representation RFC §10.7; DESIGN-n1-at-rest §4, §6):
+//! I32 at rest, PR C (`internals/representation.md` §7):
 //! the I32 field lanes of a class and every site of their keys.
 //!
 //! wpfacts (`rest_fields`) admits a class's I32-rep fields (`FactsField::rest`)
@@ -214,7 +214,8 @@ fn gated(ctx: &FnCtx<'_>, property: &str) -> bool {
 
 /// Is the read of `property` at `byte_offset` one a lane may reach: a lane
 /// key read at a site wpfacts lists (`ElisionFacts::rest_lane_reads`), or
-/// at a site without an offset (synthesized, which the facts cannot name)?
+/// or an unsited read (`Expr::property_get_unsited`, built after facts: no
+/// fact names it, so it may reach a lane)?
 fn gated_read(ctx: &FnCtx<'_>, property: &str, byte_offset: u32) -> bool {
     gated(ctx, property)
         && (byte_offset == 0 || ctx.wpfacts.rest_lane_reads.contains_key(&byte_offset))
@@ -228,7 +229,7 @@ fn site_slot(ctx: &FnCtx<'_>, property: &str, byte_offset: u32) -> Option<u32> {
         .rest_lane_reads
         .get(&byte_offset)
         .copied()
-        .filter(|&s| byte_offset != 0 && s < LANE_SLOTS && lanes_agree(ctx, property))
+        .filter(|&s| s < LANE_SLOTS && lanes_agree(ctx, property))
 }
 
 /// The lanes of program class `cid` as this module sees it: its local class,
@@ -242,7 +243,7 @@ fn class_lane_mask(ctx: &FnCtx<'_>, cid: u32) -> Option<u32> {
     names.extend(
         ctx.class_ids
             .iter()
-            .filter(|(name, &id)| id == cid && ctx.classes.contains_key(*name))
+            .filter(|&(ref name, &id)| id == cid && ctx.classes.contains_key(*name))
             .map(|(name, _)| name.clone()),
     );
     let mut mask: Option<u32> = None;
@@ -723,7 +724,7 @@ fn class_guard(ctx: &FnCtx<'_>, property: &str) -> Option<(Vec<u32>, u32)> {
         let name = wpfacts_access::class_name_of(ctx, cid).or_else(|| {
             ctx.class_ids
                 .iter()
-                .find(|(name, &id)| id == cid && ctx.classes.contains_key(*name))
+                .find(|&(ref name, &id)| id == cid && ctx.classes.contains_key(*name))
                 .map(|(name, _)| name.clone())
         })?;
         let class = ctx.classes.get(&name)?;

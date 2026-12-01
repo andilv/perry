@@ -67,6 +67,9 @@ pub(super) fn compile_module_init(
         } else {
             llmod.add_internal_global(&done_global, I64, "0");
         }
+        if super::ns_populate::standalone(hir, cross_module) {
+            super::ns_populate::declare_guard(llmod, module_prefix);
+        }
         let init_name = format!("{}__init", module_prefix);
         let init_body_name = format!("{}__init_body", module_prefix);
         let evaluate_name = format!("{}__init_evaluate", module_prefix);
@@ -295,6 +298,7 @@ pub(super) fn compile_module_init(
         crate::boxed_vars::collect_let_types_in_stmts(&hir.init, &mut init_local_types);
     }
     let mut ctx = FnCtx {
+        compound_get: None,
         for_in_facts: Default::default(),
         for_in_snapshots: Default::default(),
         for_in_keys_locals: Default::default(),
@@ -360,6 +364,7 @@ pub(super) fn compile_module_init(
         inline_ctor_return: Vec::new(),
         recv_run: None,
         recv_run_store_member: false,
+        fn_ctor_run: None,
         new_target_stack: Vec::new(),
         class_stack: Vec::new(),
         in_static_member: false,
@@ -433,7 +438,6 @@ pub(super) fn compile_module_init(
         namespace_member_nested: &cross_module.namespace_member_nested,
         cjs_interop_namespaces: &cross_module.cjs_interop_namespaces,
         namespace_member_origin_names: &cross_module.namespace_member_origin_names,
-        imported_async_funcs: &cross_module.imported_async_funcs,
         local_async_funcs: &cross_module.local_async_funcs,
         local_generator_funcs: &cross_module.local_generator_funcs,
         fixed_generator_funcs: &cross_module.fixed_generator_funcs,
@@ -563,6 +567,7 @@ pub(super) fn compile_module_init(
         fusible_uppercase_locals: init_native_facts.fusible_uppercase_locals().clone(),
         suffix_cursor_locals: init_native_facts.suffix_cursor_locals().clone(),
         suffix_cursors: std::collections::HashMap::new(),
+        utf16_cursors: std::collections::HashMap::new(),
         non_escaping_object_literals: init_native_facts.non_escaping_object_literals().clone(),
         non_escaping_object_literal_used_fields: init_native_facts
             .non_escaping_object_literal_used_fields()
@@ -700,15 +705,30 @@ pub(super) fn compile_module_init(
     let self_namespace_populated = cross_module.namespace_self_import
         && (!cross_module.namespace_entries.is_empty() || cross_module.is_dynamic_import_target)
         && !ctx.block().is_terminated();
-    if self_namespace_populated {
-        emit_namespace_populator(
-            &mut ctx,
+    super::ns_populate::define(
+        &mut ctx,
+        hir,
+        cross_module,
+        namespace_key_globals,
+        module_prefix,
+        output_type,
+    );
+    let ns_standalone = super::ns_populate::standalone(hir, cross_module);
+    let populate = |ctx: &mut FnCtx<'_>| match ns_standalone {
+        true => ctx
+            .block()
+            .call_void(&format!("{module_prefix}__ns_populate"), &[]),
+        false => emit_namespace_populator(
+            ctx,
             &cross_module.namespace_entries,
             namespace_key_globals,
             module_prefix,
             output_type,
             cross_module.namespace_adopts_cjs_exports,
-        );
+        ),
+    };
+    if self_namespace_populated {
+        populate(&mut ctx);
     }
     crate::expr::agent_ptr::begin_activation(&mut ctx);
     stmt::lower_top_level_stmts(&mut ctx, &hir.init)
@@ -735,14 +755,7 @@ pub(super) fn compile_module_init(
         && (!cross_module.namespace_entries.is_empty() || cross_module.is_dynamic_import_target)
         && !ctx.block().is_terminated()
     {
-        emit_namespace_populator(
-            &mut ctx,
-            &cross_module.namespace_entries,
-            namespace_key_globals,
-            module_prefix,
-            output_type,
-            cross_module.namespace_adopts_cjs_exports,
-        );
+        populate(&mut ctx);
     }
 
     if !ctx.block().is_terminated() {

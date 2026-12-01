@@ -391,10 +391,25 @@ impl<'a> Proof<'a> {
                 }
                 one(Origin::Function(*func_id))
             }
+            // A namespace pair exists only for a member no program write
+            // replaces (`patched_builtin_call.rs`); without dynamic code its
+            // generic arm calls the original builtin, which the intrinsic is.
             Expr::Conditional {
                 condition,
                 then_expr,
                 else_expr,
+                ..
+            } if matches!(condition.as_ref(), Expr::NamespacePatched(ns)
+                if perry_hir::namespace_pairs::pair_callee(ns, then_expr).is_some())
+                && !perry_hir::has_deferred_dynamic_code_sites() =>
+            {
+                self.expr(else_expr, function)
+            }
+            Expr::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+                ..
             } => {
                 self.expr(condition, function);
                 let mut v = self.expr(then_expr, function);
@@ -434,7 +449,7 @@ impl<'a> Proof<'a> {
                 }
                 self.read(&o, Some(property), false)
             }
-            Expr::IndexGet { object, index, .. } => {
+            Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
                 let o = self.expr(object, function);
                 self.changed |= join(self.property_receivers.entry(site).or_default(), o.clone());
                 self.expr(index, function);
@@ -487,11 +502,12 @@ impl<'a> Proof<'a> {
                 }
                 v
             }
-            Expr::Call { callee, args, .. } => {
+            Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } => {
                 let c = self.expr(callee, function);
                 let a: Vec<_> = args.iter().map(|a| self.expr(a, function)).collect();
                 let receiver = if let Expr::PropertyGet { object, .. }
-                | Expr::IndexGet { object, .. } = callee.as_ref()
+                | Expr::IndexGet { object, .. }
+                | Expr::RegionOut { object, .. } = callee.as_ref()
                 {
                     self.expr(object, function)
                 } else {
@@ -539,8 +555,9 @@ impl<'a> Proof<'a> {
                 one(Origin::Object(site))
             }
             Expr::Delete(operand) => {
-                if let Expr::PropertyGet { object, .. } | Expr::IndexGet { object, .. } =
-                    operand.as_ref()
+                if let Expr::PropertyGet { object, .. }
+                | Expr::IndexGet { object, .. }
+                | Expr::RegionOut { object, .. } = operand.as_ref()
                 {
                     let o = self.expr(object, function);
                     self.escape(&o);
@@ -587,6 +604,15 @@ impl<'a> Proof<'a> {
                 }
                 o
             }
+            // ToObject keeps an object's identity; a primitive becomes a wrapper.
+            Expr::ObjectCoerce(value) => self
+                .expr(value, function)
+                .into_iter()
+                .map(|origin| match origin {
+                    Origin::Undefined | Origin::Primitive | Origin::Numeric => Origin::Unknown,
+                    origin => origin,
+                })
+                .collect(),
             // These operations inspect data but do not let a callback escape.
             Expr::Binary { .. }
             | Expr::Compare { .. }
@@ -642,7 +668,7 @@ impl<'a> Proof<'a> {
             Stmt::Expr(e) => {
                 self.expr(e, f);
             }
-            Stmt::Return(e) => {
+            Stmt::Return(e, _) => {
                 let v = e
                     .as_ref()
                     .map_or_else(|| one(Origin::Undefined), |e| self.expr(e, f));
@@ -721,6 +747,7 @@ impl<'a> Proof<'a> {
             Stmt::Switch {
                 discriminant,
                 cases,
+                ..
             } => {
                 self.expr(discriminant, f);
                 for c in cases {
@@ -830,7 +857,7 @@ impl PropertyOrigins<'_> {
         // cursor. Every reaching value still proves its property spelling:
         // numbers and undefined cannot name a native instance API. Unknown
         // assignments or escaped function parameters prevent this proof.
-        if let Expr::IndexGet { index, .. } = expr {
+        if let Expr::IndexGet { index, .. } | Expr::RegionOut { index, .. } = expr {
             if let Expr::LocalGet(id) = index.as_ref() {
                 if self.0.locals.get(id).is_some_and(|value| {
                     !value.is_empty()
@@ -934,6 +961,20 @@ mod tests {
         ] { assert!(uses(source) > 0, "{source}"); }
     }
     #[test]
+    fn object_coercion_keeps_namespace_identity_and_refuses_wrappers() {
+        assert_eq!(
+            uses("const fs = require('fs'); Object.getOwnPropertyDescriptor(Object(fs), 'readFileSync');"),
+            0
+        );
+        for source in [
+            "Object.getOwnPropertyDescriptor(Object('x'), 'constructor');",
+            "Object.getOwnPropertyDescriptor(Object(Object), 'getPrototypeOf');",
+            "const fs = require('fs'); globalThis.f(Object(fs)); Object.getOwnPropertyDescriptor(fs, 'readFileSync');",
+        ] {
+            assert!(uses(source) > 0, "{source}");
+        }
+    }
+    #[test]
     fn exported_descriptor_helpers_keep_unknown_call_arguments() {
         for source in [
             "import fs from 'fs'; export function descriptor(o) { return Object.getOwnPropertyDescriptor(o, 'readFileSync'); } descriptor(fs);",
@@ -963,6 +1004,28 @@ mod tests {
             .replace("__importStar", "namespaceCopy")
             .replace("__setModuleDefault", "setDefault");
         assert_eq!(uses(&renamed), 0);
+    }
+    #[test]
+    fn namespace_pairs_prove_through_their_intrinsic_arm() {
+        let source = include_str!("../../../../tests/fixtures/cjs_closed_support/02-wc.cjs");
+        let mut pairs = perry_hir::PatchedBuiltins::new();
+        pairs.namespace_pairs = true;
+        perry_hir::set_patched_builtins(std::sync::Arc::new(pairs));
+        let mut module = lowered(source);
+        perry_hir::clear_patched_builtins();
+        let mut paired = false;
+        perry_hir::tdz_check::for_each_module_expr(&module, &mut |e| {
+            paired |= matches!(e, Expr::NamespacePatched(ns) if ns == "Object");
+        });
+        assert!(
+            paired,
+            "the fixture's descriptor call is not lowered as a pair"
+        );
+        refine(&mut module);
+        assert_eq!(
+            module.class_family_syntax.unwrap().module_capability_uses,
+            0
+        );
     }
     #[test]
     fn closed_wrappers_keep_commonjs_identity_without_the_loader_import() {

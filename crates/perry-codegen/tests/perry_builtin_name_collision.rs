@@ -55,7 +55,6 @@ fn base_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -132,6 +131,7 @@ fn call_extern(name: &str, args: Vec<Expr>) -> Stmt {
 
 fn module_with(imports: Vec<Import>, init: Vec<Stmt>) -> Module {
     Module {
+        byte_offset: 0,
         name: "app.ts".to_string(),
         imports,
         exports: Vec::new(),

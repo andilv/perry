@@ -51,7 +51,7 @@ pub(super) fn writable_sync(stream: f64) -> bool {
 
 /// `writable.write(chunk, encoding, cb)`.
 pub(super) fn write_writable_chunk(stream: f64, chunk: f64, enc: f64, cb: f64) -> f64 {
-    if stream_hidden_ended(stream)
+    if writable_side_ended(stream)
         || has_truthy_hidden(stream, hidden_transform_end_pending_key())
         || has_truthy_hidden(stream, hidden_transform_finishing_key())
     {
@@ -216,7 +216,7 @@ fn after_write(stream: f64, callback: f64) {
     let callback = scope.root_nanbox_f64(callback);
     if writable_length(s.get_nanbox_f64()) == 0.0 {
         let should_emit_drain = writable_need_drain_raw(s.get_nanbox_f64())
-            && !stream_hidden_ended(s.get_nanbox_f64())
+            && !writable_side_ended(s.get_nanbox_f64())
             && !has_truthy_hidden(s.get_nanbox_f64(), hidden_transform_end_pending_key())
             && !has_truthy_hidden(s.get_nanbox_f64(), hidden_stream_pipe_end_pending_key())
             && !has_truthy_hidden(s.get_nanbox_f64(), hidden_transform_finishing_key())
@@ -340,14 +340,12 @@ fn requeue_front(stream: f64, records: *const crate::array::ArrayHeader, from: u
     );
     let mut merged = scope.root_raw_mut_ptr(crate::array::js_array_alloc(len - from));
     for i in from..len {
-        let value = crate::array::js_array_get_f64(
-            records.get_raw_const_ptr::<crate::array::ArrayHeader>(),
-            i,
-        );
-        let grown = crate::array::js_array_push_f64(
-            merged.get_raw_mut_ptr::<crate::array::ArrayHeader>(),
-            value,
-        );
+        let value = records.with_const_ptr::<crate::array::ArrayHeader, _>(|r| {
+            crate::array::js_array_get_f64(r, i)
+        });
+        let grown = merged.with_mut_ptr::<crate::array::ArrayHeader, _>(|m| {
+            crate::array::js_array_push_f64(m, value)
+        });
         merged = scope.root_raw_mut_ptr(grown);
     }
     let later_raw = raw_ptr_from_value(later.get_nanbox_f64());
@@ -358,17 +356,16 @@ fn requeue_front(stream: f64, records: *const crate::array::ArrayHeader, from: u
                 raw_ptr_from_value(later.get_nanbox_f64()) as *const crate::array::ArrayHeader,
                 i,
             );
-            let grown = crate::array::js_array_push_f64(
-                merged.get_raw_mut_ptr::<crate::array::ArrayHeader>(),
-                value,
-            );
+            let grown = merged.with_mut_ptr::<crate::array::ArrayHeader, _>(|m| {
+                crate::array::js_array_push_f64(m, value)
+            });
             merged = scope.root_raw_mut_ptr(grown);
         }
     }
     set_hidden_value(
         s.get_nanbox_f64(),
         hidden_writable_buffered_key(),
-        box_pointer(merged.get_raw_const_ptr::<crate::array::ArrayHeader>() as *const u8),
+        merged.with_const_ptr::<crate::array::ArrayHeader, _>(|m| box_pointer(m as *const u8)),
     );
 }
 

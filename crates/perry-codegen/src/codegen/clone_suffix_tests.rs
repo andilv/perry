@@ -34,6 +34,7 @@ fn ir_opts() -> CompileOptions {
 
 fn number_param(id: u32, name: &str) -> Param {
     Param {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         ty: Type::Number,
@@ -49,21 +50,27 @@ fn number_param(id: u32, name: &str) -> Param {
 /// and `$generic` bodies.
 fn candidate_fn(id: u32, name: &str, op: BinaryOp) -> Function {
     Function {
+        byte_offset: 0,
         id,
         name: name.to_string(),
         type_params: Vec::new(),
         params: vec![number_param(10, "a"), number_param(11, "b")],
         return_type: Type::Number,
-        body: vec![Stmt::Return(Some(Expr::Binary {
-            op,
-            left: Box::new(Expr::LocalGet(10)),
-            right: Box::new(Expr::LocalGet(11)),
-        }))],
+        body: vec![Stmt::Return(
+            Some(Expr::Binary {
+                byte_offset: 0,
+                op,
+                left: Box::new(Expr::LocalGet(10)),
+                right: Box::new(Expr::LocalGet(11)),
+            }),
+            0,
+        )],
         is_async: false,
         is_generator: false,
         is_strict: true,
         was_plain_async: false,
         was_unrolled: false,
+        construct_only: false,
         is_exported: false,
         captures: Vec::new(),
         decorators: Vec::new(),
@@ -72,6 +79,7 @@ fn candidate_fn(id: u32, name: &str, op: BinaryOp) -> Function {
 
 fn module_with(functions: Vec<Function>) -> Module {
     Module {
+        byte_offset: 0,
         name: "clone_suffix.ts".to_string(),
         imports: Vec::new(),
         requested_modules: Vec::new(),

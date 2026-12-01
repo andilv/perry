@@ -95,7 +95,6 @@ fn entry_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
         imported_enums: Vec::new(),
-        imported_async_funcs: std::collections::HashSet::new(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -137,6 +136,7 @@ fn entry_opts() -> CompileOptions {
 
 fn module_with_init(name: &str, init: Vec<Stmt>) -> Module {
     Module {
+        byte_offset: 0,
         name: name.to_string(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -338,6 +338,7 @@ fn concat_accumulator_is_rooted_and_written_back() {
             callee: Box::new(Expr::PropertyGet {
                 byte_end: 0,
                 object: Box::new(Expr::Binary {
+                    byte_offset: 0,
                     op: perry_hir::BinaryOp::Add,
                     left: Box::new(Expr::String("a".to_string())),
                     right: Box::new(Expr::String("b".to_string())),
@@ -403,6 +404,7 @@ fn string_method_with_non_allocating_args_emits_no_rooting_calls() {
             callee: Box::new(Expr::PropertyGet {
                 byte_end: 0,
                 object: Box::new(Expr::Binary {
+                    byte_offset: 0,
                     op: perry_hir::BinaryOp::Add,
                     left: Box::new(Expr::String("a".to_string())),
                     right: Box::new(Expr::String("b".to_string())),
@@ -707,6 +709,7 @@ fn registered_root_operands_are_reloaded_rather_than_rooted() {
 /// the sibling was a `number`-returning call whose body allocated.
 fn allocating_numeric() -> Expr {
     Expr::Binary {
+        byte_offset: 0,
         op: perry_hir::BinaryOp::Sub,
         left: Box::new(allocating()),
         right: Box::new(Expr::Number(0.0)),
@@ -755,6 +758,7 @@ fn init_ir_slices_only_the_function_under_test() {
     let ir = ir_for(
         "scope_check.ts",
         vec![Stmt::Expr(Expr::Binary {
+            byte_offset: 0,
             op: perry_hir::BinaryOp::Add,
             left: Box::new(Expr::String("acc:".to_string())),
             right: Box::new(allocating_numeric()),
@@ -797,6 +801,7 @@ fn string_literal_concat_operand_is_re_derived_below_the_allocating_sibling() {
     let ir = ir_for(
         "concat_reload.ts",
         vec![Stmt::Expr(Expr::Binary {
+            byte_offset: 0,
             op: perry_hir::BinaryOp::Add,
             left: Box::new(Expr::String("acc:".to_string())),
             right: Box::new(allocating_numeric()),
@@ -887,9 +892,11 @@ fn string_literal_concat_operand_is_not_re_derived_when_nothing_collects() {
     let ir = ir_for(
         "concat_noreload.ts",
         vec![Stmt::Expr(Expr::Binary {
+            byte_offset: 0,
             op: perry_hir::BinaryOp::Add,
             left: Box::new(Expr::String("acc:".to_string())),
             right: Box::new(Expr::Compare {
+                byte_offset: 0,
                 op: perry_hir::CompareOp::Lt,
                 left: Box::new(Expr::Number(1.0)),
                 right: Box::new(Expr::Number(2.0)),
@@ -1088,6 +1095,7 @@ fn wtf8_operand_ir() -> String {
     ir_for(
         "wtf8_operand.ts",
         vec![Stmt::Expr(Expr::Binary {
+            byte_offset: 0,
             op: perry_hir::BinaryOp::Add,
             left: Box::new(Expr::WtfString(vec![0xED, 0xA0, 0x80])),
             right: Box::new(allocating_numeric()),
@@ -1201,6 +1209,7 @@ fn wtf8_operand_is_re_derived(f: &str) -> Result<(), String> {
 fn module_with_new_running_ctor(name: &str) -> Module {
     let mut module = module_with_new(name, Vec::new());
     module.classes[0].fields = vec![perry_hir::ClassField {
+        byte_offset: 0,
         origin: perry_hir::ClassFieldOrigin::Definition,
         name: "v".to_string(),
         key_expr: None,
@@ -1803,6 +1812,7 @@ fn a_put_value_set_key_is_re_derived_below_the_value() {
         "put_value_set_key.ts",
         vec![
             Stmt::Let {
+                byte_offset: 0,
                 id: 0,
                 name: "o".to_string(),
                 ty: perry_hir::types::Type::Any,

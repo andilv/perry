@@ -129,7 +129,7 @@ pub(crate) fn plain_call_spread_source(value: f64) -> Option<*const ArrayHeader>
 /// Non-allocating and never invokes user code (an own `[Symbol.iterator]` is
 /// probed for existence, not read), so the decision itself is unobservable and
 /// the protocol arm still performs `GetIterator` exactly once.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_destructure_needs_iterator(value: f64) -> i32 {
     i32::from(dense_spread_source(value).is_none())
 }
@@ -255,7 +255,7 @@ pub(crate) fn flattenable_array_ptr(value: f64) -> *const ArrayHeader {
 
 /// `Array.prototype.flat(depth)` — flatten up to `depth` levels deep
 /// (ECMA-262 §23.1.3.10).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_flat_depth(arr: *const ArrayHeader, depth: f64) -> *mut ArrayHeader {
     let arr = clean_arr_ptr(arr);
     if arr.is_null() {
@@ -280,17 +280,25 @@ pub extern "C" fn js_array_flat_depth(arr: *const ArrayHeader, depth: f64) -> *m
     let scope = crate::gc::RuntimeHandleScope::new();
     let arr_handle = scope.root_raw_mut_ptr(arr as *mut ArrayHeader);
     let result = js_array_alloc(0);
-    unsafe { js_array_flat_into(result, arr_handle.get_raw_mut_ptr::<ArrayHeader>(), levels) }
+    unsafe {
+        arr_handle.with_mut_ptr::<ArrayHeader, _>(|arr_handle_ptr| {
+            js_array_flat_into(result, arr_handle_ptr, levels)
+        })
+    }
 }
 
 /// Generic `Array.prototype.flat.call(receiver, depth?)` entry. The receiver is
 /// first converted with ToObject/LengthOfArrayLike while preserving holes, then
 /// flattened as an Array. `undefined` (whether omitted or explicitly supplied)
 /// selects the specification default depth of one.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_arraylike_flat(receiver: f64, depth: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let receiver_handle = scope.root_nanbox_f64(receiver);
+    // ToObject(this) precedes ToNumber(depth), so a nullish receiver throws
+    // before depth's valueOf runs; boxing allocates, so depth is rooted first.
+    let depth_handle = scope.root_nanbox_f64(depth);
+    let receiver_handle = scope.root_nanbox_f64(super::generic::to_object(receiver));
+    let depth = depth_handle.get_nanbox_f64();
     let depth = if depth.to_bits() == crate::value::TAG_UNDEFINED {
         1.0
     } else {
@@ -370,7 +378,7 @@ unsafe fn js_array_flat_into(
 /// Flatten an array of arrays into a single array (depth=1).
 /// For each element: if it's an array pointer (NaN-boxed with POINTER_TAG or raw pointer),
 /// append all its elements; otherwise append the element directly.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_flat(arr: *const ArrayHeader) -> *mut ArrayHeader {
     // One level of the rooted walk: it reads a sparse or otherwise exotic
     // source (and sub-array) by HasProperty / Get, and re-reads the source
@@ -388,7 +396,7 @@ pub extern "C" fn js_array_flat(arr: *const ArrayHeader) -> *mut ArrayHeader {
 /// inspect the tag bits before stripping. The codegen emits this call
 /// for the `[..x]` single-spread fast path in
 /// `crates/perry-codegen/src/expr/objects_arrays_lit.rs`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_clone_for_spread(boxed: f64) -> *mut ArrayHeader {
     super::iterator::array_from_spread_value(boxed)
 }
@@ -397,7 +405,7 @@ pub extern "C" fn js_array_clone_for_spread(boxed: f64) -> *mut ArrayHeader {
 /// Extracts the array pointer from the NaN-boxed value and creates a shallow copy.
 /// If the value is not a valid array pointer, returns an empty array.
 /// Also handles Sets (via registry check) — converts Set to Array transparently.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
     // Strip a NaN-box tag for the registry/string checks below; the
     // raw_addr path is reused for typed-array / Buffer / string
@@ -562,7 +570,8 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
                     // / `Array.from(buf.values())` produced an empty array even though
                     // `.next()` and `for...of` already worked.
                     || (*obj).class_id == crate::buffer::BUFFER_ITERATOR_CLASS_ID
-                    || (*obj).class_id == crate::regex::REGEXP_STRING_ITERATOR_CLASS_ID;
+                    || (*obj).class_id == crate::regex::REGEXP_STRING_ITERATOR_CLASS_ID
+                    || (*obj).class_id == crate::url::search_params_iter::URL_SEARCH_PARAMS_ITERATOR_CLASS_ID;
                 let is_iterable = is_array_iterator || {
                     let iter_sym = crate::symbol::well_known_symbol("iterator");
                     if iter_sym.is_null() {
@@ -665,7 +674,7 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
 /// reads back as an array pointer when iterated. This eagerly materializes
 /// the iterator (Perry has no generic iterator protocol yet) so a `for...of`
 /// loop over the result walks it as a normal array via `length`/`arr[i]`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_entries(arr: *const ArrayHeader) -> *mut ArrayHeader {
     let arr = clean_arr_ptr(arr);
     if arr.is_null() {
@@ -732,7 +741,7 @@ pub extern "C" fn js_array_entries(arr: *const ArrayHeader) -> *mut ArrayHeader 
 }
 
 /// `arr.keys()` — return a new array of indices [0, 1, ..., length-1].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_keys(arr: *const ArrayHeader) -> *mut ArrayHeader {
     let arr = clean_arr_ptr(arr);
     if arr.is_null() {
@@ -767,7 +776,7 @@ pub extern "C" fn js_array_keys(arr: *const ArrayHeader) -> *mut ArrayHeader {
 /// `arr.values()` — return a shallow copy of the array.
 /// (In JS this returns an iterator; Perry materializes it as a clone so
 /// `for...of` over the result iterates the values eagerly.)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn js_array_values(arr: *const ArrayHeader) -> *mut ArrayHeader {
     let arr = clean_arr_ptr(arr);
     if arr.is_null() {

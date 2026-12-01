@@ -4,6 +4,17 @@
 
 // NaN-boxing constants (matching perry-runtime/src/value.rs)
 const __hostGlobal = globalThis;
+// The program shares the host Math and JSON and may replace their members (#15104).
+// The glue's own arithmetic and formatting call the originals, captured before any
+// program code runs. The math_* / json_* bridges keep reading the live members: a call
+// bound to the intrinsic still reaches a replacement the compiler cannot see (eval).
+const __Math = Object.fromEntries(Object.getOwnPropertyNames(Math).map((k) => [k, Math[k]]));
+const __JSON = { parse: JSON.parse, stringify: JSON.stringify };
+
+// The runtime calls functions and checks own keys through these: a program may overwrite
+// `Function.prototype.call` / `apply`, `Object.prototype.hasOwnProperty` or `Reflect.apply`.
+const __reflectApply = Reflect.apply;
+const __hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
 
 const TAG_UNDEFINED = 0x7FFC_0000_0000_0001n;
 const TAG_NULL      = 0x7FFC_0000_0000_0002n;
@@ -27,8 +38,23 @@ function u64ToF64(u) { _u64[0] = u; return _f64[0]; }
 // Without this, V8/SpiderMonkey auto-coerce `undefined` via BigInt(undefined) and
 // throw "Cannot convert undefined to a BigInt". `prefix` is the count of leading
 // args already on the call (e.g. 1 for the receiver, or closure capture count).
-function __padBigintArgs(fn, prefix, bigintArgs) {
-  const need = Math.max(0, (fn.length | 0) - (prefix | 0));
+// A function with a rest parameter exports its slot as `__wasm_rest_<index>`; the
+// arguments from that slot on become one array, as a direct call packs them. The last
+// `caps` arguments are a class's captures, the constructor's last parameters.
+function __padBigintArgs(fn, prefix, bigintArgs, caps = 0) {
+  const rest = wasmInstance?.exports['__wasm_rest_' + fn.name];
+  const captures = bigintArgs.splice(bigintArgs.length - caps);
+  if (rest) {
+    const at = __Math.max(0, rest.value - (prefix | 0));
+    while (bigintArgs.length < at) bigintArgs.push(TAG_UNDEFINED);
+    bigintArgs.push(__jsValueToBits(bigintArgs.splice(at).map(__bitsToJsValue)));
+  } else if (caps > 0) {
+    const own = fn.length - (prefix | 0) - caps;
+    while (bigintArgs.length < own) bigintArgs.push(TAG_UNDEFINED);
+    bigintArgs.length = own;
+  }
+  bigintArgs.push(...captures);
+  const need = __Math.max(0, (fn.length | 0) - (prefix | 0));
   while (bigintArgs.length < need) bigintArgs.push(TAG_UNDEFINED);
   return bigintArgs;
 }
@@ -64,12 +90,16 @@ const stringTable = [];
 const handleStore = new Map();
 let nextHandleId = 1;
 const objectHandles = new WeakMap();
+// A Map, not the WeakMap: a registered symbol cannot be a weak key.
+const symbolHandles = new Map();
 
 function allocHandle(obj) {
   const reference = obj !== null && (typeof obj === 'object' || typeof obj === 'function');
   if (reference && objectHandles.has(obj)) return objectHandles.get(obj);
+  if (typeof obj === 'symbol' && symbolHandles.has(obj)) return symbolHandles.get(obj);
   const id = nextHandleId++;
   if (reference) objectHandles.set(obj, id);
+  else if (typeof obj === 'symbol') symbolHandles.set(obj, id);
   handleStore.set(id, obj);
   return id;
 }
@@ -119,7 +149,7 @@ function fromJsValue(v) {
 // in an async loop that reads builtins.
 let __globalThisBoxed;
 function globalThisValue() {
-  if (__globalThisBoxed === undefined) __globalThisBoxed = fromJsValue(globalThis);
+  if (__globalThisBoxed === undefined) __globalThisBoxed = fromJsValue(__hostGlobal);
   return __globalThisBoxed;
 }
 
@@ -360,7 +390,7 @@ function buildImports() {
         const arr = getHandle(handle);
         if (!arr) return nanboxString(allocHandle(''));
         const sep = getString(separator);
-        const result = arr.map(v => typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)).join(sep);
+        const result = arr.map(v => typeof v === 'object' && v !== null ? __JSON.stringify(v) : String(v)).join(sep);
         stringTable.push(result);
         return nanboxString(stringTable.length - 1);
       },
@@ -668,11 +698,12 @@ function buildImports() {
       class_new: (classNameVal, fieldCount) => {
         return nanboxPointer(allocHandle(__classInstance(getString(classNameVal))));
       },
-      // class_set_method(class_id_str, method_name_str, func_table_idx)
-      class_set_method: (classId, methodName, funcIdx) => {
+      // class_set_method(class_id_str, method_name_str, func_table_idx, proto_kind)
+      class_set_method: (classId, methodName, funcIdx, protoKind) => {
         const cls = getString(classId);
+        const name = getString(methodName);
         if (!classMethodTable[cls]) classMethodTable[cls] = {};
-        classMethodTable[cls][getString(methodName)] = funcIdx | 0;
+        classMethodTable[cls][name] = new __FnInfo(name, 0, protoKind, funcIdx);
       },
       // class_call_method(handle, method_name_id, args_array_handle) -> result
       // method_name_id is a plain f64 string table index (not NaN-boxed).
@@ -686,7 +717,7 @@ function buildImports() {
           while (cls) {
             const methods = classMethodTable[cls];
             if (methods && mname in methods) {
-              const fn = wasmInstance?.exports.__indirect_function_table?.get(methods[mname]);
+              const fn = wasmInstance?.exports.__indirect_function_table?.get(methods[mname].funcIdx);
               if (fn) {
                 const args = getHandle(argsHandle) || [];
                 // Pad for omitted TS optional params (Issue #1035).
@@ -724,7 +755,7 @@ function buildImports() {
           setTextColor: "perry_ui_button_set_text_color", setImage: "perry_ui_button_set_image",
           // Canvas
           fillRect: "perry_ui_canvas_fill_rect", strokeRect: "perry_ui_canvas_stroke_rect",
-          clearRect: "perry_ui_canvas_clear_rect", setFillColor: "perry_ui_canvas_set_fill_color",
+          clearRect: "perry_ui_canvas_clear_rect", fillGradient: "perry_ui_canvas_fill_gradient", setFillColor: "perry_ui_canvas_set_fill_color",
           setStrokeColor: "perry_ui_canvas_set_stroke_color", beginPath: "perry_ui_canvas_begin_path",
           moveTo: "perry_ui_canvas_move_to", lineTo: "perry_ui_canvas_line_to",
           arc: "perry_ui_canvas_arc", closePath: "perry_ui_canvas_close_path",
@@ -772,36 +803,12 @@ function buildImports() {
         const obj = getHandle(handle);
         if (!obj) return u64ToF64(TAG_UNDEFINED);
         const fname = getString(name);
-        // Check for compiled getter method — WASM uses i64 (BigInt)
-        if (__classOf(obj)) {
-          let cls = __classOf(obj);
-          while (cls) {
-            const methods = classMethodTable[cls];
-            if (methods && ('__get_' + fname) in methods) {
-              const fn = wasmInstance?.exports.__indirect_function_table?.get(methods['__get_' + fname]);
-              if (fn) return u64ToF64(fn(f64ToU64(handle)));
-            }
-            cls = classParentTable[cls] || null;
-          }
-        }
         return fromJsValue(obj[fname]);
       },
       class_set_field: (handle, name, value) => {
         const obj = getHandle(handle);
         if (!obj) return;
         const fname = getString(name);
-        // Check for compiled setter method — WASM uses i64 (BigInt)
-        if (__classOf(obj)) {
-          let cls = __classOf(obj);
-          while (cls) {
-            const methods = classMethodTable[cls];
-            if (methods && ('__set_' + fname) in methods) {
-              const fn = wasmInstance?.exports.__indirect_function_table?.get(methods['__set_' + fname]);
-              if (fn) { fn(f64ToU64(handle), f64ToU64(value)); return; }
-            }
-            cls = classParentTable[cls] || null;
-          }
-        }
         obj[fname] = toJsValue(value);
       },
       class_set_static: (classId, name, value) => {
@@ -1217,7 +1224,7 @@ function buildImports() {
         if (!cb || !wasmInstance) return 0;
         const id = setTimeout(() => {
           const fn = wasmInstance.exports.__indirect_function_table?.get(cb.funcIdx | 0);
-          if (fn) fn(...cb.captures); // captures are already BigInt
+          if (fn) fn(...__padBigintArgs(fn, 0, [...cb.captures])); // captures are already BigInt
         }, delay);
         return id;
       },
@@ -1226,7 +1233,7 @@ function buildImports() {
         if (!cb || !wasmInstance) return 0;
         const id = setInterval(() => {
           const fn = wasmInstance.exports.__indirect_function_table?.get(cb.funcIdx | 0);
-          if (fn) fn(...cb.captures); // captures are already BigInt
+          if (fn) fn(...__padBigintArgs(fn, 0, [...cb.captures])); // captures are already BigInt
         }, delay);
         return id;
       },
@@ -1383,7 +1390,7 @@ function buildImports() {
         const newP = p.then(val => {
           if (cb && wasmInstance) {
             const fn = wasmInstance.exports.__indirect_function_table?.get(cb.funcIdx | 0);
-            if (fn) return u64ToF64(fn(...cb.captures, __jsValueToBits(val)));
+            if (fn) return u64ToF64(fn(...__padBigintArgs(fn, 0, [...cb.captures, __jsValueToBits(val)])));
           }
           return fromJsValue(val);
         });
@@ -1412,7 +1419,7 @@ function buildImports() {
         const name = stringTable[nameId | 0];
         const argc = argCount | 0;
         const base = baseAddr | 0;
-        const u64View = new BigUint64Array(wasmMemory.buffer, base, Math.max(argc, 1));
+        const u64View = new BigUint64Array(wasmMemory.buffer, base, __Math.max(argc, 1));
         const args = [];
         for (let i = 0; i < argc; i++) args.push(__bitsToJsValue(u64View[i]));
         let result;
@@ -1441,7 +1448,7 @@ function buildImports() {
         const name = stringTable[nameId | 0];
         const argc = argCount | 0;
         const base = baseAddr | 0;
-        const u64View = new BigUint64Array(wasmMemory.buffer, base, Math.max(argc, 1));
+        const u64View = new BigUint64Array(wasmMemory.buffer, base, __Math.max(argc, 1));
         const args = [];
         for (let i = 0; i < argc; i++) args.push(__bitsToJsValue(u64View[i]));
         const fn = __memDispatch[name];
@@ -1524,14 +1531,33 @@ const __NON_I64_RETURN_IMPORTS = new Set([
 // "Cannot convert a BigInt value to a number" on the very first call
 // (instances 2/3 reproduce as soon as `_start` invokes `class_set_method`
 // via `mem_call`).
+// An import argument's i64 bits as the f64 the runtime reads them as.
+function __i64ArgToF64(a) {
+  if (typeof a !== 'bigint') return a;
+  _u64[0] = a; return _f64[0];
+}
 function wrapForI64(fn, coerceNumberToBigInt = true) {
   if (fn.__rawBigint === true) return fn;
+  // The converted arguments go to `fn` as call arguments, never through an array
+  // of numbers: V8 may store such an array as doubles and silence a NaN's payload
+  // there, which turned a NaN-boxed string argument into NaN once the page was hot.
+  // The arrays for longer calls hold `undefined` first, so they never become doubles.
+  // WebAssembly calls an import without a receiver, so `fn` needs none.
   return function(...args) {
-    const convertedArgs = args.map(a => {
-      if (typeof a === 'bigint') { _u64[0] = a; return _f64[0]; }
-      return a;
-    });
-    const result = fn.apply(this, convertedArgs);
+    const c = __i64ArgToF64;
+    let result;
+    switch (args.length) {
+      case 0: result = fn(); break;
+      case 1: result = fn(c(args[0])); break;
+      case 2: result = fn(c(args[0]), c(args[1])); break;
+      case 3: result = fn(c(args[0]), c(args[1]), c(args[2])); break;
+      case 4: result = fn(c(args[0]), c(args[1]), c(args[2]), c(args[3])); break;
+      default: {
+        const convertedArgs = new Array(args.length).fill(undefined);
+        for (let i = 0; i < args.length; i++) convertedArgs[i] = c(args[i]);
+        result = __reflectApply(fn, undefined, convertedArgs);
+      }
+    }
     if (typeof result === 'bigint') return result;
     if (typeof result === 'number') {
       // #1049 instance 1: this wrapper exists because most callees here are
@@ -1542,7 +1568,7 @@ function wrapForI64(fn, coerceNumberToBigInt = true) {
       // payloads) via bit-reinterpret. Skipped for non-i64-return imports
       // (#1049 instances 2/3) — those declare i32/f64 returns and would
       // reject a BigInt with the inverse error.
-      if (coerceNumberToBigInt && Number.isInteger(result) && Math.abs(result) < 2147483648) {
+      if (coerceNumberToBigInt && Number.isInteger(result) && __Math.abs(result) < 2147483648) {
         return BigInt(result);
       }
       if (!coerceNumberToBigInt) return result;
@@ -1565,7 +1591,7 @@ function wrapFfiForI64(fn) {
   if (fn.__rawBigint === true) return fn;
   return function(...args) {
     const convertedArgs = args.map(a => (typeof a === 'bigint') ? __bitsToJsValue(a) : a);
-    const result = fn.apply(this, convertedArgs);
+    const result = __reflectApply(fn, this, convertedArgs);
     if (typeof result === 'bigint') return result;
     if (typeof result === 'number') {
       // #1049 instance 1: the WASM import side declares these as `i64`
@@ -1627,20 +1653,68 @@ function wrapImportsForI64(imports) {
   return wrapped;
 }
 
+// The key of a cell's dead-zone mark: a symbol, which no property of a program's can be.
+const __tdz = Symbol('perry.tdz');
+function __throwDeadZone(name) {
+  throw new ReferenceError(`Cannot access '${name}' before initialization`);
+}
+
 // What closure_new makes. Its class, not its keys, tells a closure from a plain
 // object that has `funcIdx` / `captures` fields, at no per-closure cost.
 class __PerryClosure {
-  constructor(funcIdx, captureCount) {
-    this.funcIdx = funcIdx;
-    this.captures = new Array(captureCount | 0);
+  // A brand, not `instanceof`: an object whose prototype chain reaches a closure is no closure.
+  #brand;
+  static is(v) {
+    return typeof v === 'object' && v !== null && #brand in v;
+  }
+  // Its function's `__FnInfo`: private, so no program property can change it.
+  #info;
+  // Non-enumerable, so `for...in` and `Object.keys` see only a closure's own properties.
+  constructor(funcIdx, captureCount, info) {
+    __defineHidden(this, 'funcIdx', funcIdx);
+    __defineHidden(this, 'captures', new Array(captureCount | 0));
+    this.#info = info;
+  }
+  static protoKindOf(closure) {
+    return #info in closure ? closure.#info?.protoKind ?? 0 : 0;
+  }
+  // A closure without a record (none was emitted for its function) keeps `new`.
+  static isConstructor(closure) {
+    return #info in closure ? closure.#info?.constructible ?? true : false;
+  }
+  // A closure reads its function's name and length from the record it points at.
+  get name() {
+    return #info in this ? this.#info?.name : undefined;
+  }
+  get length() {
+    return #info in this ? this.#info?.length : undefined;
+  }
+}
+// A compiled function's own facts. `fn_info` makes a declaration's or closure's once when
+// the program starts, and every closure of the function points at it. A class member's is
+// made by its registration and held by its class's method table or template, with the
+// member's table index.
+class __FnInfo {
+  constructor(name, length, protoKind, funcIdx, constructible = false) {
+    this.name = name;
+    this.length = length;
+    this.protoKind = protoKind | 0;
+    this.funcIdx = funcIdx | 0;
+    // `new` may make an instance: not an arrow, a method, or an async or generator function.
+    this.constructible = constructible;
+    Object.freeze(this);
   }
 }
 // A function expression whose body reads its own `this`: its body takes the
 // receiver of a method call through `closure_this` on entry.
 class __PerryReceiverClosure extends __PerryClosure {}
 let __closureReceiver;
+// One value per function declaration, keyed by its table index (`function_value`).
+const __functionValues = new Map();
+// One namespace object per source module, keyed by its module index (`module_namespace`).
+const __moduleNamespaces = new Map();
 function __isPerryClosure(v) {
-  return v instanceof __PerryClosure;
+  return __PerryClosure.is(v);
 }
 // `receiver.m(...args)` where `m` is a Perry closure. The receiver is cleared
 // after the call either way, so no later closure entry can see it.
@@ -1656,13 +1730,41 @@ function __typeOf(v) {
   return __isPerryClosure(v) ? 'function' : typeof v;
 }
 
-// Class method/static/parent tables
+// The prototype a function of each kind has: plain, async, generator, async generator.
+const __fnKindProtos = [
+  Function.prototype,
+  Object.getPrototypeOf(async function () {}),
+  Object.getPrototypeOf(function* () {}),
+  Object.getPrototypeOf(async function* () {}),
+];
+// A host function standing for a function of `kind` has that kind's prototype.
+function __withKindProto(fn, kind) {
+  if (kind) Object.setPrototypeOf(fn, __fnKindProtos[kind]);
+  return fn;
+}
+// A closure's host prototype is its class's; the program sees its kind's.
+function __programPrototype(obj, proto) {
+  return proto === __PerryClosure.prototype || proto === __PerryReceiverClosure.prototype
+    ? __fnKindProtos[__PerryClosure.protoKindOf(obj)]
+    : proto;
+}
+
+// Class method/static/parent tables. A class's instance methods: name -> the method's
+// `__FnInfo` (`class_set_method`, `class_define_computed`).
 const classMethodTable = {};
+// A class's named and computed instance accessors, and its named static ones: key ->
+// { get, set } function table indices, -1 for none (`class_set_accessor`).
+const classAccessorTable = Object.create(null);
+const classStaticAccessorTable = Object.create(null);
+// The resolved keys of a class's computed fields (`__perry_computed_field_key_*`, see
+// `lower_class_prop`); its static fields are properties of its class value.
 const classStaticTable = {};
-// A class's named static methods: name -> function table index (`class_set_static_method`).
+// A class's named static methods: name -> the method's `__FnInfo` (`class_set_static_method`).
 // Null-prototype, so a method named `__proto__` is an own entry.
 const classStaticMethodTable = Object.create(null);
 const classParentTable = {};
+// A user class's constructor slot (`class_set_parent`, `class_new`), for its class value.
+const classCtorSlotTable = Object.create(null);
 
 // Core bridge dispatch table — maps bridge function names to their implementations.
 // Args are decoded from NaN-boxed BigInt bits to plain JS values by __bitsToJsValue before dispatch.
@@ -1673,9 +1775,87 @@ const classParentTable = {};
 // `{}`. `proto` is a class-expression evaluation's prototype (see __classCtor).
 const __classTag = Symbol('perry.class');
 function __classOf(obj) { return obj[__classTag]; }
+// The class whose instance `obj` is, for `instanceof`: a class prototype holds its
+// class's tag as an own key and is an instance of the parent class only.
+function __instanceClassOf(obj) {
+  return __hasOwn(obj, __classTag)
+    ? classParentTable[obj[__classTag]] || null
+    : __classOf(obj);
+}
+// That prototype is also the class value's `prototype`. It inherits from a user parent
+// class's prototype, or from the `prototype` a function parent had when the class was
+// defined (`class A extends F`), and holds the class's own methods and accessors. A
+// declared class with a known constructor slot gets its class value here, so
+// `constructor` holds before any read of the class.
 function __classProto(className) {
   const t = __classTemplate(className);
-  return t.proto || (t.proto = Object.create(Object.prototype, { [__classTag]: { value: className } }));
+  if (t.proto) return t.proto;
+  t.proto = Object.create(__classProtoBase(className), { [__classTag]: { value: className } });
+  for (const m of Reflect.ownKeys(classMethodTable[className] || {})) {
+    __defineHidden(t.proto, m, __classMethodValue(className, m, undefined));
+  }
+  for (const [key, { get, set }] of Object.entries(classAccessorTable[className] || {})) {
+    __defineAccessor(t.proto, key, get, set, undefined);
+  }
+  if (t.first === undefined && className in classCtorSlotTable) __classRef(className, classCtorSlotTable[className]);
+  return t.proto;
+}
+function __classProtoBase(className) {
+  const parent = classParentTable[className];
+  return parent && __hasOwn(classCtorSlotTable, parent)
+    ? __classProto(parent)
+    : __classFunctionParentProto(className);
+}
+// A compiled accessor as a class definition defines it: a pair's second half joins the
+// first. Either table index is -1 for none.
+function __defineAccessor(target, key, getIdx, setIdx, evaluation) {
+  const prev = Object.getOwnPropertyDescriptor(target, key);
+  const { get, set } = Object.getOwnPropertyDescriptor({
+    get [key]() { return __classMemberCall(getIdx, evaluation, this, []); },
+    set [key](v) { __classMemberCall(setIdx, evaluation, this, [v]); },
+  }, key);
+  Object.defineProperty(target, key, {
+    get: getIdx >= 0 ? get : prev && prev.get,
+    set: setIdx >= 0 ? set : prev && prev.set,
+    configurable: true,
+    enumerable: false,
+  });
+}
+// `class A extends F` with F a function value: F's `prototype` at definition time, which
+// may be null.
+const __classFunctionParentProtos = new Map();
+function __classFunctionParentProto(className) {
+  return __classFunctionParentProtos.has(className) ? __classFunctionParentProtos.get(className) : Object.prototype;
+}
+// A collection constructor's adder (`set` or `add`), as a function that calls it on
+// `obj`. It must be callable: a host function or a Perry closure.
+function __hostAdder(obj, name) {
+  const fn = obj[name];
+  if (__isPerryClosure(fn)) {
+    return (...args) => {
+      __callClosureMethod(fn, obj, args);
+      __memDispatch.propagate_exception(true);
+    };
+  }
+  if (typeof fn !== 'function') throw new TypeError(`'${String(fn)}' returned for property '${name}' of object '#<${obj.constructor.name}>' is not a function`);
+  return (...args) => __reflectApply(fn, obj, args);
+}
+// A Map or WeakMap constructor's entries: the adder is read once before the iteration,
+// so a subclass override sees them, and an entry is any object whose keys 0 and 1 are
+// read as property gets, so a compiled getter runs.
+function __addMapEntries(obj, entries) {
+  const set = __hostAdder(obj, 'set');
+  for (const e of entries) {
+    if (Object(e) !== e) throw new TypeError(`Iterator value ${String(e)} is not an entry object`);
+    const k = e[0];
+    set(k, e[1]);
+  }
+}
+// The class name, after recording its constructor slot the first time `new` sees it.
+function __classNoteCtorSlot(className, ctorIdx) {
+  const cls = String(className);
+  if (ctorIdx !== undefined && !(cls in classCtorSlotTable)) classCtorSlotTable[cls] = ctorIdx | 0;
+  return cls;
 }
 function __classInstance(className, proto) {
   if (className.startsWith('__AnonShape_') || className.startsWith('__PerryDeclaredKeys')) return {};
@@ -1688,6 +1868,17 @@ function __holdsProperties(v) {
   return v !== null && (typeof v === 'object' || typeof v === 'function');
 }
 
+// The Set/Map `for...of` cursors (see `collection_cursor_next`), by collection and
+// then by loop id. Kept beside the collection so a frozen one iterates too.
+const __collectionCursors = new WeakMap();
+let __collectionCursorSeq = 0;
+let __collectionCursorLast = 0;
+function __collectionCursorValue(coll, slot) {
+  const loops = __collectionCursors.get(coll);
+  const cur = loops && loops.get(slot);
+  return cur ? cur.value : undefined;
+}
+
 // A class used as a value (`const K2 = K`, `{ K }`): one host constructor per class,
 // so `new` on it builds what `new K()` builds — an instance (see __classInstance) run
 // through the compiled constructor. `ctorIdx` is the constructor's
@@ -1695,53 +1886,89 @@ function __holdsProperties(v) {
 // closure passed to it must reach the compiled constructor as a closure, so
 // __constructHostFunction does not wrap them for a constructor in __perryClassCtors.
 const __classRefs = new Map();
-const __classRefName = Symbol('perry.classRef');
 const __perryClassCtors = new WeakSet();
 function __classRef(className, ctorIdx) {
   let ctor = __classRefs.get(className);
   if (!ctor) {
     ctor = __classCtor(className, ctorIdx, undefined);
+    __linkClassParent(className, ctor);
     __classRefs.set(className, ctor);
-    Object.defineProperty(ctor, __classRefName, { value: className });
   }
   return ctor;
 }
 
+// `class B extends A` with a user class A: B's class value has A's as its
+// [[Prototype]], so it inherits A's static side.
+function __linkClassParent(className, ctor) {
+  const parent = __classParentRef(classParentTable[className]);
+  if (parent) Object.setPrototypeOf(ctor, parent);
+}
+
+// The class value that stands for `parent`, a class table entry; undefined for a built-in.
+function __classParentRef(parent) {
+  return parent && __hasOwn(classCtorSlotTable, parent)
+    ? __classRef(parent, classCtorSlotTable[parent])
+    : undefined;
+}
+function __isComputedKeySlot(key) {
+  return key.startsWith('__perry_computed_field_key_');
+}
+
+// Re-parents onto the built-in `base`'s prototype the first prototype up `className`'s
+// chain of user classes that inherits from Object.prototype.
+function __linkHostBase(className, base) {
+  const { prototype } = globalThis[base];
+  for (let c = className; c && c !== base; c = classParentTable[c]) {
+    const p = __classProto(c);
+    const up = Object.getPrototypeOf(p);
+    if (up === prototype) break;
+    if (up === Object.prototype) {
+      Object.setPrototypeOf(p, prototype);
+      break;
+    }
+  }
+}
+
 // With `caps`, the constructor is one evaluation of a class expression
-// (`Expr::ClassExprFresh`) with that capture environment. Its `prototype` holds the
-// class chain's methods bound to the evaluation, and its instances inherit from it.
-function __classCtor(className, ctorIdx, caps) {
+// (`Expr::ClassExprFresh`) with that capture environment. Its `prototype` holds
+// the class's own members bound to the evaluation, and its instances inherit from it.
+// `base` / `init` (an evaluation only; see `builtin_base_init` in emit/expr/classes.rs):
+// the built-in parent the instance is made from, and how the implicit constructor
+// forwards its args to it, as `new` on a declared class does (class_new_host,
+// host_super_init, error_super_init).
+function __classCtor(className, ctorIdx, caps, base, init = 0) {
   const evaluated = caps !== undefined;
   const ctor = function (...args) {
     if (new.target === undefined) {
       throw new TypeError(`Class constructor ${className} cannot be invoked without 'new'`);
     }
-    const self = __classInstance(className, evaluated ? proto : undefined);
+    const self = typeof base === 'string'
+      ? Object.setPrototypeOf(Reflect.construct(globalThis[base], []), proto)
+      : __classInstance(className, evaluated ? proto : undefined);
+    if (init & 1) __memDispatch.host_super_init(self, args);
+    if (init & 2) __memDispatch.error_super_init(self, init & 4 ? args[0] : undefined);
     if (ctorIdx < 0) return self;
     const impl = wasmInstance.exports.__indirect_function_table.get(ctorIdx);
     // The constructor's trailing params are the class's captures (see
     // `synthesize_class_captures`): an evaluation passes its own.
     const envCaps = evaluated ? __evaluationOf(ctor).caps : [];
-    if (envCaps.length) {
-      args = args.slice(0, impl.length - 1 - envCaps.length);
-      while (args.length < impl.length - 1 - envCaps.length) args.push(undefined);
-      args.push(...envCaps);
-    }
-    const padded = __padBigintArgs(impl, 1, args.map(__jsValueToBits));
-    const result = __bitsToJsValue(__invokeWasmCallback(impl, __jsValueToBits(self), ...padded));
+    args.push(...envCaps);
+    const result = __bitsToJsValue(
+      __invokeConstructor(impl, envCaps.length, __jsValueToBits(self), ...args.map(__jsValueToBits)));
     // [[Construct]]: only an object result replaces the instance; `return;` yields undefined.
     return result !== null && (typeof result === 'object' || typeof result === 'function') ? result : self;
   };
   Object.defineProperty(ctor, 'name', { value: className });
+  Object.defineProperty(ctor, 'length', { value: ctorIdx < 0 ? 0 : __classTemplate(className).ctor?.length ?? 0 });
   // Host `instanceof` walks the class table as class_instanceof does; an instance of
   // an evaluated template answers for its evaluation, as class_instanceof_value does.
   Object.defineProperty(ctor, Symbol.hasInstance, {
     value: (obj) => {
       if (!obj || typeof obj !== 'object') return false;
-      if (evaluated && __classOf(obj) === className) {
+      if (evaluated && __instanceClassOf(obj) === className) {
         return (__instanceEvaluationOf(obj) || __classTemplate(className).first) === ctor;
       }
-      for (let c = __classOf(obj); c; c = classParentTable[c] || null) {
+      for (let c = __instanceClassOf(obj); c; c = classParentTable[c] || null) {
         if (c === className) return true;
       }
       return false;
@@ -1749,21 +1976,35 @@ function __classCtor(className, ctorIdx, caps) {
   });
   __perryClassCtors.add(ctor);
   if (evaluated) Object.defineProperty(ctor, __evaluationRecord, { value: { template: className, caps } });
-  const proto = { constructor: ctor };
-  for (let c = className; c; c = classParentTable[c] || null) {
-    for (const m of Object.keys(classMethodTable[c] || {})) {
-      if (Object.prototype.hasOwnProperty.call(proto, m) || m.startsWith('__get_') || m.startsWith('__set_')) continue;
-      proto[m] = __classMethodValue(c, m, evaluated ? ctor : undefined);
+  // A declared class's value shares its instances' prototype (see __classProto). An
+  // evaluation has its own, holding the class's members bound to it.
+  // With a built-in parent, an evaluation's instances are the built-in's objects, whose
+  // methods its prototype inherits, directly or through its declared parent classes.
+  if (typeof base === 'string') __linkHostBase(classParentTable[className], base);
+  const protoBase = evaluated ? __classProtoBase(className) : undefined;
+  const proto = evaluated
+    ? Object.create(typeof base === 'string' && protoBase === Object.prototype ? globalThis[base].prototype : protoBase)
+    : __classProto(className);
+  __defineHidden(proto, 'constructor', ctor);
+  if (evaluated) {
+    for (const m of Object.keys(classMethodTable[className] || {})) {
+      __defineHidden(proto, m, __classMethodValue(className, m, ctor));
+    }
+    // A computed accessor is the one evaluation's that defines it.
+    for (const [key, { get, set, computed }] of Object.entries(classAccessorTable[className] || {})) {
+      if (!computed) __defineAccessor(proto, key, get, set, ctor);
     }
   }
-  for (const m of Object.keys(proto)) Object.defineProperty(proto, m, { enumerable: false });
-  // Own named static methods only: an inherited one is found along the class chain
-  // (`__classStaticGet`), where a nearer static field shadows it.
-  for (const [m, idx] of Object.entries(classStaticMethodTable[className] || {})) {
-    __defineHidden(ctor, m, evaluated ? __classStaticMethodFn(className, m, idx, ctor) : __classStaticMethodValue(className, m));
+  // Own named static members only: an inherited one is found along [[Prototype]]
+  // (`__linkClassParent`), where a nearer static field shadows it.
+  for (const [m, info] of Object.entries(classStaticMethodTable[className] || {})) {
+    __defineHidden(ctor, m, evaluated ? __classStaticMethodFn(className, m, info, ctor) : __classStaticMethodValue(className, m));
+  }
+  for (const [key, { get, set }] of Object.entries(classStaticAccessorTable[className] || {})) {
+    __defineAccessor(ctor, key, get, set, evaluated ? ctor : undefined);
   }
   if (evaluated) Object.defineProperties(proto, { [__evaluationTag]: { value: ctor }, [__classTag]: { value: className } });
-  ctor.prototype = proto;
+  Object.defineProperty(ctor, 'prototype', { value: proto, writable: false });
   return ctor;
 }
 
@@ -1782,15 +2023,29 @@ function __evaluationOf(ctor) {
 function __instanceEvaluationOf(obj) {
   return obj !== null && typeof obj === 'object' ? obj[__evaluationTag] : undefined;
 }
+// The own keys the runtime keeps on a program's functions and classes, which no own-key
+// reflection reports.
+const __internalSymbols = new Set([__classTag, __evaluationRecord, __evaluationTag]);
+function __isInternalKey(obj, key) {
+  if (typeof key === 'symbol') {
+    return __internalSymbols.has(key) || (key === Symbol.hasInstance && __perryClassCtors.has(obj));
+  }
+  if (key === 'funcIdx' || key === 'captures') return __isPerryClosure(obj) || __classMethodFns.has(obj);
+  return __isComputedKeySlot(key) && __perryClassCtors.has(obj)
+    && !__reflectApply(Object.prototype.propertyIsEnumerable, obj, [key]);
+}
+// A class's template, by name: its first evaluation, capture slots, prototype, fields,
+// and its constructor's `__FnInfo` (`class_set_ctor`).
 const __classTemplates = new Map();
 let __classEnvCall = null;
 function __classTemplate(className) {
   let t = __classTemplates.get(className);
-  if (!t) __classTemplates.set(className, (t = { first: undefined, slots: [], proto: undefined }));
+  if (!t) __classTemplates.set(className, (t = { first: undefined, slots: [], proto: undefined, fields: new Set(), ctor: undefined }));
   return t;
 }
-function __classEvaluate(className, ctorIdx, caps) {
-  const ctor = __classCtor(className, ctorIdx, Array.isArray(caps) ? caps : []);
+function __classEvaluate(className, ctorIdx, caps, base, init) {
+  const ctor = __classCtor(className, ctorIdx, Array.isArray(caps) ? caps : [], base, init);
+  __linkClassParent(className, ctor);
   const t = __classTemplate(className);
   if (t.first === undefined) t.first = ctor;
   return ctor;
@@ -1829,35 +2084,42 @@ function __defineHidden(target, key, value) {
 // the receiver it is called with is armed for that one method, which takes it on
 // entry (`class_static_method_this`), so a direct `C.m()` it makes sees `C`.
 // `evaluation`, a class expression's evaluation, supplies its captures.
-function __classStaticMethodFn(template, name, funcIdx, evaluation) {
+function __classStaticMethodFn(template, name, info, evaluation) {
   const fn = function (...args) {
-    const impl = wasmInstance.exports.__indirect_function_table.get(funcIdx);
-    const padded = __padBigintArgs(impl, 0, args.map(__jsValueToBits));
+    const impl = wasmInstance.exports.__indirect_function_table.get(info.funcIdx);
+    const bits = args.map(__jsValueToBits);
     const outerThis = __classStaticThis;
     const outerCall = __classEnvCall;
     if (this !== undefined) __classStaticThis = { template, method: name, value: this, outer: outerThis };
     if (evaluation) __classEnvCall = { receiver: undefined, evaluation };
     try {
-      return __bitsToJsValue(__invokeWasmCallback(impl, ...padded));
+      return __bitsToJsValue(__invokeWasmCallback(impl, ...bits));
     } finally {
       __classStaticThis = outerThis;
       __classEnvCall = outerCall;
     }
   };
   Object.defineProperty(fn, 'name', { value: name });
+  Object.defineProperty(fn, 'length', { value: info.length });
   __classMethodFns.add(fn);
-  return fn;
+  return __withKindProto(fn, info.protoKind);
 }
 // The i64 entry an array bridge calls for `cb`: a Perry closure's compiled function
-// after its captures, or a class method value with no table entry of its own through
-// its host wrapper, which supplies its `this` and class evaluation.
+// after its captures, or a host function (a class method value, a bound function) called
+// with the values, which supplies its own `this` and class evaluation.
 function __arrayCallback(cb) {
-  if (typeof cb === 'function' && cb.funcIdx === undefined && __classMethodFns.has(cb)) {
+  if (typeof cb === 'function' && cb.funcIdx === undefined) {
     return (...bits) => __jsValueToBits(cb(...bits.map(__bitsToJsValue)));
   }
   if (!cb || typeof cb.funcIdx === 'undefined' || !wasmInstance) return undefined;
   const fn = wasmInstance.exports.__indirect_function_table?.get(cb.funcIdx | 0);
   return fn && ((...bits) => __invokeWasmCallback(fn, ...cb.captures, ...bits));
+}
+// An array callback as a host array method calls it; a value that is not a Perry
+// callable is passed on for the host to call or reject.
+function __hostPredicate(cb) {
+  const call = __arrayCallback(cb);
+  return call ? (...args) => __bitsToJsValue(call(...args.map(__jsValueToBits))) : cb;
 }
 // The one value of a declared class's static method, shared by every class value
 // that reaches it, so `Sub.m === Base.m`.
@@ -1872,11 +2134,11 @@ function __classStaticMethodValue(cls, name) {
 // A compiled member called on `self`, in `evaluation`'s capture environment.
 function __classMemberCall(funcIdx, evaluation, self, args) {
   const impl = wasmInstance.exports.__indirect_function_table.get(funcIdx);
-  const padded = __padBigintArgs(impl, 1, args.map(__jsValueToBits));
+  const bits = args.map(__jsValueToBits);
   const outer = __classEnvCall;
   if (evaluation) __classEnvCall = { receiver: self, evaluation };
   try {
-    return __bitsToJsValue(__invokeWasmCallback(impl, __jsValueToBits(self), ...padded));
+    return __bitsToJsValue(__invokeWasmCallback(impl, __jsValueToBits(self), ...bits));
   } finally {
     __classEnvCall = outer;
   }
@@ -1896,53 +2158,44 @@ function __classStaticRun(template, value, funcIdx) {
     __classEnvCall = outerCall;
   }
 }
-// Static `name` of class `cls` along its parent chain: a declared static, else an own
-// member of the class value (a computed static); else `fallback`'s.
-function __classStaticGet(cls, name, receiver, fallback) {
-  for (let c = cls; c; c = classParentTable[c] || null) {
-    const statics = classStaticTable[c];
-    if (statics && Object.prototype.hasOwnProperty.call(statics, name)) return statics[name];
-    // A class value's own properties hold its static methods (a deleted one stays
-    // deleted); a class with no value yet has them only in its table.
-    const ref = __classRefs.get(c);
-    if (ref) {
-      if (Object.prototype.hasOwnProperty.call(ref, name)) return Reflect.get(ref, name, receiver);
-    } else {
-      const methods = classStaticMethodTable[c];
-      if (methods && Object.prototype.hasOwnProperty.call(methods, name)) return __classStaticMethodValue(c, name);
-    }
-  }
-  return Reflect.get(fallback, name, receiver);
+// The table entry of a class's accessor, made on first use.
+function __classAccessorPair(table, className, key, computed) {
+  return ((table[className] ||= Object.create(null))[key] ||= { get: -1, set: -1, computed });
 }
 // A computed member (`RegisterClassComputedMethod` / `...Accessor`). An instance
 // member goes in the template's method table, so every evaluation's instances
 // dispatch it; a static one is a property of the class value.
-function __classDefineComputed(className, ctorIdx, key, kind, isStatic, a, b) {
+function __classDefineComputed(className, ctorIdx, key, kind, isStatic, a, b, info) {
   const evaluation = __classDefiningOf(className);
   if (isStatic) {
     const target = evaluation || __classRef(className, ctorIdx);
     if (kind === 0) {
       const fn = function (...args) { return __classMemberCall(a, evaluation, this, args); };
+      Object.defineProperty(fn, 'name', { value: __methodKeyName(key) });
+      Object.defineProperty(fn, 'length', { value: info.length });
       __classMethodFns.add(fn);
-      __defineHidden(target, key, fn);
+      __defineHidden(target, key, __withKindProto(fn, info.protoKind));
       return;
     }
-    const prev = Object.getOwnPropertyDescriptor(target, key);
-    const desc = { configurable: true, enumerable: false, get: prev && prev.get, set: prev && prev.set };
-    if (a >= 0) desc.get = function () { return __classMemberCall(a, evaluation, this, []); };
-    if (b >= 0) desc.set = function (v) { __classMemberCall(b, evaluation, this, [v]); };
-    Object.defineProperty(target, key, desc);
+    __defineAccessor(target, key, a, b, evaluation);
     return;
   }
   const methods = (classMethodTable[className] ||= {});
   if (kind === 0) {
-    methods[key] = a;
+    methods[key] = info;
     if (evaluation) __defineHidden(evaluation.prototype, key, __classMethodValue(className, key, evaluation));
+    // A prototype made before this member was defined gets it too.
+    const proto = __classTemplate(className).proto;
+    if (proto) __defineHidden(proto, key, __classMethodValue(className, key, undefined));
     return;
   }
-  if (typeof key === 'symbol') return;
-  if (a >= 0) methods['__get_' + key] = a;
-  if (b >= 0) methods['__set_' + key] = b;
+  if (evaluation) __defineAccessor(evaluation.prototype, key, a, b, evaluation);
+  __defineAccessor(__classProto(className), key, a, b, undefined);
+  if (typeof key === 'string') {
+    const pair = __classAccessorPair(classAccessorTable, className, key, true);
+    if (a >= 0) pair.get = a;
+    if (b >= 0) pair.set = b;
+  }
 }
 
 // A lowered sync generator drives its resume record, a wasm closure taking
@@ -2015,12 +2268,12 @@ function __iteratorClose(iter) {
   const ret = iter.return;
   if (ret === undefined || ret === null) return;
   if (typeof ret !== "function") throw new TypeError(`${String(ret)} is not a function`);
-  const result = ret.call(iter);
+  const result = __reflectApply(ret, iter, []);
   if (!__isObject(result)) throw new TypeError(`Iterator result ${String(result)} is not an object`);
 }
 function __iteratorStep(iter, next, read) {
   if (typeof next !== "function") throw new TypeError(`${String(next)} is not a function`);
-  const result = next.call(iter);
+  const result = __reflectApply(next, iter, []);
   if (!__isObject(result)) throw new TypeError(`Iterator result ${String(result)} is not an object`);
   const done = Boolean(result.done);
   __iteratorStepValue = !done && read !== false ? result.value : undefined;
@@ -2039,8 +2292,17 @@ function __iterableToArray(v) {
 
 // A tagged template's strings array per call site, keyed by the HIR site id's halves.
 const __taggedTemplates = new Map();
+// Perry's own identity for a well-known symbol the host's `Symbol` lacks.
+const __missingWellKnownSymbols = Object.create(null);
+
+// The bridge tables have no prototype: mem_call indexes them by a call site's method name,
+// and `o.isPrototypeOf(x)` must fall through to __classDispatch, not find Object.prototype's.
+// The receivers the array bridges walk (`indexOf`, `map`, `join`, ...): an array or a
+// typed array, whose own method then runs with the typed array's semantics.
+const __arrayOrTyped = (v) => Array.isArray(v) || (ArrayBuffer.isView(v) && !(v instanceof DataView));
 
 const __memDispatch = {
+  __proto__: null,
   // `()` asks only whether array iteration is patched; `(value[, packed])` whether
   // `value` must use the iterator protocol instead of its indices.
   rt_arrayRecordNeedsIterator: (...args) => args.length === 0
@@ -2057,7 +2319,7 @@ const __memDispatch = {
   // ponytail: closes a fresh intrinsic iterator over `src`; JS cannot place its cursor at `index`.
   rt_arrayRecordClose: (src, index, done, error, throwing) => {
     if (done || !("return" in __ArrayIteratorPrototype)) return throwing ? error : undefined;
-    const iter = __intrinsicArrayValues.call(src);
+    const iter = __reflectApply(__intrinsicArrayValues, src, []);
     if (!throwing) return __iteratorClose(iter);
     try { __iteratorClose(iter); } catch (_) {}
     return error;
@@ -2091,13 +2353,33 @@ const __memDispatch = {
   },
   // A cell holds a local that closures capture and mutate, so all of them share it.
   box_new: (value) => ({ value }),
-  box_get: (cell) => cell.value,
-  box_set: (cell, value) => { cell.value = value; return value; },
+  // A lexical binding's cell in its dead zone carries the binding's name under `__tdz`; reading
+  // or assigning it throws until its declaration runs `box_init`. The mark is on the cell
+  // because testing the value could run a Proxy trap of the program's.
+  box_new_tdz: (name) => ({ value: undefined, [__tdz]: name }),
+  box_get: (cell) => {
+    if (cell[__tdz] !== undefined) __throwDeadZone(cell[__tdz]);
+    return cell.value;
+  },
+  // The compiler's own read of a binding (see with_tdz_suppressed): undefined in its dead zone.
+  box_peek: (cell) => cell.value,
+  box_set: (cell, value) => {
+    if (cell[__tdz] !== undefined) __throwDeadZone(cell[__tdz]);
+    cell.value = value;
+    return value;
+  },
+  box_init: (cell, value) => {
+    if (cell[__tdz] !== undefined) cell[__tdz] = undefined;
+    cell.value = value;
+    return value;
+  },
   // Console — args are already decoded by __bitsToJsValue
   console_log: (...args) => { console.log(...args); },
   console_warn: (...args) => { console.warn(...args); },
   console_error: (...args) => { console.error(...args); },
   console_log_multi: (args) => { if (Array.isArray(args)) console.log(...args); },
+  // `console.<m>(...xs)`: the argument list arrives as one array.
+  console_call_spread: (name, args) => { console[name](...(Array.isArray(args) ? args : [])); },
 
   // String core — args are already decoded JS values via __bitsToJsValue
   string_concat: (a, b) => String(a) + String(b),
@@ -2105,7 +2387,10 @@ const __memDispatch = {
   string_eq: (a, b) => a === b ? 1 : 0,
   string_len: (val) => {
     if (typeof val === 'string') return val.length;
+    // A typed array's own `length` (a DataView has none, so it reads undefined).
+    if (ArrayBuffer.isView(val)) return val.length;
     if (Array.isArray(val)) return val.length;
+    if (typeof val === 'function' || __isPerryClosure(val)) return val.length;
     return 0;
   },
   jsvalue_to_string: (val) => String(val),
@@ -2132,6 +2417,8 @@ const __memDispatch = {
   math_log10: (x) => Math.log10(x),
   math_min: (a, b) => Math.min(a, b),
   math_max: (a, b) => Math.max(a, b),
+  math_min_spread: (src) => Math.min(...src),
+  math_max_spread: (src) => Math.max(...src),
   // Trig / exp / sign / trunc / cbrt / hypot / etc. (Issue #133 item 4)
   math_sin: (x) => Math.sin(x),
   math_cos: (x) => Math.cos(x),
@@ -2158,19 +2445,43 @@ const __memDispatch = {
   math_imul: (a, b) => Math.imul(a, b),
   date_now: () => Date.now(),
   js_typeof: (val) => __typeOf(val),
-  parse_int: (val) => parseInt(String(val), 10),
+  parse_int: (val, radix) => parseInt(String(val), radix),
   parse_float: (val) => parseFloat(String(val)),
   js_mod: (a, b) => a % b,
   is_null_or_undefined: (val) => (val === null || val === undefined) ? 1 : 0,
+  // SameValue: NaN is itself and 0 is not -0, unlike `===`.
+  object_is: (a, b) => Object.is(a, b),
+  // `import * as ns` used as a value: the source module's exports sorted on a null
+  // prototype, tagged `Module`, not extensible. `values` pairs each export with its
+  // value and `globals` each promoted-let export with its wasm global, read on every
+  // access so the binding stays live.
+  module_namespace: (id, values, globals) => {
+    let ns = __moduleNamespaces.get(id);
+    if (ns) return ns;
+    ns = Object.create(null);
+    const members = [...values, ...globals.map(([key, g]) => [key, undefined, g])];
+    for (const [key, value, g] of members.sort(([a], [b]) => (a < b ? -1 : 1))) {
+      if (g !== undefined) {
+        const cell = wasmInstance.exports[`__wasm_global_${g}`];
+        Object.defineProperty(ns, key, { get: () => toJsValue(u64ToF64(cell.value)), enumerable: true });
+      } else {
+        // Not writable, as an importer cannot assign an export.
+        Object.defineProperty(ns, key, { value, enumerable: true });
+      }
+    }
+    Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module' });
+    __moduleNamespaces.set(id, Object.preventExtensions(ns));
+    return ns;
+  },
 
   // Objects — args are plain JS values (obj is the object itself, key is a string, etc.)
   object_new: () => ({}),
   object_set: (obj, key, value) => {
-    if (obj && typeof obj === 'object') obj[String(key)] = value; return obj;
+    if (obj && typeof obj === 'object') obj[__hostKey(key)] = value; return obj;
   },
   object_get: (obj, key) => {
     if (!obj || typeof obj !== 'object') return undefined;
-    return obj[String(key)];
+    return obj[__hostKey(key)];
   },
   // A literal's property is defined, so a setter on its prototype does not run.
   object_literal_define: (obj, key, value) => {
@@ -2178,6 +2489,13 @@ const __memDispatch = {
       Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
     }
     return obj;
+  },
+  // One half of a pair: the other is undefined and keeps what an earlier half defined.
+  object_literal_define_accessor: (obj, key, get, set) => {
+    const desc = { __proto__: null, enumerable: true, configurable: true };
+    if (get !== undefined) desc.get = __hostAccessor(get);
+    if (set !== undefined) desc.set = __hostAccessor(set);
+    return Object.defineProperty(obj, __memDispatch.to_property_key(key), desc);
   },
   // Only an object or null becomes the prototype; any other value is ignored.
   object_literal_set_prototype: (obj, proto) => {
@@ -2187,26 +2505,143 @@ const __memDispatch = {
     return obj;
   },
   object_set_prototype_of: (obj, proto) => Object.setPrototypeOf(obj, proto),
+  // Object.getPrototypeOf boxes a primitive; Reflect.getPrototypeOf throws for one.
+  object_get_prototype_of: (obj) => __programPrototype(obj, Object.getPrototypeOf(obj)),
+  reflect_get_prototype_of: (obj) => __programPrototype(obj, Reflect.getPrototypeOf(obj)),
   // `super[key]` with HomeObject `home`: the lookup starts at home's [[Prototype]]
   // at call time (see __superGet, which also takes a class method's home).
   object_super_get: (home, receiver, key) => __superGet(home, key, receiver),
   object_get_dynamic: (obj, key) => {
     if (obj === null || obj === undefined) __throwNullReceiver(obj, key);
+    if (typeof obj === 'symbol') return obj[__hostKey(key)];
     if (!__holdsProperties(obj)) return undefined;
-    return obj[key];
+    return obj[__hostKey(key)];
   },
   object_set_dynamic: (obj, key, value) => {
-    if (__holdsProperties(obj)) obj[key] = value;
+    if (__holdsProperties(obj)) obj[__hostKey(key)] = value;
   },
   object_delete: (obj, key) => { if (__holdsProperties(obj)) delete obj[String(key)]; },
-  object_delete_dynamic: (obj, key) => { if (__holdsProperties(obj)) delete obj[key]; },
+  object_delete_dynamic: (obj, key) => { if (__holdsProperties(obj)) delete obj[__hostKey(key)]; },
+  // `for (k in o)`: the enumerable string keys of o and its prototype chain, in the
+  // order a `for...in` visits them. A primitive is boxed, so a string yields its indices.
+  for_in_keys: (obj) => {
+    const keys = [];
+    if (obj !== null && obj !== undefined) for (const k in Object(obj)) keys.push(k);
+    return keys;
+  },
   object_keys: (obj) => __holdsProperties(obj) ? Object.keys(obj) : [],
   object_values: (obj) => __holdsProperties(obj) ? Object.keys(obj).map(k => obj[k]) : [],
+  // Object.create keeps its own checks: a proto that is neither an object nor null throws.
+  object_create: (proto, props) => {
+    const obj = Object.create(proto);
+    return props === undefined ? obj : Object.defineProperties(obj, __hostDescriptors(props));
+  },
+  // The target is checked, then the key converted once, before the descriptor's getters run.
+  object_define_property: (obj, key, desc) => {
+    if (!__holdsProperties(obj)) return Object.defineProperty(obj, key, desc);
+    const k = __memDispatch.to_property_key(key);
+    return Object.defineProperty(obj, k, __hostDescriptor(desc));
+  },
+  object_define_properties: (obj, props) => Object.defineProperties(obj, __hostDescriptors(props)),
+  reflect_define_property: (obj, key, desc) => {
+    if (!__holdsProperties(obj)) return Reflect.defineProperty(obj, key, desc);
+    const k = __memDispatch.to_property_key(key);
+    return Reflect.defineProperty(obj, k, __hostDescriptor(desc));
+  },
+  reflect_has: (obj, key) => {
+    if (!__holdsProperties(obj)) return Reflect.has(obj, key);
+    const k = __memDispatch.to_property_key(key);
+    if (k !== 'funcIdx' && k !== 'captures') return Reflect.has(obj, k);
+    // A closure's bookkeeping keys are also hidden from what inherits from it.
+    for (let o = obj; o !== null; o = Reflect.getPrototypeOf(o)) {
+      if (__memDispatch.object_has_own(o, k)) return true;
+    }
+    return false;
+  },
+  reflect_own_keys: (obj) => Reflect.ownKeys(obj).filter(k => !__isInternalKey(obj, k)),
+  // An omitted receiver arrives as `undefined` and means the target.
+  reflect_get: (obj, key, receiver) => {
+    if (!__holdsProperties(obj)) return Reflect.get(obj, key);
+    const k = __memDispatch.to_property_key(key);
+    let holder = obj;
+    if (k === 'funcIdx' || k === 'captures') {
+      while (holder !== null && !__memDispatch.object_has_own(holder, k)) holder = Reflect.getPrototypeOf(holder);
+      if (holder === null) return undefined;
+    }
+    return Reflect.get(holder, k, receiver === undefined ? obj : receiver);
+  },
+  reflect_set: (obj, key, value, receiver) => {
+    if (!__holdsProperties(obj)) return Reflect.set(obj, key, value);
+    const k = __memDispatch.to_property_key(key);
+    return Reflect.set(obj, k, value, receiver === undefined ? obj : receiver);
+  },
+  reflect_delete_property: (obj, key) => {
+    if (!__holdsProperties(obj)) return Reflect.deleteProperty(obj, key);
+    const k = __memDispatch.to_property_key(key);
+    return __isInternalKey(obj, k) || Reflect.deleteProperty(obj, k);
+  },
+  reflect_is_extensible: (obj) => Reflect.isExtensible(obj),
+  reflect_prevent_extensions: (obj) => Reflect.preventExtensions(obj),
+  reflect_set_prototype_of: (obj, proto) => Reflect.setPrototypeOf(obj, proto),
+  reflect_get_own_property_descriptor: (obj, key) => __holdsProperties(obj)
+    ? __memDispatch.object_get_own_property_descriptor(obj, key)
+    : Reflect.getOwnPropertyDescriptor(obj, key),
+  object_has_own: (obj, key) => {
+    if (obj === null || obj === undefined) return Object.hasOwn(obj, key);
+    const k = __memDispatch.to_property_key(key);
+    return __hasOwn(obj, k) && !__isInternalKey(obj, k);
+  },
+  object_get_own_property_names: (obj) => Object.getOwnPropertyNames(obj).filter(k => !__isInternalKey(obj, k)),
+  object_get_own_property_symbols: (obj) => Object.getOwnPropertySymbols(obj).filter(k => !__isInternalKey(obj, k)),
+  object_get_own_property_descriptors: (obj) => {
+    if (obj === null || obj === undefined) return Object.getOwnPropertyDescriptors(obj);
+    const descs = {};
+    for (const key of __memDispatch.reflect_own_keys(Object(obj))) {
+      const value = __memDispatch.object_get_own_property_descriptor(obj, key);
+      if (value === undefined) continue;
+      Object.defineProperty(descs, key, { value, writable: true, enumerable: true, configurable: true });
+    }
+    return descs;
+  },
+  object_get_own_property_descriptor: (obj, key) => {
+    if (obj === null || obj === undefined) return Object.getOwnPropertyDescriptor(obj, key);
+    const k = __memDispatch.to_property_key(key);
+    if (__isInternalKey(obj, k)) return undefined;
+    const desc = Object.getOwnPropertyDescriptor(obj, k);
+    if (desc && 'get' in desc) {
+      desc.get = hostAccessorClosures.get(desc.get) ?? desc.get;
+      desc.set = hostAccessorClosures.get(desc.set) ?? desc.set;
+    }
+    return desc;
+  },
   object_entries: (obj) => __holdsProperties(obj) ? Object.entries(obj) : [],
+  // `{ a, ...rest } = obj`: a new object with obj's own enumerable keys, symbols
+  // included, except the statically named ones (CopyDataProperties). Defined, not
+  // assigned, so an own `__proto__` key stays a data property.
+  object_rest: (obj, exclude) => {
+    const rest = {};
+    if (obj === null || obj === undefined) return rest;
+    const from = Object(obj);
+    for (const key of Reflect.ownKeys(from)) {
+      if (typeof key === 'string' && exclude.includes(key)) continue;
+      const desc = Object.getOwnPropertyDescriptor(from, key);
+      if (desc && desc.enumerable) {
+        Object.defineProperty(rest, key, { value: from[key], writable: true, enumerable: true, configurable: true });
+      }
+    }
+    return rest;
+  },
   object_has_property: (obj, key) => {
     if (!__holdsProperties(obj)) return 0;
-    return (key in obj) ? 1 : 0;
+    return (__hostKey(key) in obj) ? 1 : 0;
   },
+  object_coerce: (v) => Object(v),
+  symbol_for: (key) => Symbol.for(key),
+  symbol_well_known: (name) => Symbol[name] ?? (__missingWellKnownSymbols[name] ??= Symbol('Symbol.' + name)),
+  symbol_new: (...desc) => Symbol(...desc),
+  symbol_key_for: (sym) => Symbol.keyFor(sym),
+  // `key in Object(v)` without handing the temporary wrapper back as a handle.
+  object_coerce_has_property: (obj, key) => (__hostKey(key) in Object(obj)) ? 1 : 0,
   object_assign: (target, source) => {
     if (target == null) throw new TypeError('Cannot convert undefined or null to object');
     const t = Object(target);
@@ -2239,7 +2674,15 @@ const __memDispatch = {
     }
     return [value];
   },
-  array_push: (arr, value) => { if (Array.isArray(arr)) arr.push(value); return arr; },
+  // `[a, , b]`: a hole adds to the length without creating an element.
+  array_push_hole: (arr) => { if (Array.isArray(arr)) arr.length += 1; return arr; },
+  // `a.keys()` / `a.entries()` / `a.values()`: the method the receiver holds, which a
+  // program may have replaced with a Perry closure.
+  array_keys: (arr) => __jsMethodInvoke(__jsMethodGet(arr, 'keys'), []),
+  array_entries: (arr) => __jsMethodInvoke(__jsMethodGet(arr, 'entries'), []),
+  array_values: (arr) => __jsMethodInvoke(__jsMethodGet(arr, 'values'), []),
+  // Every argument in one `push` call, so `a.push(x, y)` is the single call JS makes.
+  array_push: (arr, ...values) => { if (Array.isArray(arr)) arr.push(...values); return arr; },
   array_pop: (arr) => { if (!Array.isArray(arr) || arr.length === 0) return undefined; return arr.pop(); },
   array_get: (arr, index) => {
     if (!Array.isArray(arr)) return undefined;
@@ -2247,12 +2690,7 @@ const __memDispatch = {
   },
   array_set: (arr, index, value) => { if (Array.isArray(arr)) arr[typeof index === 'number' ? index : index] = value; },
   array_length: (arr) => Array.isArray(arr) ? arr.length : 0,
-  array_slice: (arr, start, end) => {
-    if (!Array.isArray(arr)) return [];
-    const s = typeof start === 'number' ? start : 0;
-    const e = end === undefined ? undefined : (typeof end === 'number' ? end : end);
-    return arr.slice(s, e);
-  },
+  array_slice: (arr, start, end) => (__arrayOrTyped(arr) ? arr.slice(start, end) : []),
   array_splice: (arr, start, deleteCount, ...items) => {
     if (!Array.isArray(arr)) return [];
     const s = typeof start === 'number' ? start : 0;
@@ -2263,31 +2701,64 @@ const __memDispatch = {
   },
   array_shift: (arr) => { if (!Array.isArray(arr) || arr.length === 0) return undefined; return arr.shift(); },
   array_unshift: (arr, value) => { if (Array.isArray(arr)) arr.unshift(value); },
+  // The host join owns element conversion (nested arrays, nullish elements) and the
+  // separator's: an undefined one is ",", not "undefined".
   array_join: (arr, separator) => {
-    if (!Array.isArray(arr)) return '';
-    const sep = String(separator);
-    return arr.map(v => typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)).join(sep);
+    if (!__arrayOrTyped(arr)) return '';
+    return arr.join(separator);
   },
-  array_index_of: (arr, value) => { if (!Array.isArray(arr)) return -1; return arr.indexOf(value); },
-  array_includes: (arr, value) => { if (!Array.isArray(arr)) return 0; return arr.includes(value) ? 1 : 0; },
+  array_index_of: (arr, value, fromIndex) => { if (!__arrayOrTyped(arr)) return -1; return arr.indexOf(value, fromIndex); },
+  array_includes: (arr, value, fromIndex) => { if (!__arrayOrTyped(arr)) return 0; return arr.includes(value, fromIndex) ? 1 : 0; },
+  // fromIndex goes through only when the call passes one: an explicit `undefined`
+  // searches from index 0, not from the end.
+  array_last_index_of: (arr, value, ...fromIndex) => __arrayOrTyped(arr) ? arr.lastIndexOf(value, ...fromIndex) : -1,
   array_concat: (a1, a2) => (Array.isArray(a1) ? a1 : []).concat(Array.isArray(a2) ? a2 : []),
-  array_reverse: (arr) => { if (Array.isArray(arr)) arr.reverse(); return arr; },
+  array_reverse: (arr) => { if (__arrayOrTyped(arr)) arr.reverse(); return arr; },
   array_flat: (arr) => Array.isArray(arr) ? arr.flat() : [],
   array_is_array: (val) => Array.isArray(val) ? 1 : 0,
   array_from: (val) => Array.from(val),
-  array_push_spread: (target, source) => { if (Array.isArray(target) && Array.isArray(source)) target.push(...source); return target; },
+  // `Array.from(value, mapFn, thisArg)`: mapFn receives (element, index), with `this`
+  // bound to thisArg. An undefined mapFn maps nothing; any other value that is not
+  // callable is a TypeError before `value` is read. An exception mapFn left pending is
+  // thrown here, so the host stops and closes the iterator.
+  array_from_mapped: (val, fn, thisArg) => {
+    if (fn === undefined) return Array.from(val);
+    if (__typeOf(fn) !== 'function') {
+      const what = fn === null ? 'object null' : typeof fn === 'string' ? `string "${fn}"`
+        : ['object', 'bigint', 'symbol'].includes(typeof fn) ? typeof fn : `${typeof fn} ${fn}`;
+      throw new TypeError(`${what} is not a function`);
+    }
+    return Array.from(val, (v, i) => {
+      const mapped = __memDispatch.reflect_apply(fn, thisArg, [v, i]);
+      __memDispatch.propagate_exception(true);
+      return mapped;
+    });
+  },
+  // `[...source]`: any iterable source (a Set, a Map, an iterator) spreads its values.
+  // One push per value: `push(...source)` passes each value as an argument and
+  // overflows the stack for a large source.
+  array_push_spread: (target, source) => {
+    const iterate = source?.[Symbol.iterator];
+    if (Array.isArray(target) && typeof iterate === 'function') {
+      const it = __reflectApply(iterate, source, []);
+      const next = it.next;
+      while (!__iteratorStep(it, next, true)) target.push(__iteratorStepValue);
+    }
+    return target;
+  },
 
   // String methods — args are plain JS strings
   string_charAt: (str, idx) => String(str).charAt(idx),
   string_substring: (str, start, end) => String(str).substring(start, end),
-  string_indexOf: (str, search) => String(str).indexOf(String(search)),
-  string_slice: (str, start, end) => String(str).slice(start, end),
+  // Codegen picks these five bridges by method name alone and passes every argument.
+  string_indexOf: (str, ...args) => __jsMethodInvoke(__jsMethodGet(str, 'indexOf'), args),
+  string_slice: (str, ...args) => __jsMethodInvoke(__jsMethodGet(str, 'slice'), args),
   string_toLowerCase: (str) => String(str).toLowerCase(),
   string_toUpperCase: (str) => String(str).toUpperCase(),
   string_trim: (str) => String(str).trim(),
-  string_includes: (str, search) => String(str).includes(String(search)) ? 1 : 0,
-  string_startsWith: (str, search) => String(str).startsWith(String(search)) ? 1 : 0,
-  string_endsWith: (str, search) => String(str).endsWith(String(search)) ? 1 : 0,
+  string_includes: (str, ...args) => __jsMethodInvoke(__jsMethodGet(str, 'includes'), args),
+  string_startsWith: (str, ...args) => __jsMethodInvoke(__jsMethodGet(str, 'startsWith'), args),
+  string_endsWith: (str, ...args) => __jsMethodInvoke(__jsMethodGet(str, 'endsWith'), args),
   string_replace: (str, pattern, replacement) => {
     const s = String(str);
     const p = (pattern instanceof RegExp) ? pattern : String(pattern);
@@ -2310,8 +2781,43 @@ const __memDispatch = {
   // Captures are stored as BigInt (i64 NaN-boxed bits).
   // __jsValueToBits converts JS values to BigInt for WASM calls.
   // __bitsToJsValue converts BigInt return values back to JS.
-  closure_new: (funcIdx, captureCount, receivesThis) =>
-    receivesThis ? new __PerryReceiverClosure(funcIdx, captureCount) : new __PerryClosure(funcIdx, captureCount),
+  // A function's `__FnInfo`, made once per function before any of its closures.
+  fn_info: (name, length, protoKind, constructible) =>
+    new __FnInfo(name, length, protoKind, 0, constructible === true || constructible === 1),
+  closure_new: (funcIdx, captureCount, receivesThis, info) =>
+    receivesThis
+      ? new __PerryReceiverClosure(funcIdx, captureCount, info)
+      : new __PerryClosure(funcIdx, captureCount, info),
+  // A class constructor's `__FnInfo`, registered with the class's methods and the same
+  // arguments, kept on the class's template (see __classCtor).
+  class_set_ctor: (classId, _name, funcIdx, _protoKind, length) => {
+    const cls = String(classId);
+    __classTemplate(cls).ctor = new __FnInfo(cls, length, 0, funcIdx);
+  },
+  // A function declaration used as a value: one closure per function, so it keeps its
+  // identity and properties across reads, with the `prototype` object an ordinary
+  // function has (`prototype.constructor` is the function).
+  function_value: (funcIdx, info) => {
+    let fn = __functionValues.get(funcIdx);
+    if (!fn) {
+      fn = new __PerryClosure(funcIdx, 0, info);
+      Object.defineProperty(fn, 'length', { value: info?.length ?? 0, configurable: true });
+      Object.defineProperty(fn, 'name', { value: info?.name ?? '', configurable: true });
+      const prototype = {};
+      Object.defineProperty(prototype, 'constructor', { value: fn, writable: true, configurable: true });
+      Object.defineProperty(fn, 'prototype', { value: prototype, writable: true });
+      __functionValues.set(funcIdx, fn);
+    }
+    return fn;
+  },
+  // `F.prototype = proto`. A class's `prototype` is read-only: the store is ignored,
+  // or a TypeError in strict code.
+  function_set_prototype: (fn, proto, strict) => {
+    if ((!__holdsProperties(fn) || !Reflect.set(fn, 'prototype', proto)) && strict) {
+      throw new TypeError(`Cannot assign to read only property 'prototype' of ${typeof fn}`);
+    }
+    return proto;
+  },
   closure_this: () => {
     const receiver = __closureReceiver;
     __closureReceiver = undefined;
@@ -2368,10 +2874,12 @@ const __memDispatch = {
   },
   reflect_apply: (fn, thisArg, args) => {
     const argArr = Array.isArray(args) ? args : args !== null && typeof args === 'object' ? Array.from(args) : [];
-    if (__classMethodFns.has(fn)) return fn.apply(thisArg, argArr);
+    if (__classMethodFns.has(fn)) return __reflectApply(fn, thisArg, argArr);
     if (typeof fn === 'function') return __callHostFunction(fn, argArr, thisArg);
     return __callClosureMethod(fn, thisArg, argArr);
   },
+  // Four or more arguments: `closure_call_n(closure, a0, a1, ...)`.
+  closure_call_n: (closure, ...args) => __memDispatch.closure_call_spread(closure, args),
   closure_call_spread: (closure, args) => {
     const argArr = Array.isArray(args) ? args : [];
     if (typeof closure === 'function') return __callHostFunction(closure, argArr);
@@ -2379,17 +2887,22 @@ const __memDispatch = {
     const fn = wasmInstance.exports.__indirect_function_table?.get(closure.funcIdx | 0);
     if (!fn) return undefined;
     const padded = __padBigintArgs(fn, closure.captures.length, argArr.map(v => __jsValueToBits(v)));
-    return __bitsToJsValue(fn(...closure.captures, ...padded));
+    // A void function's export returns `undefined`, not bits.
+    const result = fn(...closure.captures, ...padded);
+    return result === undefined ? undefined : __bitsToJsValue(result);
   },
+  // `obj.name(...xs)` / `obj[key](...xs)`: the member is read and invoked as the async
+  // path does, so an own property wins and a non-callable one throws.
+  method_call_spread: (obj, name, args) => __jsMethodInvoke(__jsMethodGet(obj, name), args),
 
   // Array higher-order methods — WASM callbacks use i64 (BigInt) params/returns.
   array_map: (arr, cb) => {
-    const call = Array.isArray(arr) ? __arrayCallback(cb) : undefined;
+    const call = __arrayOrTyped(arr) ? __arrayCallback(cb) : undefined;
     if (!call) return [];
     return arr.map((v, i) => __bitsToJsValue(call(__jsValueToBits(v), __jsValueToBits(i), __jsValueToBits(arr))));
   },
   array_filter: (arr, cb) => {
-    const call = Array.isArray(arr) ? __arrayCallback(cb) : undefined;
+    const call = __arrayOrTyped(arr) ? __arrayCallback(cb) : undefined;
     if (!call) return [];
     return arr.filter((v, i) => {
       const r = call(__jsValueToBits(v), __jsValueToBits(i), __jsValueToBits(arr));
@@ -2399,13 +2912,15 @@ const __memDispatch = {
       return !!rv;
     });
   },
+  // `forEach` is dispatched by name, so a Set or a Map receiver reaches it too.
   array_forEach: (arr, cb) => {
-    const call = Array.isArray(arr) ? __arrayCallback(cb) : undefined;
+    const isCollection = __arrayOrTyped(arr) || arr instanceof Set || arr instanceof Map;
+    const call = isCollection ? __arrayCallback(cb) : undefined;
     if (!call) return;
     arr.forEach((v, i) => call(__jsValueToBits(v), __jsValueToBits(i), __jsValueToBits(arr)));
   },
   array_reduce: (arr, cb, initial) => {
-    const call = Array.isArray(arr) ? __arrayCallback(cb) : undefined;
+    const call = __arrayOrTyped(arr) ? __arrayCallback(cb) : undefined;
     if (!call) return undefined;
     let acc = initial === undefined ? __jsValueToBits(arr[0]) : __jsValueToBits(initial);
     const startIdx = initial === undefined ? 1 : 0;
@@ -2413,47 +2928,92 @@ const __memDispatch = {
     return __bitsToJsValue(acc);
   },
   array_find: (arr, cb) => {
-    const call = Array.isArray(arr) ? __arrayCallback(cb) : undefined;
+    const call = __arrayOrTyped(arr) ? __arrayCallback(cb) : undefined;
     if (!call) return undefined;
     for (let i = 0; i < arr.length; i++) {
-      const vBits = __jsValueToBits(arr[i]);
-      if (__bitsToJsValue(call(vBits, __jsValueToBits(i), __jsValueToBits(arr)))) return arr[i];
+      // The element the predicate saw, whatever the predicate writes.
+      const v = arr[i];
+      if (__bitsToJsValue(call(__jsValueToBits(v), __jsValueToBits(i), __jsValueToBits(arr)))) return v;
     }
     return undefined;
   },
   array_find_index: (arr, cb) => {
-    const call = Array.isArray(arr) ? __arrayCallback(cb) : undefined;
+    const call = __arrayOrTyped(arr) ? __arrayCallback(cb) : undefined;
     if (!call) return -1;
     for (let i = 0; i < arr.length; i++) { if (__bitsToJsValue(call(__jsValueToBits(arr[i]), __jsValueToBits(i), __jsValueToBits(arr)))) return i; }
     return -1;
   },
+  array_find_last: (arr, cb) => __reflectApply(Array.prototype.findLast, arr, [__hostPredicate(cb)]),
+  array_find_last_index: (arr, cb) => __reflectApply(Array.prototype.findLastIndex, arr, [__hostPredicate(cb)]),
   array_sort: (arr, cb) => {
-    if (!Array.isArray(arr)) return arr;
+    if (!__arrayOrTyped(arr)) return arr;
     if (cb === undefined || cb === null) { arr.sort(); return arr; }
     const call = __arrayCallback(cb);
     if (!call) { arr.sort(); return arr; }
     arr.sort((a, b) => { const r = call(__jsValueToBits(a), __jsValueToBits(b)); return __bitsToJsValue(r); });
     return arr;
   },
-  array_some: (arr, cb) => {
-    const call = Array.isArray(arr) ? __arrayCallback(cb) : undefined;
-    if (!call) return 0;
-    return arr.some((v, i) => __bitsToJsValue(call(__jsValueToBits(v), __jsValueToBits(i), __jsValueToBits(arr)))) ? 1 : 0;
+  // `reduceRight`, the change-by-copy methods and `copyWithin` run the host's own, so
+  // hole handling, argument coercions and errors are the host's. `initial` is empty when
+  // the call passes none: an explicit undefined is an initial value.
+  array_reduce_right: (arr, cb, ...initial) => {
+    const call = __arrayCallback(cb);
+    const fn = call ? (...args) => __bitsToJsValue(call(...args.map(__jsValueToBits))) : cb;
+    return __reflectApply(Array.prototype.reduceRight, arr, [fn, ...initial]);
   },
-  array_every: (arr, cb) => {
-    const call = Array.isArray(arr) ? __arrayCallback(cb) : undefined;
-    if (!call) return 0;
-    return arr.every((v, i) => __bitsToJsValue(call(__jsValueToBits(v), __jsValueToBits(i), __jsValueToBits(arr)))) ? 1 : 0;
+  array_to_reversed: (arr) => __reflectApply(Array.prototype.toReversed, arr, []),
+  array_to_sorted: (arr) => __reflectApply(Array.prototype.toSorted, arr, []),
+  array_to_sorted_cmp: (arr, cb) => {
+    const call = __arrayCallback(cb);
+    const cmp = call ? (a, b) => __bitsToJsValue(call(__jsValueToBits(a), __jsValueToBits(b))) : cb;
+    return __reflectApply(Array.prototype.toSorted, arr, [cmp]);
   },
+  array_to_spliced: (arr, start, deleteCount, ...items) => __reflectApply(Array.prototype.toSpliced, arr, [start, deleteCount, ...items]),
+  array_with: (arr, index, value) => __reflectApply(Array.prototype.with, arr, [index, value]),
+  array_copy_within: (arr, target, start, end) => __reflectApply(Array.prototype.copyWithin, arr, [target, start, end]),
+  array_some: (arr, cb) => __arrayOrTyped(arr) && arr.some(__hostPredicate(cb)) ? 1 : 0,
+  array_every: (arr, cb) => __arrayOrTyped(arr) && arr.every(__hostPredicate(cb)) ? 1 : 0,
 
   // Classes — args are plain JS values. obj is the object, className/methodName are strings.
   // class_new returns a plain object carrying its class name (see __classInstance).
   // class_set_method/class_call_method interact with WASM indirect call table.
-  class_new: (className, fieldCount) => __classInstance(String(className)),
+  class_new: (className, ctorIdx) => __classInstance(__classNoteCtorSlot(className, ctorIdx)),
+  // `new C()` where C's chain of user classes ends at the built-in `base` (Map, Array,
+  // ...): the built-in object itself, on C's prototype.
+  class_new_host: (className, ctorIdx, base) => {
+    const cls = __classNoteCtorSlot(className, ctorIdx);
+    __linkHostBase(cls, String(base));
+    return Object.setPrototypeOf(Reflect.construct(globalThis[String(base)], []), __classProto(cls));
+  },
+  // `super(...args)` into the built-in an instance from class_new_host was made from.
+  // A collection's entries go through the instance's `set`/`add` (see __addMapEntries).
+  // Array elements are own data properties and a Date's time value is
+  // set directly, past any accessor or override on the subclass.
+  host_super_init: (obj, args) => {
+    const a = Array.isArray(args) ? args : [];
+    if (obj instanceof Map || obj instanceof WeakMap) {
+      if (a[0] != null) __addMapEntries(obj, a[0]);
+    } else if (obj instanceof Set || obj instanceof WeakSet) {
+      if (a[0] != null) {
+        const add = __hostAdder(obj, 'add');
+        for (const v of a[0]) add(v);
+      }
+    } else if (Array.isArray(obj)) {
+      const made = Array(...a);
+      obj.length = made.length;
+      for (const i of Object.keys(made)) {
+        Object.defineProperty(obj, i, { value: made[i], writable: true, enumerable: true, configurable: true });
+      }
+    } else if (obj instanceof Date) {
+      __reflectApply(Date.prototype.setTime, obj, [new Date(...a).getTime()]);
+    }
+    return obj;
+  },
   class_ref: (className, ctorIdx) => __classRef(String(className), ctorIdx | 0),
-  class_fresh: (className, ctorIdx, caps) => __classEvaluate(String(className), ctorIdx | 0, caps),
-  class_eval_begin: (className, ctorIdx) => {
-    const ctor = __classEvaluate(String(className), ctorIdx | 0, []);
+  class_fresh: (className, ctorIdx, caps, base, init) =>
+    __classEvaluate(String(className), ctorIdx | 0, caps, base, init | 0),
+  class_eval_begin: (className, ctorIdx, base, init) => {
+    const ctor = __classEvaluate(String(className), ctorIdx | 0, [], base, init | 0);
     __classDefining.push(ctor);
     return ctor;
   },
@@ -2473,17 +3033,14 @@ const __memDispatch = {
     if ((funcIdx | 0) >= 0) __classStaticRun(String(className), __classDefiningTop(), funcIdx | 0);
   },
   class_eval_end: (className) => __classDefining.pop(),
-  class_define_computed: (className, ctorIdx, key, kind, isStatic, a, b) =>
-    __classDefineComputed(String(className), ctorIdx | 0, key, kind | 0, !!isStatic, a | 0, b | 0),
+  class_define_computed: (className, ctorIdx, key, kind, isStatic, a, b, protoKind, length) =>
+    __classDefineComputed(String(className), ctorIdx | 0, key, kind | 0, !!isStatic, a | 0, b | 0,
+      (kind | 0) === 0 ? new __FnInfo(__methodKeyName(key), length | 0, protoKind, a | 0) : undefined),
   // `static [key] = value` of a class declared once.
   class_static_define: (className, ctorIdx, key, value) => {
     const cls = String(className);
-    const evaluation = __classDefiningOf(cls);
-    if (evaluation) {
-      Object.defineProperty(evaluation, key, { value, writable: true, configurable: true, enumerable: true });
-    } else {
-      (classStaticTable[cls] ||= {})[typeof key === 'symbol' ? key : String(key)] = value;
-    }
+    Object.defineProperty(__classDefiningOf(cls) || __classRef(cls, ctorIdx | 0), key,
+      { value, writable: true, configurable: true, enumerable: true });
   },
   class_static_this: (className, ctorIdx) => {
     let armed = __classStaticThis;
@@ -2509,12 +3066,12 @@ const __memDispatch = {
     const name = String(slot);
     const ev = __instanceEvaluationOf(instance);
     let key;
-    if (ev && Object.prototype.hasOwnProperty.call(ev, name)) key = ev[name];
+    if (ev && __hasOwn(ev, name)) key = ev[name];
     else key = (classStaticTable[String(className)] || {})[name];
     Object.defineProperty(instance, key, { value, writable: true, configurable: true, enumerable: true });
   },
   // ToPropertyKey, object-to-primitive conversion included (`Object(Symbol.iterator)`).
-  to_property_key: (v) => Reflect.ownKeys({ [v]: 0 })[0],
+  to_property_key: (v) => Reflect.ownKeys({ [__hostKey(v)]: 0 })[0],
   // A refresh of a path that never evaluated the class gets `undefined`: a no-op.
   class_env_refresh: (ctor, caps) => {
     const evaluation = __evaluationOf(ctor);
@@ -2554,31 +3111,39 @@ const __memDispatch = {
   // template answers for the evaluation that built it.
   class_instanceof_value: (classId, obj, ctor) => {
     const e = __evaluationOf(ctor);
-    if (e && obj && typeof obj === 'object' && __classOf(obj) === e.template) {
+    if (e && obj && typeof obj === 'object' && __instanceClassOf(obj) === e.template) {
       return (__instanceEvaluationOf(obj) || __classTemplate(e.template).first) === ctor;
     }
     return __memDispatch.class_instanceof(obj, classId) === 1;
   },
-  class_set_method: (classId, methodName, funcIdx) => {
-    const cls = String(classId);
-    if (!classMethodTable[cls]) classMethodTable[cls] = {};
-    classMethodTable[cls][String(methodName)] = funcIdx | 0;
-  },
-  // A class value made before registration gets the method too.
-  class_set_static_method: (classId, methodName, funcIdx) => {
+  class_set_method: (classId, methodName, funcIdx, protoKind, length) => {
     const cls = String(classId);
     const name = String(methodName);
-    (classStaticMethodTable[cls] ||= Object.create(null))[name] = funcIdx | 0;
+    if (!classMethodTable[cls]) classMethodTable[cls] = {};
+    classMethodTable[cls][name] = new __FnInfo(name, length, protoKind, funcIdx);
+  },
+  // A class value made before registration gets the method too.
+  class_set_static_method: (classId, methodName, funcIdx, protoKind, length) => {
+    const cls = String(classId);
+    const name = String(methodName);
+    (classStaticMethodTable[cls] ||= Object.create(null))[name] = new __FnInfo(name, length, protoKind, funcIdx);
     __classStaticMethodValues.get(cls)?.delete(name);
     const ref = __classRefs.get(cls);
     if (ref) __defineHidden(ref, name, __classStaticMethodValue(cls, name));
+  },
+  // A private accessor (`#x`) is not a property.
+  class_set_accessor: (classId, name, funcIdx, code) => {
+    const key = String(name);
+    if (key.startsWith('#')) return;
+    const pair = __classAccessorPair(code & 2 ? classStaticAccessorTable : classAccessorTable, String(classId), key, false);
+    pair[code & 1 ? 'set' : 'get'] = funcIdx | 0;
   },
   class_call_method: (obj, methodNameId, argsArr) => {
     // methodNameId is a plain number (string table index), not a decoded JS value
     const mname = stringTable[methodNameId | 0];
     // A static member of a class value.
     if (typeof obj === 'function') {
-      const member = __classStaticGet(obj[__classRefName], mname, obj, obj);
+      const member = obj[mname];
       if (typeof member === 'function') return __callHostFunction(member, Array.isArray(argsArr) ? argsArr : [], obj);
     }
     if (obj && __classOf(obj)) {
@@ -2586,7 +3151,7 @@ const __memDispatch = {
       while (cls) {
         const methods = classMethodTable[cls];
         if (methods && mname in methods) {
-          const fn = wasmInstance?.exports.__indirect_function_table?.get(methods[mname]);
+          const fn = wasmInstance?.exports.__indirect_function_table?.get(methods[mname].funcIdx);
           if (fn) {
             const args = Array.isArray(argsArr) ? argsArr : [];
             // WASM functions use i64 (BigInt) params/returns.
@@ -2620,7 +3185,7 @@ const __memDispatch = {
       setBordered: "perry_ui_button_set_bordered", setTitle: "perry_ui_button_set_title",
       setTextColor: "perry_ui_button_set_text_color", setImage: "perry_ui_button_set_image",
       fillRect: "perry_ui_canvas_fill_rect", strokeRect: "perry_ui_canvas_stroke_rect",
-      clearRect: "perry_ui_canvas_clear_rect", setFillColor: "perry_ui_canvas_set_fill_color",
+      clearRect: "perry_ui_canvas_clear_rect", fillGradient: "perry_ui_canvas_fill_gradient", setFillColor: "perry_ui_canvas_set_fill_color",
       setStrokeColor: "perry_ui_canvas_set_stroke_color", beginPath: "perry_ui_canvas_begin_path",
       moveTo: "perry_ui_canvas_move_to", lineTo: "perry_ui_canvas_line_to",
       arc: "perry_ui_canvas_arc", closePath: "perry_ui_canvas_close_path",
@@ -2648,70 +3213,47 @@ const __memDispatch = {
   class_method_home: (className, isStatic) => ({ __classHome__: String(className), isStatic: !!isStatic }),
   // A null parent is `extends null`; the parent walks end there as at a root class.
   class_extends_null: (className) => { classParentTable[String(className)] = null; },
+  // `class A extends F` with a user function F: A's prototype inherits F's current one.
+  class_extends_value: (className, value) => {
+    if (__isPerryClosure(value) && (value.prototype === null || __holdsProperties(value.prototype))) {
+      __classFunctionParentProtos.set(String(className), value.prototype);
+    }
+  },
   class_get_field: (obj, name) => {
     if (obj === null || obj === undefined) __throwNullReceiver(obj, name);
-    if (typeof obj === 'function') return __classStaticGet(obj[__classRefName], String(name), obj, obj);
-    if (!__holdsProperties(obj)) return undefined;
-    const fname = String(name);
-    // Check for compiled getter method — WASM uses i64 (BigInt)
-    if (__classOf(obj)) {
-      let cls = __classOf(obj);
-      while (cls) {
-        const methods = classMethodTable[cls];
-        if (methods && ('__get_' + fname) in methods) {
-          const fn = wasmInstance?.exports.__indirect_function_table?.get(methods['__get_' + fname]);
-          if (fn) return __bitsToJsValue(fn(__jsValueToBits(obj)));
-        }
-        cls = classParentTable[cls] || null;
-      }
-      // A compiled method read as a value (`o.m`, and the `o.m?.()` guard, which is
-      // `o.m == null`): it lives in the WASM table, not on the object.
-      if (!Object.prototype.hasOwnProperty.call(obj, fname)) {
-        for (let c = __classOf(obj); c; c = classParentTable[c] || null) {
-          const methods = classMethodTable[c];
-          if (methods && Object.prototype.hasOwnProperty.call(methods, fname)) {
-            return __classMethodValue(c, fname, __instanceEvaluationOf(obj));
-          }
-        }
-      }
-    }
-    return obj[fname];
+    if (!__holdsProperties(obj) && typeof obj !== 'symbol') return undefined;
+    return obj[String(name)];
   },
   class_set_field: (obj, name, value) => {
-    if (typeof obj === 'function') {
-      const fname = String(name);
-      const cls = obj[__classRefName];
-      const statics = cls === undefined ? undefined : (classStaticTable[cls] ||= {});
-      if (statics && (Object.prototype.hasOwnProperty.call(statics, fname) || !(fname in obj))) statics[fname] = value;
-      else obj[fname] = value;
-      return;
-    }
-    if (!__holdsProperties(obj)) return;
-    const fname = String(name);
-    // Check for compiled setter method — WASM uses i64 (BigInt)
-    if (__classOf(obj)) {
-      let cls = __classOf(obj);
-      while (cls) {
-        const methods = classMethodTable[cls];
-        if (methods && ('__set_' + fname) in methods) {
-          const fn = wasmInstance?.exports.__indirect_function_table?.get(methods['__set_' + fname]);
-          if (fn) { fn(__jsValueToBits(obj), __jsValueToBits(value)); return; }
-        }
-        cls = classParentTable[cls] || null;
-      }
-    }
-    obj[fname] = value;
+    if (__holdsProperties(obj)) obj[String(name)] = value;
   },
-  class_set_static: (classId, name, value) => {
+  // A named field is defined: an inherited accessor or read-only property does not see it.
+  class_init_field: (obj, name, value) => {
+    if (!__holdsProperties(obj)) return;
+    const key = String(name);
+    if (key in obj) Object.defineProperty(obj, key, { value, writable: true, configurable: true, enumerable: true });
+    else obj[key] = value;
+  },
+  // The first store is the initializer, which defines the field over an intrinsic
+  // property or static method of that name; a later one is an assignment.
+  class_set_static: (classId, name, value, ctorIdx) => {
     const cls = String(classId);
-    if (!classStaticTable[cls]) classStaticTable[cls] = {};
-    classStaticTable[cls][String(name)] = value;
+    const key = String(name);
+    if (__isComputedKeySlot(key)) {
+      (classStaticTable[cls] ||= {})[key] = value;
+      return value;
+    }
+    const ref = __classRef(cls, ctorIdx | 0);
+    const { fields } = __classTemplate(cls);
+    if (fields.has(key)) ref[key] = value;
+    else Object.defineProperty(ref, key, { value, writable: true, configurable: true, enumerable: true });
+    fields.add(key);
     return value;
   },
-  class_get_static: (classId, name) => {
-    const cls = String(classId); const statics = classStaticTable[cls];
-    if (!statics) return undefined;
-    return statics[String(name)];
+  class_get_static: (classId, name, ctorIdx) => {
+    const cls = String(classId);
+    const key = String(name);
+    return __isComputedKeySlot(key) ? (classStaticTable[cls] || {})[key] : __classRef(cls, ctorIdx | 0)[key];
   },
   class_instanceof: (obj, classId) => {
     if (!obj || typeof obj !== 'object') return 0;
@@ -2719,7 +3261,7 @@ const __memDispatch = {
     // A user-class instance (see __classInstance): its chain is the class table,
     // and as a plain object it is also an instance of Object.
     if (__classOf(obj)) {
-      let cls = __classOf(obj);
+      let cls = __instanceClassOf(obj);
       while (cls) { if (cls === target) return 1; cls = classParentTable[cls] || null; }
       return target === 'Object' ? 1 : 0;
     }
@@ -2727,26 +3269,42 @@ const __memDispatch = {
     const ctor = globalThis[target];
     return typeof ctor === 'function' && obj instanceof ctor ? 1 : 0;
   },
-  class_set_parent: (childId, parentId) => { classParentTable[String(childId)] = String(parentId); },
+  class_set_parent: (childId, parentId, parentCtorIdx) => {
+    classParentTable[String(childId)] = String(parentId);
+    if (parentCtorIdx !== undefined) classCtorSlotTable[String(parentId)] = parentCtorIdx | 0;
+  },
   // `super[key]` in an instance method of `cls`, with the receiver as `this`.
   class_super_get: (obj, cls, mname) => __superGet({ __classHome__: String(cls), isStatic: false }, mname, obj),
   // Calls what class_super_get read, after the arguments were evaluated. A compiled
   // method gets its arguments as Perry values; a non-callable throws, as in JS.
   class_super_call: (fn, obj, mname, args) => {
-    if (__classMethodFns.has(fn)) return fn.apply(obj, args);
+    if (__classMethodFns.has(fn)) return __reflectApply(fn, obj, args);
     if (typeof fn === 'function') return __callHostFunction(fn, args, obj);
-    if (fn && typeof fn === 'object' && typeof fn.funcIdx !== 'undefined') {
-      return __memDispatch.closure_call_spread(fn, args);
-    }
+    if (fn && typeof fn === 'object' && typeof fn.funcIdx !== 'undefined') return __callClosureMethod(fn, obj, args);
     throw new TypeError(`(intermediate value)${mname === undefined ? '' : '.' + String(mname)} is not a function`);
   },
 
   // JSON — args are plain JS values
   json_parse: (str) => { try { return JSON.parse(String(str)); } catch (e) { if (tryDepth > 0) currentException = e; return undefined; } },
-  // A Perry closure arrives as {funcIdx, captures}; JSON.stringify needs a function.
-  json_stringify: (val, replacer, space) => JSON.stringify(val,
-    replacer && typeof replacer.funcIdx !== 'undefined'
-      ? (key, value) => callWasmClosure(replacer, key, value) : replacer, space),
+  // A closure value is omitted as a function is, through a `toJSON` its prototype has
+  // only meanwhile; a replacer function gets the closure itself.
+  json_stringify: (val, replacer, space) => {
+    const host = __hostAccessor(replacer);
+    const replace = typeof host === 'function' ? function (...args) {
+      const result = __reflectApply(host, this, args);
+      return __isPerryClosure(result) ? undefined : result;
+    } : host;
+    const proto = __PerryClosure.prototype;
+    const outer = Object.getOwnPropertyDescriptor(proto, 'toJSON');
+    if (typeof replace === 'function') delete proto.toJSON;
+    else __defineHidden(proto, 'toJSON', function () { return __isPerryClosure(this) ? undefined : this; });
+    try {
+      return JSON.stringify(val, replace, space);
+    } finally {
+      if (outer) Object.defineProperty(proto, 'toJSON', outer);
+      else delete proto.toJSON;
+    }
+  },
 
   // Map — args are plain JS values (m is the Map object itself)
   map_new: () => new Map(),
@@ -2762,7 +3320,7 @@ const __memDispatch = {
 
   // Set — args are plain JS values (s is the Set object itself)
   set_new: () => new Set(),
-  set_new_from_array: (arr) => new Set(Array.isArray(arr) ? arr : []),
+  set_new_from_array: (iterable) => new Set(iterable),
   set_add: (s, value) => { if (s instanceof Set) s.add(value); },
   set_has: (s, value) => (s instanceof Set && s.has(value)) ? 1 : 0,
   set_delete: (s, value) => { if (s instanceof Set) s.delete(value); },
@@ -2770,9 +3328,81 @@ const __memDispatch = {
   set_clear: (s) => { if (s instanceof Set) s.clear(); },
   set_values: (s) => (s instanceof Set) ? [...s.values()] : [],
 
+  // WeakRef / FinalizationRegistry are the host's; a Perry closure cleanup callback is
+  // wrapped so the host can call it.
+  weakref_new: (target) => new WeakRef(target),
+  weakref_deref: (ref) => __reflectApply(WeakRef.prototype.deref, ref, []),
+  finreg_new: (cb) => {
+    const call = __arrayCallback(cb);
+    return new FinalizationRegistry(call ? (held) => { call(__jsValueToBits(held)); } : cb);
+  },
+  finreg_register: (reg, target, held, token) =>
+    __reflectApply(FinalizationRegistry.prototype.register, reg, [target, held, token]),
+  finreg_unregister: (reg, token) => __reflectApply(FinalizationRegistry.prototype.unregister, reg, [token]),
+  // The Set/Map `for...of` fast path steps `slot = cursor_next(coll, slot + 1, ep)`,
+  // then `ep = compaction_epoch(coll)`, and reads the entry with `*_at(coll, slot)`;
+  // -1 ends the loop. A host collection has no slots, so each loop owns a live iterator:
+  // `ep` carries its id (0 before the first step) and the slot is that same id, so a
+  // nested loop over the same collection cannot move it, and entries added or deleted
+  // mid-loop behave as in a host loop.
+  // The emitters release a loop's cursor around it (`cursor_release`): a loop that
+  // ends by `break`, `return` or `throw` still holds it, so its iterator is closed.
+  collection_cursor_next: (coll, _slot, ep) => {
+    __collectionCursorLast = 0;
+    if (!(coll instanceof Set || coll instanceof Map)) return -1;
+    let loops = __collectionCursors.get(coll);
+    if (!loops) __collectionCursors.set(coll, (loops = new Map()));
+    let id = ep;
+    let cur = loops.get(id);
+    if (!cur) {
+      id = ++__collectionCursorSeq;
+      const iter = coll[Symbol.iterator]();
+      cur = { iter, next: iter.next, value: undefined };
+      loops.set(id, cur);
+    }
+    // A step that throws ends the loop without closing the iterator, as a host loop does.
+    // User code in `next` may step another loop, so only a successful step publishes `id`.
+    try {
+      const step = __reflectApply(cur.next, cur.iter, []);
+      if (Object(step) !== step) throw new TypeError('Iterator result is not an object');
+      if (step.done) {
+        loops.delete(id);
+        __collectionCursorLast = 0;
+        return -1;
+      }
+      cur.value = step.value;
+    } catch (error) {
+      loops.delete(id);
+      __collectionCursorLast = 0;
+      throw error;
+    }
+    __collectionCursorLast = id;
+    return id;
+  },
+  // Read right after `cursor_next`: the id of the loop it stepped.
+  collection_cursor_epoch: () => __collectionCursorLast,
+  // After a `throw` (`threw`), the body's error wins over any from closing (IteratorClose).
+  collection_cursor_release: (coll, ep, threw) => {
+    const loops = __collectionCursors.get(coll);
+    const cur = loops && loops.get(ep);
+    if (!cur) return;
+    loops.delete(ep);
+    try {
+      const close = cur.iter.return;
+      if (close == null) return;
+      const result = __reflectApply(close, cur.iter, []);
+      if (Object(result) !== result) throw new TypeError('Iterator result is not an object');
+    } catch (error) {
+      if (!threw) throw error;
+    }
+  },
+  set_value_at: (s, slot) => __collectionCursorValue(s, slot),
+  map_entry_key_at: (m, slot) => (__collectionCursorValue(m, slot) || [])[0],
+  map_entry_value_at: (m, slot) => (__collectionCursorValue(m, slot) || [])[1],
+
   // Date — arg is a plain JS value (the Date object itself once created)
   date_new: () => new Date(),
-  date_new_val: (...args) => (args.length === 0) ? new Date() : new Date(args[0]),
+  date_new_val: (...args) => new Date(...args),
   date_now: () => Date.now(),
   date_parse: (s) => Date.parse(String(s)),
   date_utc: (...args) => Date.UTC(...args.map(Number)),
@@ -2785,6 +3415,7 @@ const __memDispatch = {
   date_to_locale_date_string: (d) => (d instanceof Date) ? d.toLocaleDateString() : '',
   date_to_locale_time_string: (d) => (d instanceof Date) ? d.toLocaleTimeString() : '',
   date_to_json: (d) => (d instanceof Date) ? d.toJSON() : null,
+  date_to_utc_string: (d) => __reflectApply(Date.prototype.toUTCString, d, []),
   date_get_full_year: (d) => (d instanceof Date) ? d.getFullYear() : 0,
   date_get_month: (d) => (d instanceof Date) ? d.getMonth() : 0,
   date_get_date: (d) => (d instanceof Date) ? d.getDate() : 0,
@@ -2802,17 +3433,36 @@ const __memDispatch = {
   date_get_utc_seconds: (d) => (d instanceof Date) ? d.getUTCSeconds() : 0,
   date_get_utc_milliseconds: (d) => (d instanceof Date) ? d.getUTCMilliseconds() : 0,
   date_get_timezone_offset: (d) => (d instanceof Date) ? d.getTimezoneOffset() : 0,
-  date_set_utc_full_year: (d, v) => (d instanceof Date) ? d.setUTCFullYear(Number(v)) : 0,
-  date_set_utc_month: (d, v) => (d instanceof Date) ? d.setUTCMonth(Number(v)) : 0,
-  date_set_utc_date: (d, v) => (d instanceof Date) ? d.setUTCDate(Number(v)) : 0,
-  date_set_utc_hours: (d, v) => (d instanceof Date) ? d.setUTCHours(Number(v)) : 0,
-  date_set_utc_minutes: (d, v) => (d instanceof Date) ? d.setUTCMinutes(Number(v)) : 0,
-  date_set_utc_seconds: (d, v) => (d instanceof Date) ? d.setUTCSeconds(Number(v)) : 0,
-  date_set_utc_milliseconds: (d, v) => (d instanceof Date) ? d.setUTCMilliseconds(Number(v)) : 0,
+  // A setter takes every argument the call passed and a non-Date receiver throws, as
+  // the host's own setter does.
+  date_set_utc_full_year: (d, ...v) => __reflectApply(Date.prototype.setUTCFullYear, d, v),
+  date_set_utc_month: (d, ...v) => __reflectApply(Date.prototype.setUTCMonth, d, v),
+  date_set_utc_date: (d, ...v) => __reflectApply(Date.prototype.setUTCDate, d, v),
+  date_set_utc_hours: (d, ...v) => __reflectApply(Date.prototype.setUTCHours, d, v),
+  date_set_utc_minutes: (d, ...v) => __reflectApply(Date.prototype.setUTCMinutes, d, v),
+  date_set_utc_seconds: (d, ...v) => __reflectApply(Date.prototype.setUTCSeconds, d, v),
+  date_set_utc_milliseconds: (d, ...v) => __reflectApply(Date.prototype.setUTCMilliseconds, d, v),
+  date_set_full_year: (d, ...v) => __reflectApply(Date.prototype.setFullYear, d, v),
+  date_set_month: (d, ...v) => __reflectApply(Date.prototype.setMonth, d, v),
+  date_set_date: (d, ...v) => __reflectApply(Date.prototype.setDate, d, v),
+  date_set_hours: (d, ...v) => __reflectApply(Date.prototype.setHours, d, v),
+  date_set_minutes: (d, ...v) => __reflectApply(Date.prototype.setMinutes, d, v),
+  date_set_seconds: (d, ...v) => __reflectApply(Date.prototype.setSeconds, d, v),
+  date_set_milliseconds: (d, ...v) => __reflectApply(Date.prototype.setMilliseconds, d, v),
+  date_set_time: (d, ...v) => __reflectApply(Date.prototype.setTime, d, v),
 
   // Error — args are plain JS values
   error_new: (msg) => new Error(msg === undefined ? undefined : String(msg)),
+  error_new_kind: (kind, msg) =>
+    new ([Error, TypeError, RangeError, ReferenceError, SyntaxError][kind] || Error)(msg === undefined ? undefined : String(msg)),
   error_message: (e) => (e instanceof Error) ? e.message : '',
+  // `super(...args)`: the parent's compiled constructor at table slot `ctorIdx` runs
+  // on `self` with `args`, then the parent's captures `caps`.
+  super_call_spread: (self, ctorIdx, args, caps) => {
+    const impl = wasmInstance.exports.__indirect_function_table.get(ctorIdx | 0);
+    __invokeConstructor(impl, caps.length, __jsValueToBits(self), ...[...args, ...caps].map(__jsValueToBits));
+    return undefined;
+  },
   // `super(msg)` in a class extending a built-in Error: the instance is a plain
   // object (see __classInstance), so it takes the message the Error constructor would
   // give it, non-enumerable as on a real Error. Returns the instance.
@@ -2879,7 +3529,17 @@ const __memDispatch = {
 
   // Crypto — args are plain JS values
   crypto_random_uuid: () => crypto.randomUUID(),
-  crypto_random_uuidv7: () => crypto.randomUUIDv7(),
+  // Web Crypto has no `randomUUIDv7`: an RFC 9562 version-7 UUID is the 48-bit Unix
+  // millisecond time, then random bits under the version and variant fields.
+  crypto_random_uuidv7: () => {
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    let ms = Date.now();
+    for (let i = 5; i >= 0; i--, ms = Math.floor(ms / 256)) b[i] = ms % 256;
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  },
   crypto_random_bytes: (n) => crypto.getRandomValues(new Uint8Array(n)),
   crypto_sha256: (data) => {
     const str = String(data);
@@ -2892,7 +3552,7 @@ const __memDispatch = {
   crypto_md5: () => undefined,
 
   // Path — args are plain JS strings
-  path_join: (a, b) => (String(a) + '/' + String(b)).replace(/\/+/g, '/'),
+  path_join: (...parts) => parts.map(String).join('/').replace(/\/+/g, '/'),
   path_dirname: (str) => { const s = String(str); const idx = s.lastIndexOf('/'); return idx >= 0 ? (s.substring(0, idx) || '/') : '.'; },
   path_basename: (str) => { const s = String(str); const idx = s.lastIndexOf('/'); return idx >= 0 ? s.substring(idx + 1) : s; },
   path_extname: (str) => { const s = String(str); const base = s.substring(s.lastIndexOf('/') + 1); const idx = base.lastIndexOf('.'); return idx > 0 ? base.substring(idx) : ''; },
@@ -2921,20 +3581,23 @@ const __memDispatch = {
     return result;
   },
   uint8array_new: (size) => new Uint8Array(size),
-  uint8array_from: (val) => Uint8Array.from(Array.isArray(val) ? val : []),
+  uint8array_from: (val) => Uint8Array.from(val),
   uint8array_length: (buf) => (buf instanceof Uint8Array) ? buf.length : 0,
   uint8array_get: (buf, idx) => (buf instanceof Uint8Array) ? buf[idx] : 0,
   uint8array_set: (buf, idx, val) => { if (buf instanceof Uint8Array) buf[idx] = val; },
 
   // Timers — closure arg is the closure object itself (decoded from POINTER_TAG)
   // Captures are already BigInt from closure_set_capture.
+  // A host function (a bound one) is the host's own callback.
   set_timeout: (closure, delay) => {
+    if (typeof closure === 'function') return setTimeout(closure, delay);
     if (!closure || typeof closure.funcIdx === 'undefined' || !wasmInstance) return 0;
-    return setTimeout(() => { const fn = wasmInstance.exports.__indirect_function_table?.get(closure.funcIdx | 0); if (fn) fn(...closure.captures); }, delay);
+    return setTimeout(() => { const fn = wasmInstance.exports.__indirect_function_table?.get(closure.funcIdx | 0); if (fn) fn(...__padBigintArgs(fn, 0, [...closure.captures])); }, delay);
   },
   set_interval: (closure, delay) => {
+    if (typeof closure === 'function') return setInterval(closure, delay);
     if (!closure || typeof closure.funcIdx === 'undefined' || !wasmInstance) return 0;
-    return setInterval(() => { const fn = wasmInstance.exports.__indirect_function_table?.get(closure.funcIdx | 0); if (fn) fn(...closure.captures); }, delay);
+    return setInterval(() => { const fn = wasmInstance.exports.__indirect_function_table?.get(closure.funcIdx | 0); if (fn) fn(...__padBigintArgs(fn, 0, [...closure.captures])); }, delay);
   },
   clear_timeout: (id) => { clearTimeout(id); },
   clear_interval: (id) => { clearInterval(id); },
@@ -2989,7 +3652,7 @@ const __memDispatch = {
     const newP = p.then(val => {
       if (closure && typeof closure.funcIdx !== 'undefined' && wasmInstance) {
         const fn = wasmInstance.exports.__indirect_function_table?.get(closure.funcIdx | 0);
-        if (fn) return __bitsToJsValue(fn(...closure.captures, __jsValueToBits(val)));
+        if (fn) return __bitsToJsValue(fn(...__padBigintArgs(fn, 0, [...closure.captures, __jsValueToBits(val)])));
       }
       return val;
     });
@@ -3122,12 +3785,22 @@ self.onmessage = async function(e) {
     if (!fn) { self.postMessage({ type: "error", message: "Function not found at index " + msg.funcIdx }); return; }
 
     const captures = (msg.captures || []).map(c => __jsValueToBits(c));
+    // A rest parameter's exported slot counts the captures; the arguments from it on become one array.
+    const rest = wasmInst.exports["__wasm_rest_" + fn.name];
+    const call = (...args) => {
+      if (rest) {
+        while (args.length < rest.value) args.push(TAG_UNDEFINED);
+        args.push(__jsValueToBits(args.splice(rest.value).map(__bitsToJsValue)));
+      }
+      while (args.length < fn.length) args.push(TAG_UNDEFINED);
+      return fn(...args);
+    };
 
     if (msg.type === "map") {
       const results = [];
       for (let i = 0; i < msg.chunk.length; i++) {
         const argBits = __jsValueToBits(msg.chunk[i]);
-        const resultBits = fn(...captures, argBits);
+        const resultBits = call(...captures, argBits);
         results.push(__bitsToJsValue(resultBits));
       }
       self.postMessage({ type: "result", data: results });
@@ -3135,7 +3808,7 @@ self.onmessage = async function(e) {
       const filtered = [];
       for (let i = 0; i < msg.chunk.length; i++) {
         const argBits = __jsValueToBits(msg.chunk[i]);
-        const resultBits = fn(...captures, argBits);
+        const resultBits = call(...captures, argBits);
         const jsResult = __bitsToJsValue(resultBits);
         // Truthy check matching Perry semantics
         if (jsResult !== undefined && jsResult !== null && jsResult !== false && jsResult !== 0 && jsResult !== "") {
@@ -3144,7 +3817,7 @@ self.onmessage = async function(e) {
       }
       self.postMessage({ type: "result", data: filtered });
     } else if (msg.type === "exec") {
-      const resultBits = fn(...captures);
+      const resultBits = call(...captures);
       self.postMessage({ type: "result", data: __bitsToJsValue(resultBits) });
     }
   } catch (err) {
@@ -3227,7 +3900,7 @@ self.onmessage = async function(e) {
     const captures = (closure.captures || []);
     const results = [];
     for (let i = 0; i < array.length; i++) {
-      const resultBits = fn(...captures, __jsValueToBits(array[i]));
+      const resultBits = fn(...captures, ...__padBigintArgs(fn, captures.length, [__jsValueToBits(array[i])]));
       results.push(__bitsToJsValue(resultBits));
     }
     return results;
@@ -3241,7 +3914,7 @@ self.onmessage = async function(e) {
     const captures = (closure.captures || []);
     const results = [];
     for (let i = 0; i < array.length; i++) {
-      const resultBits = fn(...captures, __jsValueToBits(array[i]));
+      const resultBits = fn(...captures, ...__padBigintArgs(fn, captures.length, [__jsValueToBits(array[i])]));
       const jsResult = __bitsToJsValue(resultBits);
       if (jsResult !== undefined && jsResult !== null && jsResult !== false && jsResult !== 0 && jsResult !== "") {
         results.push(array[i]);
@@ -3256,7 +3929,7 @@ self.onmessage = async function(e) {
     const fn = table.get(closure.funcIdx | 0);
     if (!fn) return undefined;
     const captures = (closure.captures || []);
-    return __bitsToJsValue(fn(...captures));
+    return __bitsToJsValue(fn(...__padBigintArgs(fn, 0, [...captures])));
   }
 
   return {
@@ -3266,12 +3939,12 @@ self.onmessage = async function(e) {
         return mapSequential(array, closure);
       }
 
-      const numChunks = Math.min(concurrency, array.length);
+      const numChunks = __Math.min(concurrency, array.length);
       const ws = ensureWorkers(numChunks);
       if (!ws) return mapSequential(array, closure);
 
       const { funcIdx, captures } = serializeClosure(closure);
-      const chunkSize = Math.ceil(array.length / numChunks);
+      const chunkSize = __Math.ceil(array.length / numChunks);
       const promises = [];
       for (let i = 0; i < numChunks; i++) {
         const chunk = array.slice(i * chunkSize, (i + 1) * chunkSize);
@@ -3295,12 +3968,12 @@ self.onmessage = async function(e) {
         return filterSequential(array, closure);
       }
 
-      const numChunks = Math.min(concurrency, array.length);
+      const numChunks = __Math.min(concurrency, array.length);
       const ws = ensureWorkers(numChunks);
       if (!ws) return filterSequential(array, closure);
 
       const { funcIdx, captures } = serializeClosure(closure);
-      const chunkSize = Math.ceil(array.length / numChunks);
+      const chunkSize = __Math.ceil(array.length / numChunks);
       const promises = [];
       for (let i = 0; i < numChunks; i++) {
         const chunk = array.slice(i * chunkSize, (i + 1) * chunkSize);
@@ -3355,7 +4028,13 @@ function uiAlloc(el) {
 function uiGet(h) { return uiHandles.get(h); }
 
 function __invokeWasmCallback(fn, ...bigintArgs) {
-  const result = fn(...__padBigintArgs(fn, 0, bigintArgs));
+  return __invokeConstructor(fn, 0, ...bigintArgs);
+}
+
+// `__invokeWasmCallback` of a constructor whose last `caps` arguments are its class's
+// captures.
+function __invokeConstructor(fn, caps, ...bigintArgs) {
+  const result = fn(...__padBigintArgs(fn, 0, bigintArgs, caps));
   __memDispatch.propagate_exception(true);
   return result;
 }
@@ -3364,6 +4043,8 @@ function __invokeWasmCallback(fn, ...bigintArgs) {
 // Convert them once to i64: boxing strings through f64 can erase NaN payloads.
 function callWasmClosure(closureVal, ...extraArgs) {
   let closure;
+  // A host function (a bound one) takes and returns plain values.
+  if (typeof closureVal === 'function') return closureVal(...extraArgs);
   if (typeof closureVal === 'object' && closureVal !== null) {
     // Already a JS closure object (came through toJsValue)
     closure = closureVal;
@@ -3402,6 +4083,7 @@ input[type="range"] { width: 100%; }
 hr { border: none; border-top: 1px solid #ddd; margin: 4px 0; }
 fieldset { border: 1px solid #ddd; border-radius: 8px; padding: 12px; }
 legend { font-weight: 600; padding: 0 6px; }
+details::details-content { display: flex; flex-direction: column; gap: inherit; }
 progress { width: 100%; }
   `;
   document.head.appendChild(s);
@@ -3467,15 +4149,18 @@ function perry_ui_show_toast(message) {
   drain();
 }
 
-function perry_ui_app_create(titleOrOpts, width, height) {
-  let title = "Perry App", bodyH, w = 800, ht = 600;
+function perry_ui_app_create(titleOrOpts, _width, _height) {
+  let title = "Perry App", bodyH;
   if (typeof titleOrOpts === "object" && titleOrOpts !== null) {
-    title = titleOrOpts.title || title; w = titleOrOpts.width || w; ht = titleOrOpts.height || ht;
+    title = titleOrOpts.title || title;
     bodyH = titleOrOpts.body;
-  } else { title = titleOrOpts || title; w = width || w; ht = height || ht; }
+  } else { title = titleOrOpts || title; }
   document.title = title;
+  // The browser window is the app's window: `width` and `height` are a native
+  // window's initial size, and the user resizes that window, so the root fills
+  // the viewport instead of drawing a fixed-size box inside it.
   const root = uiGetRoot();
-  root.style.width = w + "px"; root.style.maxWidth = "100%"; root.style.height = ht + "px"; root.style.maxHeight = "100%";
+  root.style.width = "100%"; root.style.height = "100%";
   const h = uiAlloc(root);
   if (bodyH !== undefined) { const bodyEl = uiGet(bodyH); if (bodyEl) root.appendChild(bodyEl); }
   return h;
@@ -3484,17 +4169,21 @@ function perry_ui_vstack_create(spacing, children) {
   const el = document.createElement("div");
   el.style.display = "flex"; el.style.flexDirection = "column";
   if (spacing) el.style.gap = spacing + "px";
-  el.style.flex = "1 1 0%"; el.style.minHeight = "0"; el.style.overflow = "auto";
+  // A stack starts from its content's size, as a native one does; a sibling with a
+  // low hugging priority takes the free space (widgetSetHugging).
+  el.style.flex = "1 1 auto"; el.style.minHeight = "0"; el.style.overflow = "auto";
+  el._perryStack = true;
   const h = uiAlloc(el);
-  if (Array.isArray(children)) { for (var i = 0; i < children.length; i++) { var c = uiGet(children[i]); if (c) el.appendChild(c); } }
+  if (Array.isArray(children)) { for (var i = 0; i < children.length; i++) { var c = uiGet(children[i]); if (c) { el.appendChild(c); uiStackItem(el, c); } } }
   return h;
 }
 function perry_ui_hstack_create(spacing, children) {
   const el = document.createElement("div");
   el.style.display = "flex"; el.style.flexDirection = "row"; el.style.alignItems = "center";
   if (spacing) el.style.gap = spacing + "px";
+  el._perryStack = true;
   const h = uiAlloc(el);
-  if (Array.isArray(children)) { for (var i = 0; i < children.length; i++) { var c = uiGet(children[i]); if (c) el.appendChild(c); } }
+  if (Array.isArray(children)) { for (var i = 0; i < children.length; i++) { var c = uiGet(children[i]); if (c) { el.appendChild(c); uiStackItem(el, c); } } }
   return h;
 }
 function perry_ui_zstack_create() {
@@ -3594,6 +4283,30 @@ function perry_ui_picker_create(callback) {
   });
   return uiAlloc(el);
 }
+// DatePicker: an `<input type="date">`, whose value is already the ISO `yyyy-MM-dd` string
+// the native backends report. `year`/`month` are 1-based; out of range defaults to 2026-01.
+function __isoDate(year, month, day) {
+  const y = (year >= 1 && year <= 9999) ? (year | 0) : 2026;
+  const m = (month >= 1 && month <= 12) ? (month | 0) : 1;
+  // A date input drops a date that does not exist, so the day stops at the month's last.
+  const d = day >= 1 ? __Math.min(day | 0, new Date(Date.UTC(y, m, 0)).getUTCDate()) : 1;
+  return String(y).padStart(4, "0") + "-" + String(m).padStart(2, "0") + "-" + String(d).padStart(2, "0");
+}
+function perry_ui_date_picker_create(year, month, callback) {
+  const el = document.createElement("input"); el.type = "date";
+  el.value = __isoDate(year, month, 1);
+  el._perryCallback = callback;
+  el.addEventListener("change", () => {
+    if (el._perryCallback !== undefined && el.value) callWasmClosure(el._perryCallback, el.value);
+  });
+  return uiAlloc(el);
+}
+function perry_ui_date_picker_set_date(h, year, month, day) {
+  const el = uiGet(h); if (el) el.value = __isoDate(year, month, day);
+}
+function perry_ui_date_picker_get_selected_date(h) {
+  const el = uiGet(h); return el ? el.value : undefined;
+}
 function perry_ui_wheel_picker_create(callback) {
   const el = document.createElement("select");
   el.size = 5;
@@ -3616,10 +4329,21 @@ function perry_ui_form_create() {
 function perry_ui_section_create(title, children) {
   const el = document.createElement("fieldset");
   el.style.display = "flex"; el.style.flexDirection = "column"; el.style.gap = "8px";
-  if (title) { const lg = document.createElement("legend"); lg.textContent = title; el.appendChild(lg); }
+  if (title) { const lg = document.createElement("legend"); lg.textContent = title; el.appendChild(lg); el._perryTitle = lg; }
   const h = uiAlloc(el);
   if (Array.isArray(children)) { for (var i = 0; i < children.length; i++) { var c = uiGet(children[i]); if (c) el.appendChild(c); } }
   return h;
+}
+// Disclosure: a `<details>` whose `<summary>` is the title; children added with
+// widgetAddChild show when the reader expands it.
+function perry_ui_disclosure_create(title) {
+  const el = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = title === undefined ? "" : String(title);
+  el.appendChild(summary);
+  el._perryTitle = summary;
+  el.style.gap = "8px";
+  return uiAlloc(el);
 }
 function perry_ui_navigationstack_create() {
   const el = document.createElement("div");
@@ -3723,20 +4447,44 @@ function perry_ui_textarea_get_string(h) { const el = uiGet(h); return el ? el.v
 // ---------- Child management ----------
 function perry_ui_widget_add_child(parentH, childH) {
   const p = uiGet(parentH), c = uiGet(childH);
-  if (p && c) p.appendChild(c);
+  if (p && c) { p.appendChild(c); uiStackItem(p, c); }
 }
-function perry_ui_widget_remove_all_children(h) { const el = uiGet(h); if (el) el.innerHTML = ""; }
+// Sizes `child` along `stack`'s main axis as the stack's distribution says
+// (stackSetDistribution): equal shares for FillEqually, shares by content for
+// FillProportionally. Under Fill, the default, a row gives its free width to a
+// child stack that has no hugging priority of its own, since a native stack view
+// hugs its content at low priority; widgetSetHugging decides for everything else.
+function uiStackItem(stack, child) {
+  if (!stack._perryStack) return;
+  const row = stack.style.flexDirection === "row";
+  const distribution = stack._perryDistribution;
+  if (distribution === 1 || distribution === 2) {
+    child.style.flex = distribution === 1 ? "1 1 0%" : "1 1 auto";
+  } else if (row && child._perryStack && child._perryHugging === undefined) {
+    // Weight 1 on top of its content: a sibling with a low hugging priority of its
+    // own (weight 250 - priority) takes nearly all the free width, as it would natively.
+    child.style.flex = "1 1 auto";
+  } else return;
+  if (row) child.style.minWidth = "0"; else child.style.minHeight = "0";
+}
+// The widgets added to `el`: a Section's legend or a Disclosure's summary is its title.
+function uiChildren(el) { return Array.from(el.children).filter(c => c !== el._perryTitle); }
+function perry_ui_widget_remove_all_children(h) {
+  const el = uiGet(h); if (!el) return;
+  if (el._perryTitle) uiChildren(el).forEach(c => el.removeChild(c));
+  else el.innerHTML = "";
+}
 function perry_ui_widget_remove_child(parentH, childH) {
   const p = uiGet(parentH), c = uiGet(childH);
   if (p && c && p.contains(c)) p.removeChild(c);
 }
 function perry_ui_widget_reorder_child(parentH, fromIdx, toIdx) {
   const p = uiGet(parentH); if (!p) return;
-  const children = Array.from(p.children);
+  const children = uiChildren(p);
   if (fromIdx >= 0 && fromIdx < children.length) {
-    const child = children[fromIdx]; p.removeChild(child);
-    if (toIdx >= p.children.length) p.appendChild(child);
-    else p.insertBefore(child, p.children[toIdx]);
+    const [child] = children.splice(fromIdx, 1); p.removeChild(child);
+    if (toIdx >= children.length) p.appendChild(child);
+    else p.insertBefore(child, children[toIdx]);
   }
 }
 function perry_ui_widget_add_overlay(parentH, overlayH) {
@@ -3758,12 +4506,27 @@ function perry_ui_set_foreground(h, r, g, b, a) {
 function perry_ui_set_font_size(h, size) { const el = uiGet(h); if (el) el.style.fontSize = size + "px"; }
 function perry_ui_set_font_weight(h, weight) { const el = uiGet(h); if (el) el.style.fontWeight = weight; }
 // `textSetFontWeight(widget, size, weight)` sets the size and the weight together.
-// The weight is the native 0..1 scale (Apple's `systemFont(ofSize:weight:)`), mapped
-// onto CSS 100..900 and clamped, as the HarmonyOS backend maps it.
+// The weight is Apple's `systemFont(ofSize:weight:)` scale, which macOS uses as is:
+// regular 0, medium 0.23, semibold 0.3, bold 0.4, heavy 0.56, black 0.62, and the
+// light weights below 0. It is not linear, so CSS weights come from its named points.
+const __appleFontWeights = [[-0.8, 100], [-0.6, 200], [-0.4, 300], [0, 400], [0.23, 500], [0.3, 600], [0.4, 700], [0.56, 800], [0.62, 900]];
+function uiCssFontWeight(weight) {
+  const w = Number(weight) || 0;
+  const points = __appleFontWeights;
+  if (w <= points[0][0]) return points[0][1];
+  for (let i = 1; i < points.length; i++) {
+    const [x1, y1] = points[i];
+    if (w <= x1) {
+      const [x0, y0] = points[i - 1];
+      return __Math.round((y0 + (y1 - y0) * (w - x0) / (x1 - x0)) / 100) * 100;
+    }
+  }
+  return 900;
+}
 function perry_ui_text_set_font_weight(h, size, weight) {
   const el = uiGet(h); if (!el) return;
   el.style.fontSize = size + "px";
-  el.style.fontWeight = String(Math.round(1 + 8 * Math.min(Math.max(weight, 0), 1)) * 100);
+  el.style.fontWeight = String(uiCssFontWeight(weight));
 }
 function perry_ui_set_font_family(h, family) { const el = uiGet(h); if (el) el.style.fontFamily = family; }
 function perry_ui_set_padding(h, top, left, bottom, right) {
@@ -3821,6 +4584,20 @@ function perry_ui_text_set_decoration(h, decoration) {
 // Issue #3621 — horizontal text alignment. Canonical Perry/AppKit values:
 // 0=left, 1=right, 2=center, 3=justified, 4=natural. Maps to CSS
 // `text-align` (natural → `start`, which follows the element's direction).
+// Lines beyond `lines` are cut with an ellipsis; 0 removes the limit.
+function perry_ui_text_set_number_of_lines(h, lines) {
+  const el = uiGet(h); if (!el) return;
+  const n = Number(lines);
+  if (n > 0) {
+    el.style.display = "-webkit-box";
+    el.style.webkitBoxOrient = "vertical";
+    el.style.webkitLineClamp = String(n);
+    el.style.overflow = "hidden";
+  } else {
+    el.style.webkitLineClamp = "";
+    el.style.overflow = "";
+  }
+}
 function perry_ui_text_set_text_alignment(h, alignment) {
   const el = uiGet(h);
   if (!el) return;
@@ -3846,16 +4623,19 @@ function perry_ui_textfield_set_borderless(h, borderless) {
 // Issue #185 Phase B closure 11 — Stack alignment via CSS flex.
 // Numeric enum: 0=fill, 1=center, 2=leading, 3=trailing, 4=baseline.
 // Maps to CSS `align-items` (cross-axis on flex containers).
+// `alignment` is an NSLayoutAttribute, as on macOS where it goes to NSStackView
+// unchanged (docs/src/ui/layout.md): it places children on the cross axis.
 function perry_ui_stack_set_alignment(h, alignment) {
   const el = uiGet(h);
   if (!el) return;
-  const value = alignment === 0 ? "stretch"
-    : alignment === 1 ? "center"
-    : alignment === 2 ? "flex-start"
-    : alignment === 3 ? "flex-end"
-    : alignment === 4 ? "baseline"
-    : "stretch";
-  el.style.alignItems = value;
+  const value = {
+    1: "flex-start", 3: "flex-start", 5: "flex-start",   // left, top, leading
+    2: "flex-end", 4: "flex-end", 6: "flex-end",         // right, bottom, trailing
+    7: "stretch", 8: "stretch",                          // width, height
+    9: "center", 10: "center",                           // centerX, centerY
+    11: "last baseline", 12: "first baseline",
+  }[Number(alignment)];
+  if (value) el.style.alignItems = value;
 }
 // Drop shadow (issue #185 Phase B closure 2). Same arg shape as the
 // Apple CALayer twin — `(r,g,b,a)` is shadow color, `blur` is shadow
@@ -3868,9 +4648,33 @@ function perry_ui_widget_set_shadow(h, r, g, b, a, blur, offsetX, offsetY) {
 }
 function perry_ui_set_opacity(h, opacity) { const el = uiGet(h); if (el) el.style.opacity = opacity; }
 function perry_ui_set_enabled(h, enabled) {
-  const el = uiGet(h); if (el) { el.disabled = !enabled; el.style.pointerEvents = enabled ? "" : "none"; el.style.opacity = enabled ? "" : "0.5"; }
+  // On a Toggle the checkbox is the control: disabling its wrapper leaves the keyboard working.
+  const el = uiGet(h); if (el) { (el._inp || el).disabled = !enabled; el.style.pointerEvents = enabled ? "" : "none"; el.style.opacity = enabled ? "" : "0.5"; }
 }
 function perry_ui_set_tooltip(h, text) { const el = uiGet(h); if (el) el.title = text || ""; }
+// On a Toggle the name goes on the checkbox: a screen reader ignores one on its wrapper.
+function perry_ui_widget_set_accessibility_label(h, text) {
+  const el = uiGet(h); if (el) (el._inp || el).setAttribute("aria-label", String(text));
+}
+// A `<label for>` bound to the field, or to the first form control inside a composite
+// widget; the control gets an id the page does not use when it has none.
+let labelSeq = 0;
+function perry_ui_label_create(text, field) {
+  const label = document.createElement("label");
+  label.textContent = text === undefined ? "" : String(text);
+  const f = uiGet(field);
+  if (f) {
+    const target = (f.matches && f.matches("input,textarea,select")) ? f
+      : ((f.querySelector && f.querySelector("input,textarea,select")) || f);
+    if (!target.id) {
+      let id;
+      do { id = "perry-field-" + (++labelSeq); } while (document.getElementById(id));
+      target.id = id;
+    }
+    label.htmlFor = target.id;
+  }
+  return uiAlloc(label);
+}
 function perry_ui_set_control_size(h, size) { /* 0=regular 1=small 2=mini 3=large */
   const el = uiGet(h); if (!el) return;
   const sizes = ["", "0.85em", "0.75em", "1.2em"];
@@ -3901,14 +4705,30 @@ function perry_ui_widget_set_width(h, w) {
     if (el) { el.style.width = w + "px"; el.style.minWidth = w + "px"; el.style.maxWidth = w + "px"; el.style.flexShrink = "0"; }
 }
 function perry_ui_widget_set_height(h, height) { const el = uiGet(h); if (el) el.style.height = height + "px"; }
-function perry_ui_widget_set_hugging(h) { const el = uiGet(h); if (el) el.style.flex = "0 0 auto"; }
+// Below 250 a widget stretches to take its stack's free space, as a low hugging
+// priority lets Auto Layout stretch it; from 250 up it keeps its natural size. The
+// lower the priority, the larger its share, so the lowest one takes nearly all of it.
+function perry_ui_widget_set_hugging(h, priority) {
+  const el = uiGet(h); if (!el) return;
+  el._perryHugging = Number(priority);
+  if (el._perryHugging < 250) { el.style.flex = `${250 - __Math.max(0, el._perryHugging)} 1 0%`; el.style.minWidth = "0"; }
+  else el.style.flex = "0 0 auto";
+}
 function perry_ui_widget_match_parent_width(h) { const el = uiGet(h); if (el) el.style.width = "100%"; }
 function perry_ui_widget_match_parent_height(h) { const el = uiGet(h); if (el) el.style.height = "100%"; }
 function perry_ui_widget_set_edge_insets(h, top, left, bottom, right) {
   perry_ui_set_padding(h, top, left, bottom, right);
 }
 function perry_ui_stack_set_detaches_hidden(h) { /* no-op in web */ }
-function perry_ui_stack_set_distribution(h) { /* no-op in web */ }
+// NSStackView distributions: 0 Fill, 1 FillEqually, 2 FillProportionally,
+// 3 EqualSpacing, 4 EqualCentering.
+function perry_ui_stack_set_distribution(h, distribution) {
+  const el = uiGet(h); if (!el) return;
+  el._perryDistribution = Number(distribution);
+  el.style.justifyContent = el._perryDistribution === 3 ? "space-between"
+    : el._perryDistribution === 4 ? "space-around" : "";
+  for (const child of uiChildren(el)) uiStackItem(el, child);
+}
 function perry_ui_widget_set_context_menu(widgetH, menuH) { /* simplified stub */ }
 
 // ---------- Animations ----------
@@ -3952,16 +4772,34 @@ function perry_ui_on_frame(callback) {
 }
 function perry_ui_cancel_frame(id) { cancelAnimationFrame(id); }
 
+// On a Toggle, a click on the wrapper also clicks its checkbox and both reach the wrapper.
 function perry_ui_set_on_click(h, callback) {
-  const el = uiGet(h); if (el) el.addEventListener("click", () => callWasmClosure(callback));
+  const el = uiGet(h); if (el) (el._inp || el).addEventListener("click", () => callWasmClosure(callback));
 }
 function perry_ui_set_on_hover(h, callback) {
   const el = uiGet(h); if (!el) return;
-  el.addEventListener("mouseenter", () => callWasmClosure(callback, 1.0));
-  el.addEventListener("mouseleave", () => callWasmClosure(callback, 0.0));
+  el.addEventListener("mouseenter", () => callWasmClosure(callback, true));
+  el.addEventListener("mouseleave", () => callWasmClosure(callback, false));
 }
 function perry_ui_set_on_double_click(h, callback) {
   const el = uiGet(h); if (el) el.addEventListener("dblclick", () => callWasmClosure(callback));
+}
+// widgetSetOnClick makes any widget a button: it takes the pointer cursor, keyboard
+// focus, and Enter or Space to activate it, as a native button would.
+function perry_ui_widget_set_on_click(h, callback) {
+  const el = uiGet(h); if (!el) return;
+  // A Toggle's checkbox is already a focusable control.
+  if (el._inp) return perry_ui_set_on_click(h, callback);
+  el.addEventListener("click", () => callWasmClosure(callback));
+  if (el.tagName === "BUTTON") return;
+  el.style.cursor = "pointer";
+  if (!el.hasAttribute("tabindex")) el.tabIndex = 0;
+  if (!el.hasAttribute("role")) el.setAttribute("role", "button");
+  el.addEventListener("keydown", (event) => {
+    if (event.target !== el || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    callWasmClosure(callback);
+  });
 }
 
 // ---------- State ----------
@@ -4169,6 +5007,55 @@ function perry_ui_navstack_pop(h) {
   const nav = uiGet(h); if (!nav || !nav._navStack?.length) return;
   const prev = nav._navStack.pop(); nav.innerHTML = ""; prev.forEach(c => nav.appendChild(c));
 }
+// Links and the router. A route is `location.pathname + search + hash`. routerNavigate
+// pushes it onto the session history; it, a Link click and back/forward (popstate) all
+// notify every routerOnChange listener. A plain click on a same-origin Link navigates
+// client-side; every other click keeps the browser default.
+const routeListeners = [];
+function perry_ui_router_current_path() {
+  return location.pathname + location.search + location.hash;
+}
+function notifyRouteListeners() {
+  // Read per call: a listener that navigates moves the route under the rest. A copy: a
+  // listener registered meanwhile waits for the next change.
+  for (const cb of [...routeListeners]) callWasmClosure(cb, perry_ui_router_current_path());
+}
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("popstate", notifyRouteListeners);
+}
+function pushRoute(url) {
+  if (url.href !== location.href) history.pushState(null, "", url.href);
+}
+function perry_ui_router_navigate(path) {
+  pushRoute(new URL(String(path), location.href));
+  notifyRouteListeners();
+}
+function perry_ui_router_on_change(callback) {
+  if (callback !== undefined) routeListeners.push(callback);
+}
+function perry_ui_link_create(text, href) {
+  const a = document.createElement("a");
+  a.textContent = text === undefined ? "" : String(text);
+  // A `javascript:` href would run script on a click; native ignores it too.
+  let scheme;
+  try { scheme = new URL(String(href), location.href).protocol; } catch (_) {}
+  if (scheme === "javascript:") return uiAlloc(a);
+  a.setAttribute("href", href === undefined ? "" : String(href));
+  a.addEventListener("click", (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if ((a.target && a.target !== "_self") || a.hasAttribute("download")) return;
+    let url;
+    try { url = new URL(a.href, location.href); } catch (_) { return; }
+    // Opaque origins (file:, mailto:, data:) all read "null", so they compare equal.
+    if (!/^https?:$/.test(url.protocol) || url.origin !== location.origin) return;
+    // The browser scrolls to a fragment of this page and fires popstate itself.
+    if (url.href.includes("#") && url.pathname === location.pathname && url.search === location.search) return;
+    try { pushRoute(url); } catch (_) { return; }
+    e.preventDefault();
+    notifyRouteListeners();
+  });
+  return uiAlloc(a);
+}
 
 // ---------- Picker ----------
 function perry_ui_picker_add_item(h, title) {
@@ -4184,9 +5071,62 @@ function perry_ui_wheel_picker_add_item(h, title) {
 }
 function perry_ui_wheel_picker_set_selected(h, index) { const el = uiGet(h); if (el) el.selectedIndex = index; }
 function perry_ui_wheel_picker_get_selected(h) { const el = uiGet(h); return el ? el.selectedIndex : -1; }
+// RadioGroup: one `<fieldset>` whose radios share a name, each inside its own `<label>`;
+// onChange receives the chosen index, as Picker's does. An index is a radio's place among
+// the labels the group holds now, so clearing the group leaves no stale radio.
+let radioGroupSeq = 0;
+const radioGroupRadios = (fs) => [...fs.children].map(label => label._radio).filter(Boolean);
+function perry_ui_radio_group_create(callback) {
+  const fs = document.createElement("fieldset");
+  fs.setAttribute("role", "radiogroup");
+  fs.style.display = "flex"; fs.style.flexDirection = "column"; fs.style.gap = "4px";
+  fs.style.border = "none"; fs.style.padding = "0"; fs.style.margin = "0"; fs.style.minWidth = "0";
+  fs._perryCallback = callback;
+  fs._radioName = "perry-radio-" + (++radioGroupSeq);
+  return uiAlloc(fs);
+}
+function perry_ui_radio_group_add_item(h, title) {
+  const fs = uiGet(h); if (!fs) return;
+  const label = document.createElement("label");
+  label.style.display = "flex"; label.style.alignItems = "center"; label.style.gap = "8px";
+  const input = document.createElement("input"); input.type = "radio"; input.name = fs._radioName;
+  input.addEventListener("change", () => {
+    if (input.checked && fs._perryCallback !== undefined) callWasmClosure(fs._perryCallback, radioGroupRadios(fs).indexOf(input));
+  });
+  label.appendChild(input);
+  label._radio = input;
+  const text = document.createElement("span"); text.textContent = title; label.appendChild(text);
+  fs.appendChild(label);
+}
+function perry_ui_radio_group_set_selected(h, index) {
+  const fs = uiGet(h); if (fs) radioGroupRadios(fs).forEach((r, i) => { r.checked = i === (index | 0); });
+}
+function perry_ui_radio_group_get_selected(h) {
+  const fs = uiGet(h); return fs ? radioGroupRadios(fs).findIndex(r => r.checked) : -1;
+}
 
 // ---------- Image ----------
-function perry_ui_image_create_symbol(name) { return perry_ui_text_create("⬜ " + name); }
+// A symbol is `symbols/<name>.svg` beside the page, drawn as a mask over the current
+// colour so imageSetTint colours it the way it colours a native symbol image. The
+// browser has no system symbol set; the app ships the SVGs it names, and a missing
+// file leaves the space empty.
+function perry_ui_image_create_symbol(name) {
+  const el = document.createElement("span");
+  const url = `url("symbols/${encodeURIComponent(String(name ?? ""))}.svg")`;
+  el.ariaHidden = "true";
+  el.style.display = "inline-block";
+  el.style.flexShrink = "0";
+  el.style.width = "1em";
+  el.style.height = "1em";
+  el.style.backgroundColor = "currentColor";
+  for (const prefix of ["webkitMask", "mask"]) {
+    el.style[prefix + "Image"] = url;
+    el.style[prefix + "Size"] = "contain";
+    el.style[prefix + "Repeat"] = "no-repeat";
+    el.style[prefix + "Position"] = "center";
+  }
+  return uiAlloc(el);
+}
 function perry_ui_image_create_url(url, alt) {
   const el = document.createElement("img");
   el.src = url || "";
@@ -4292,9 +5232,10 @@ function perry_ui_canvas_stroke_rect(h, x, y, w, ht) { const el = uiGet(h); if (
 function perry_ui_canvas_clear_rect(h, x, y, w, ht) { const el = uiGet(h); if (el?._ctx) el._ctx.clearRect(x, y, w || el.width, ht || el.height); }
 function perry_ui_canvas_set_fill_color(h, r, g, b, a) { const el = uiGet(h); if (el?._ctx) el._ctx.fillStyle = `rgba(${r*255|0},${g*255|0},${b*255|0},${a})`; }
 function perry_ui_canvas_set_stroke_color(h, r, g, b, a) { const el = uiGet(h); if (el?._ctx) el._ctx.strokeStyle = `rgba(${r*255|0},${g*255|0},${b*255|0},${a})`; }
-function perry_ui_canvas_begin_path(h) { const el = uiGet(h); if (el?._ctx) el._ctx.beginPath(); }
-function perry_ui_canvas_move_to(h, x, y) { const el = uiGet(h); if (el?._ctx) el._ctx.moveTo(x, y); }
-function perry_ui_canvas_line_to(h, x, y) { const el = uiGet(h); if (el?._ctx) el._ctx.lineTo(x, y); }
+// _pathPts mirrors the moveTo/lineTo points for fillGradient; a 2D context does not expose its path.
+function perry_ui_canvas_begin_path(h) { const el = uiGet(h); if (el?._ctx) { el._ctx.beginPath(); el._pathPts = []; } }
+function perry_ui_canvas_move_to(h, x, y) { const el = uiGet(h); if (el?._ctx) { el._ctx.moveTo(x, y); (el._pathPts ||= []).push([x, y]); } }
+function perry_ui_canvas_line_to(h, x, y) { const el = uiGet(h); if (el?._ctx) { el._ctx.lineTo(x, y); (el._pathPts ||= []).push([x, y]); } }
 function perry_ui_canvas_arc(h, x, y, radius, startAngle, endAngle) { const el = uiGet(h); if (el?._ctx) el._ctx.arc(x, y, radius, startAngle, endAngle); }
 function perry_ui_canvas_close_path(h) { const el = uiGet(h); if (el?._ctx) el._ctx.closePath(); }
 function perry_ui_canvas_fill(h) { const el = uiGet(h); if (el?._ctx) el._ctx.fill(); }
@@ -4355,12 +5296,18 @@ function perry_ui_canvas_draw_image(h, image, ...args) {
 }
 
 function perry_ui_canvas_fill_gradient(h, r1, g1, b1, a1, r2, g2, b2, a2, direction) {
-  const el = uiGet(h); if (!el?._ctx) return;
+  const el = uiGet(h); const pts = el?._pathPts;
+  if (!el?._ctx || !pts || pts.length < 2) return;
   const ctx = el._ctx;
-  const grad = direction === 1 ? ctx.createLinearGradient(0, 0, el.width, 0) : ctx.createLinearGradient(0, 0, 0, el.height);
+  const grad = direction < 0.5 ? ctx.createLinearGradient(0, 0, 0, el.height) : ctx.createLinearGradient(0, 0, el.width, 0);
   grad.addColorStop(0, `rgba(${r1*255|0},${g1*255|0},${b1*255|0},${a1})`);
   grad.addColorStop(1, `rgba(${r2*255|0},${g2*255|0},${b2*255|0},${a2})`);
-  ctx.fillStyle = grad; ctx.fill();
+  // The area between the path and the bottom edge, as an area chart; Path2D and
+  // save/restore leave the current path and fillStyle as they were.
+  const area = new Path2D();
+  pts.forEach(([x, y], i) => i ? area.lineTo(x, y) : area.moveTo(x, y));
+  area.lineTo(pts[pts.length - 1][0], el.height); area.lineTo(pts[0][0], el.height); area.closePath();
+  ctx.save(); ctx.fillStyle = grad; ctx.fill(area); ctx.restore();
 }
 
 // ---------- Menu ----------
@@ -4403,6 +5350,30 @@ function perry_ui_open_file_dialog(callback) {
   input.click();
 }
 function perry_ui_open_folder_dialog(callback) { perry_ui_open_file_dialog(callback); }
+// The picked file's name and its contents as a base64 `data:` URL; ("", "") on cancel and
+// (name, "") for a file that cannot be read. The input stays in the document while the
+// dialog is open: some browsers ignore click() on a detached file input. A browser that
+// refuses to open the dialog sends no event, so the next call removes that input.
+let fileDataInput;
+function perry_ui_open_file_dialog_data(accept, callback) {
+  if (fileDataInput) fileDataInput.remove();
+  const input = fileDataInput = document.createElement("input"); input.type = "file";
+  if (accept) input.accept = String(accept);
+  input.style.display = "none";
+  const picked = () => {
+    const file = input.files && input.files[0];
+    input.remove();
+    if (!file) { callWasmClosure(callback, "", ""); return; }
+    const reader = new FileReader();
+    reader.onload = () => callWasmClosure(callback, file.name, String(reader.result));
+    reader.onerror = () => callWasmClosure(callback, file.name, "");
+    reader.readAsDataURL(file);
+  };
+  input.addEventListener("change", picked);
+  input.addEventListener("cancel", picked);
+  document.body.appendChild(input);
+  input.click();
+}
 function perry_ui_save_file_dialog(callback, defaultName) {
   const name = prompt("Save as:", defaultName || "file.txt");
   if (name) callWasmClosure(callback, name);
@@ -4646,6 +5617,28 @@ function perry_system_haptic_play(type) {
   };
   try { navigator.vibrate(patterns[type] ?? 10); } catch (e) { /* no-op */ }
 }
+// The form factor from the input device and the viewport: a touch screen narrower
+// than a tablet is a "phone", a wider one a "pad", anything else "desktop".
+function perry_get_device_idiom() {
+  const touch = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+  if (!touch) return "desktop";
+  const width = Math.min(window.innerWidth || 0, (window.screen && window.screen.width) || Infinity);
+  return width < 600 ? "phone" : "pad";
+}
+// The system share sheet where the browser has one (navigator.share), otherwise
+// the URL goes to the clipboard.
+function perry_system_share_url(url, title) {
+  const text = String(url ?? "");
+  if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    navigator.share(title ? { url: text, title: String(title) } : { url: text }).catch(() => {});
+  } else if (typeof navigator !== "undefined" && navigator.clipboard) {
+    navigator.clipboard.writeText(text).catch(() => {});
+  }
+}
+// Remote push needs a Web Push subscription the page cannot create on its own, so
+// the callback is never called: the app sees no device token, as on a device
+// where the user declined notifications.
+function perry_system_notification_register_remote(_callback) {}
 function perry_system_keychain_save(key, value) { try { localStorage.setItem("__pk_" + key, value); } catch(e) {} }
 function perry_system_keychain_get(key) { return localStorage.getItem("__pk_" + key) || ""; }
 function perry_system_keychain_delete(key) { localStorage.removeItem("__pk_" + key); }
@@ -4755,7 +5748,7 @@ function _perry_media_wire_session() {
       const e = _perry_media_get(h);
       if (!e) return;
       const skip = (details && details.seekOffset) || 10;
-      perry_media_seek(h, Math.max(0, (e.audio.currentTime || 0) - skip));
+      perry_media_seek(h, __Math.max(0, (e.audio.currentTime || 0) - skip));
     });
   } catch (err) { /* setActionHandler can throw on unsupported actions — ignore */ }
 }
@@ -5026,7 +6019,7 @@ function _perry_audio_resolve_url(path) {
 
 function _perry_audio_set_gain(gainParam, target, fadeMs) {
   if (!PERRY_AUDIO_CTX) return;
-  const t = Math.max(0, Number(target) || 0);
+  const t = __Math.max(0, Number(target) || 0);
   const ms = Number(fadeMs) || 0;
   const now = PERRY_AUDIO_CTX.currentTime;
   try {
@@ -5056,9 +6049,9 @@ function _perry_audio_start_voice(entry) {
 
   const voiceGain = PERRY_AUDIO_CTX.createGain();
   let tail = voiceGain;
-  if (Math.abs(entry.pan) > 1e-6 && typeof PERRY_AUDIO_CTX.createStereoPanner === "function") {
+  if (__Math.abs(entry.pan) > 1e-6 && typeof PERRY_AUDIO_CTX.createStereoPanner === "function") {
     const panner = PERRY_AUDIO_CTX.createStereoPanner();
-    try { panner.pan.value = Math.max(-1, Math.min(1, entry.pan)); } catch (_) {}
+    try { panner.pan.value = __Math.max(-1, __Math.min(1, entry.pan)); } catch (_) {}
     voiceGain.connect(panner);
     tail = panner;
     entry.pannerNode = panner;
@@ -5196,7 +6189,7 @@ function perry_audio_play(soundHandle, volume, loop_, rate, pan, fadeInMs) {
     loop: Number(loop_) >= 0.5,
     rate: (Number(rate) > 0) ? Number(rate) : 1.0,
     pan: Number(pan) || 0,
-    fadeInMs: Math.max(0, Number(fadeInMs) || 0),
+    fadeInMs: __Math.max(0, Number(fadeInMs) || 0),
     source: null,
     gain: null,
     pannerNode: null,
@@ -5223,7 +6216,7 @@ function perry_audio_play(soundHandle, volume, loop_, rate, pan, fadeInMs) {
 function perry_audio_stop(handle, fadeOutMs) {
   const ctx = _perry_audio_ctx();
   if (!ctx) return;
-  const ms = Math.max(0, Number(fadeOutMs) || 0);
+  const ms = __Math.max(0, Number(fadeOutMs) || 0);
   const stopOne = (v) => {
     if (!v || v.stopped) return;
     if (ms > 0 && v.gain) {
@@ -5262,7 +6255,7 @@ function perry_audio_pause(playbackHandle) {
   const elapsed = ctx.currentTime - v.startedAt;
   let offset = elapsed;
   if (v.sound && v.sound.audioBuffer && !v.loop) {
-    offset = Math.min(elapsed, v.sound.audioBuffer.duration);
+    offset = __Math.min(elapsed, v.sound.audioBuffer.duration);
   } else if (v.sound && v.sound.audioBuffer && v.loop) {
     offset = elapsed % v.sound.audioBuffer.duration;
   }
@@ -5288,7 +6281,7 @@ function perry_audio_resume(playbackHandle) {
 
 function perry_audio_set_volume(handle, volume, fadeMs) {
   if (!PERRY_AUDIO_CTX) return;
-  const v = Math.max(0, Number(volume) || 0);
+  const v = __Math.max(0, Number(volume) || 0);
   const kind = _perry_audio_handle_kind(handle);
   if (kind === "playback") {
     const p = _perry_audio_get_playback(handle);
@@ -5326,7 +6319,7 @@ function perry_audio_set_pan(playbackHandle, pan) {
   if (!ctx) return;
   const v = _perry_audio_get_playback(playbackHandle);
   if (!v) return;
-  const p = Math.max(-1, Math.min(1, Number(pan) || 0));
+  const p = __Math.max(-1, __Math.min(1, Number(pan) || 0));
   v.pan = p;
   if (v.pannerNode) {
     try { v.pannerNode.pan.value = p; } catch (_) {}
@@ -5357,7 +6350,7 @@ function perry_audio_fade_out(playbackHandle, durationMs) {
 }
 
 function perry_audio_crossfade(fromHandle, toHandle, durationMs) {
-  const ms = Math.max(0, Number(durationMs) || 0);
+  const ms = __Math.max(0, Number(durationMs) || 0);
   const from = _perry_audio_get_playback(fromHandle);
   const to = _perry_audio_get_playback(toHandle);
   if (from && from.gain) _perry_audio_set_gain(from.gain.gain, 0, ms);
@@ -5421,7 +6414,7 @@ function perry_audio_solo_bus(busHandle, soloed) {
 
 function perry_audio_set_master_volume(volume, fadeMs) {
   if (!_perry_audio_ctx()) return;
-  const v = Math.max(0, Number(volume) || 0);
+  const v = __Math.max(0, Number(volume) || 0);
   PERRY_AUDIO_MASTER_BUS.stored_volume = v;
   _perry_audio_set_gain(PERRY_AUDIO_MASTER_GAIN.gain, v, fadeMs);
 }
@@ -5477,7 +6470,7 @@ function perry_audio_get_position(playbackHandle) {
   if (v.sound && v.sound.audioBuffer) {
     const d = v.sound.audioBuffer.duration;
     if (v.loop && d > 0) return elapsed % d;
-    return Math.min(elapsed, d);
+    return __Math.min(elapsed, d);
   }
   return elapsed;
 }
@@ -5505,6 +6498,7 @@ function perry_audio_on_loaded(soundHandle, callback) {
 
 // ---------- UI Dispatch table (maps bridge function names to implementations) ----------
 const __perryUiDispatch = {
+  __proto__: null,
   // Widget creation
   perry_ui_app_create, perry_ui_vstack_create, perry_ui_hstack_create, perry_ui_zstack_create,
   perry_ui_text_create, perry_ui_button_create, perry_ui_textfield_create, perry_ui_securefield_create,
@@ -5512,11 +6506,13 @@ const __perryUiDispatch = {
   perry_ui_divider_create, perry_ui_progressview_create, perry_ui_image_create, perry_ui_picker_create,
   perry_ui_wheel_picker_create,
   perry_ui_form_create, perry_ui_section_create, perry_ui_navigationstack_create, perry_ui_canvas_create,
+  perry_ui_disclosure_create,
   perry_ui_bloomview_create, perry_ui_bloomview_get_hwnd,
   perry_ui_lazyvstack_create, perry_ui_lazyvstack_update, perry_ui_table_create,
   perry_ui_table_set_column_header, perry_ui_table_set_column_width,
   perry_ui_table_update_row_count, perry_ui_table_set_on_row_select, perry_ui_table_get_selected_row,
   perry_ui_textarea_create, perry_ui_textarea_set_string, perry_ui_textarea_get_string,
+  perry_ui_date_picker_create, perry_ui_date_picker_set_date, perry_ui_date_picker_get_selected_date,
   perry_ui_vstack_create_with_insets, perry_ui_hstack_create_with_insets,
   // Child management
   perry_ui_widget_add_child, perry_ui_widget_remove_all_children,
@@ -5527,6 +6523,7 @@ const __perryUiDispatch = {
   perry_ui_text_set_font_weight,
   perry_ui_set_font_family, perry_ui_set_padding, perry_ui_set_frame, perry_ui_set_corner_radius,
   perry_ui_set_border, perry_ui_set_opacity, perry_ui_set_enabled, perry_ui_set_tooltip,
+  perry_ui_widget_set_accessibility_label, perry_ui_label_create,
   perry_ui_set_control_size, perry_ui_set_widget_hidden, perry_ui_widget_set_background_gradient,
   perry_ui_widget_set_shadow,
   perry_ui_widget_set_border_color, perry_ui_widget_set_border_width,
@@ -5544,6 +6541,7 @@ const __perryUiDispatch = {
   perry_ui_on_frame, perry_ui_cancel_frame,
   // Events
   perry_ui_set_on_click, perry_ui_set_on_hover, perry_ui_set_on_double_click,
+  perry_ui_widget_set_on_click,
   // State
   perry_ui_state_create, perry_ui_state_get, perry_ui_state_set,
   perry_ui_state_on_change, perry_ui_state_bind_text, perry_ui_state_bind_text_numeric,
@@ -5555,7 +6553,7 @@ const __perryUiDispatch = {
   // Text/Button/TextField ops
   perry_ui_text_set_string, perry_ui_text_set_selectable, perry_ui_text_set_wraps, perry_ui_text_set_color,
   perry_ui_text_set_letter_spacing, perry_ui_text_set_line_height,
-  perry_ui_text_set_text_alignment,
+  perry_ui_text_set_text_alignment, perry_ui_text_set_number_of_lines,
   perry_ui_button_set_bordered, perry_ui_button_set_title, perry_ui_button_set_text_color,
   perry_ui_button_set_image, perry_ui_button_set_content_tint_color, perry_ui_button_set_image_position,
   perry_ui_textfield_focus, perry_ui_textfield_set_string, perry_ui_textfield_get_string,
@@ -5574,9 +6572,12 @@ const __perryUiDispatch = {
   perry_ui_canvas_fill_gradient,
   // Navigation
   perry_ui_navstack_push, perry_ui_navstack_pop,
+  perry_ui_link_create, perry_ui_router_navigate, perry_ui_router_on_change, perry_ui_router_current_path,
   // Picker
   perry_ui_picker_add_item, perry_ui_picker_set_selected, perry_ui_picker_get_selected,
   perry_ui_wheel_picker_add_item, perry_ui_wheel_picker_set_selected, perry_ui_wheel_picker_get_selected,
+  perry_ui_radio_group_create, perry_ui_radio_group_add_item,
+  perry_ui_radio_group_set_selected, perry_ui_radio_group_get_selected,
   // Image
   perry_ui_image_create_symbol, perry_ui_image_create_url,
     perry_ui_load_image, perry_ui_image_set_size, perry_ui_image_set_tint,
@@ -5590,6 +6591,7 @@ const __perryUiDispatch = {
   perry_ui_clipboard_read, perry_ui_clipboard_write,
   // Dialog
   perry_ui_open_file_dialog, perry_ui_open_folder_dialog, perry_ui_save_file_dialog, perry_ui_alert,
+  perry_ui_open_file_dialog_data,
   // Keyboard
   perry_ui_register_global_hotkey, perry_ui_add_keyboard_shortcut,
   perry_ui_widget_set_on_key_down, perry_ui_widget_set_on_key_up,
@@ -5608,6 +6610,7 @@ const __perryUiDispatch = {
   // System
   perry_system_open_url, perry_system_is_dark_mode, perry_system_preferences_get,
   perry_system_preferences_set, perry_system_haptic_play,
+  perry_get_device_idiom, perry_system_share_url, perry_system_notification_register_remote,
   perry_system_keychain_save, perry_system_keychain_get,
   perry_system_keychain_delete, perry_system_notification_send,
   // Frame split
@@ -5660,7 +6663,7 @@ const __uiMethodMap = {
   setBordered: "perry_ui_button_set_bordered", setTitle: "perry_ui_button_set_title",
   setTextColor: "perry_ui_button_set_text_color", setImage: "perry_ui_button_set_image",
   fillRect: "perry_ui_canvas_fill_rect", strokeRect: "perry_ui_canvas_stroke_rect",
-  clearRect: "perry_ui_canvas_clear_rect", setFillColor: "perry_ui_canvas_set_fill_color",
+  clearRect: "perry_ui_canvas_clear_rect", fillGradient: "perry_ui_canvas_fill_gradient", setFillColor: "perry_ui_canvas_set_fill_color",
   setStrokeColor: "perry_ui_canvas_set_stroke_color", beginPath: "perry_ui_canvas_begin_path",
   moveTo: "perry_ui_canvas_move_to", lineTo: "perry_ui_canvas_line_to",
   arc: "perry_ui_canvas_arc", closePath: "perry_ui_canvas_close_path",
@@ -5680,7 +6683,7 @@ const __uiMethodMap = {
 
 function __callHostFunction(fn, args, receiver = undefined) {
   try {
-    return Reflect.apply(fn, receiver, __classMethodFns.has(fn) ? args : args.map(__hostCallback));
+    return __reflectApply(fn, receiver, __classMethodFns.has(fn) ? args : __hostArgs(fn, args, receiver));
   } catch (error) {
     if (tryDepth === 0) throw error;
     currentException = error;
@@ -5692,6 +6695,11 @@ function __callHostFunction(fn, args, receiver = undefined) {
 // handling as __callHostFunction.
 function __constructHostFunction(fn, args) {
   try {
+    if ((fn === Map || fn === WeakMap) && args[0] != null) {
+      const m = new fn();
+      __addMapEntries(m, args[0]);
+      return m;
+    }
     return Reflect.construct(fn, __perryClassCtors.has(fn) ? args : args.map(__hostCallback));
   } catch (error) {
     if (tryDepth === 0) throw error;
@@ -5702,15 +6710,106 @@ function __constructHostFunction(fn, args) {
 
 const hostCallbacks = new WeakMap();
 
+// A descriptor whose accessors the host can call. A Perry closure is not callable by
+// the host, so its accessor runs it with the receiver as `this`. The descriptor is
+// copied, reading its fields once in ToPropertyDescriptor's order, so the caller's
+// descriptor stays as it is.
+function __hostDescriptor(desc) {
+  // A primitive descriptor throws the host's TypeError before a later descriptor is read.
+  if (!__holdsProperties(desc)) return Object.defineProperty({}, 'x', desc);
+  const copy = Object.create(null);
+  for (const field of ['enumerable', 'configurable', 'value', 'writable', 'get', 'set']) {
+    if (!(field in desc)) continue;
+    const v = desc[field];
+    if (field === 'get' || field === 'set') {
+      // An uncallable accessor throws the host's TypeError before a later field is read.
+      if (v !== undefined && typeof v !== 'function' && !__isPerryClosure(v)) Object.defineProperty({}, field, { [field]: v });
+      copy[field] = __hostAccessor(v);
+    } else copy[field] = v;
+  }
+  // A mixed data and accessor descriptor throws the host's TypeError before a later
+  // descriptor is read.
+  if (('get' in copy || 'set' in copy) && ('value' in copy || 'writable' in copy)) Object.defineProperty({}, 'x', copy);
+  return copy;
+}
+
+// One wrapper per closure, so redefining a non-configurable accessor with the same
+// closure is a no-op, as it is for a host function.
+const hostAccessors = new WeakMap();
+// The reverse map, so a descriptor reads back the closure that defined it.
+const hostAccessorClosures = new WeakMap();
+function __hostAccessor(v) {
+  if (!__isPerryClosure(v)) return v;
+  let fn = hostAccessors.get(v);
+  if (!fn) {
+    fn = function (...args) {
+      const result = __callClosureMethod(v, this, args);
+      __memDispatch.propagate_exception(true);
+      return result;
+    };
+    hostAccessors.set(v, fn);
+    hostAccessorClosures.set(fn, v);
+  }
+  return fn;
+}
+
+// A descriptor map of `__hostDescriptor` copies; the caller's map stays as it is.
+function __hostDescriptors(props) {
+  if (!__holdsProperties(props)) return props;
+  const descs = Object.create(null);
+  for (const key of Reflect.ownKeys(props)) {
+    if (!__reflectApply(Object.prototype.propertyIsEnumerable, props, [key])) continue;
+    descs[key] = __hostDescriptor(props[key]);
+  }
+  return descs;
+}
+
+// A property key the host converts itself. Perry closures are not callable by the host,
+// so an object key is handed over as a view whose conversion methods run them.
+function __hostKey(key) {
+  if (!__holdsProperties(key)) return key;
+  const method = (name) => {
+    const fn = __hostAccessor(key[name]);
+    return typeof fn === 'function' ? (...args) => __reflectApply(fn, key, args) : fn;
+  };
+  return {
+    __proto__: null,
+    get [Symbol.toPrimitive]() { return method(Symbol.toPrimitive); },
+    get toString() { return method('toString'); },
+    get valueOf() { return method('valueOf'); },
+  };
+}
+
+const __hostKeyFns = new Set([Object.prototype.hasOwnProperty, Object.prototype.propertyIsEnumerable]);
+const __intrinsicCall = Function.prototype.call;
+const __intrinsicApply = Function.prototype.apply;
+// The arguments of a host function; a property key argument goes through `__hostKey`. Only
+// the first `callbacks` arguments are callbacks the host calls.
+function __hostArgs(fn, args, receiver, callbacks = args.length) {
+  const hostArgs = args.map((a, i) => i < callbacks ? __hostCallback(a) : a);
+  if (__hostKeyFns.has(fn)) hostArgs[0] = __hostKey(args[0]);
+  else if (__hostKeyFns.has(receiver)) {
+    if (fn === __intrinsicCall) hostArgs[1] = __hostKey(args[1]);
+    else if (fn === __intrinsicApply && Array.isArray(args[1])) {
+      // Read as `apply` reads it: by index, not through the list's own `map`.
+      const list = args[1];
+      hostArgs[1] = __hostArgs(receiver, Array.from({ length: list.length }, (_, i) => list[i]));
+    }
+  }
+  return hostArgs;
+}
+
 // Host APIs require a stable function identity for Perry closure objects.
 function __hostCallback(value) {
   if (!__isPerryClosure(value)) return value;
   if (!hostCallbacks.has(value)) {
-    hostCallbacks.set(value, (...args) => {
-      const result = callWasmClosure(value, ...args);
+    // Strict, so a host call without a receiver has an undefined `this`.
+    hostCallbacks.set(value, __withKindProto(function () {
+      'use strict';
+      const result = __callClosureMethod(value, this, [...arguments]);
       __memDispatch.propagate_exception(true);
       return result;
-    });
+    }, __PerryClosure.protoKindOf(value)));
   }
   return hostCallbacks.get(value);
 }
@@ -5724,19 +6823,89 @@ function __hostCallback(value) {
 // value per evaluation and runs in that evaluation's environment whatever its `this`.
 const __classMethodValues = new Map();
 const __classMethodFns = new WeakSet();
+// A closure is not a host function, so it inherits Function.prototype's methods but
+// cannot use its call / apply / bind / toString, which need a callable receiver: these
+// stand in for them, and `instanceof Function` holds for a closure as for a function.
+// ToLength: a negative or NaN length is 0, a huge one throws when the list is made.
+function __toLength(v) {
+  const n = Math.trunc(Number(v)) || 0;
+  return n <= 0 ? 0 : Math.min(n, Number.MAX_SAFE_INTEGER);
+}
+function __closureReceiverCheck(fn, method) {
+  if (!__isPerryClosure(fn)) {
+    throw new TypeError(`Function.prototype.${method} called on a value that is not a function`);
+  }
+}
+// `new` on a closure (from a bound function): an object on the closure's `prototype`,
+// unless the closure returns an object.
+function __constructClosure(closure, args) {
+  const proto = closure.prototype;
+  const self = Object.create(proto !== null && typeof proto === 'object' ? proto : Object.prototype);
+  const result = __callClosureMethod(closure, self, args);
+  return result !== null && (typeof result === 'object' || typeof result === 'function') ? result : self;
+}
+Object.setPrototypeOf(__PerryClosure.prototype, Function.prototype);
+for (const [key, value] of Object.entries({
+  call(thisArg, ...args) {
+    __closureReceiverCheck(this, 'call');
+    return __callClosureMethod(this, thisArg, args);
+  },
+  apply(thisArg, list) {
+    __closureReceiverCheck(this, 'apply');
+    if (list !== null && list !== undefined && typeof list !== 'object' && typeof list !== 'function') {
+      throw new TypeError('CreateListFromArrayLike called on non-object');
+    }
+    return __callClosureMethod(this, thisArg, list == null ? [] : Array.from({ length: __toLength(list.length) }, (_, i) => list[i]));
+  },
+  // There is no source text to give back: a native function's form, with the name.
+  toString() {
+    __closureReceiverCheck(this, 'toString');
+    return `function ${typeof this.name === 'string' ? this.name : ''}() { [native code] }`;
+  },
+  bind(thisArg, ...bound) {
+    __closureReceiverCheck(this, 'bind');
+    const target = this;
+    const fn = function (...args) {
+      if (!new.target) return __callClosureMethod(target, thisArg, [...bound, ...args]);
+      if (!__PerryClosure.isConstructor(target)) throw new TypeError(`${fn.name} is not a constructor`);
+      return __constructClosure(target, [...bound, ...args]);
+    };
+    const length = typeof target.length === 'number' ? Math.max(0, target.length - bound.length) : 0;
+    Object.defineProperty(fn, 'length', { value: length, configurable: true });
+    Object.defineProperty(fn, 'name', {
+      value: `bound ${typeof target.name === 'string' ? target.name : ''}`,
+      configurable: true,
+    });
+    __classMethodFns.add(fn);
+    return fn;
+  },
+})) {
+  // They take Perry values as a compiled method does (see __jsMethodInvoke).
+  __classMethodFns.add(value);
+  Object.defineProperty(__PerryClosure.prototype, key, { value, writable: true, configurable: true });
+}
 // Keyed by class, then by method name, which a computed member may make a Symbol.
+// SetFunctionName: a symbol key names a method by its bracketed description.
+function __methodKeyName(key) {
+  if (typeof key !== 'symbol') return String(key);
+  return key.description === undefined ? '' : `[${key.description}]`;
+}
 function __classMethodValue(cls, mname, evaluation) {
   const cache = evaluation ? __evaluationOf(evaluation) : null;
   const values = cache ? (cache.methods ||= new Map()) : __classMethodValues;
   let byName = values.get(cls);
   if (!byName) values.set(cls, (byName = new Map()));
-  const funcIdx = classMethodTable[cls][mname];
+  const info = classMethodTable[cls][mname];
+  const funcIdx = info.funcIdx;
   let fn = byName.get(mname);
   if (!fn || fn.funcIdx !== funcIdx) {
     fn = function (...args) { return __classMemberCall(funcIdx, evaluation, this, args); };
-    fn.funcIdx = funcIdx;
-    fn.captures = [TAG_UNDEFINED];
+    Object.defineProperty(fn, 'name', { value: __methodKeyName(mname) });
+    Object.defineProperty(fn, 'length', { value: info.length });
+    __defineHidden(fn, 'funcIdx', funcIdx);
+    __defineHidden(fn, 'captures', [TAG_UNDEFINED]);
     __classMethodFns.add(fn);
+    __withKindProto(fn, info.protoKind);
     byName.set(mname, fn);
   }
   return fn;
@@ -5746,30 +6915,36 @@ function __classMethodValue(cls, mname, evaluation) {
 // The instance side of a class home walks the parent chain's accessors and methods,
 // then the host base's prototype (or Object.prototype).
 function __superGet(home, key, receiver) {
-  const name = typeof key === 'symbol' ? key : String(key);
-  const own = (o, k) => o !== undefined && Object.prototype.hasOwnProperty.call(o, k);
+  const name = typeof key === 'string' ? key : __memDispatch.to_property_key(key);
+  const own = (o, k) => o !== undefined && __hasOwn(o, k);
   if (home && home.__classHome__ !== undefined) {
     const cls = home.__classHome__;
+    // The static side reads the parent's statics as a static member access does: fields,
+    // named static methods and members of its class value.
     if (home.isStatic) {
-      for (let c = classParentTable[cls]; c; c = classParentTable[c]) {
-        if (own(classStaticTable[c], name)) return classStaticTable[c][name];
-      }
-      return Reflect.get(Function.prototype, name, receiver);
+      const ref = __classRefs.get(cls);
+      const base = ref ? Object.getPrototypeOf(ref) : __classParentRef(classParentTable[cls]) || Function.prototype;
+      return Reflect.get(base, name, receiver);
     }
     if (classParentTable[cls] === null) __throwNullReceiver(null, name);
-    let last = null;
+    // `below` is the class whose parent is `last`; a function parent's prototype is its.
+    let below = cls, last = null;
     for (let c = classParentTable[cls]; c; c = classParentTable[c]) {
+      if (last !== null) below = last;
       last = c;
       const methods = classMethodTable[c];
       if (typeof name === 'string') {
-        if (own(methods, '__get_' + name)) {
-          const fn = wasmInstance.exports.__indirect_function_table.get(methods['__get_' + name]);
-          return __bitsToJsValue(fn(__jsValueToBits(receiver)));
-        }
-        if (own(methods, '__set_' + name)) return undefined;
+        const accessor = classAccessorTable[c] && classAccessorTable[c][name];
+        if (accessor) return accessor.get >= 0 ? __classMemberCall(accessor.get, undefined, receiver, []) : undefined;
         if (own(methods, name)) return __classMethodValue(c, name, __instanceEvaluationOf(receiver));
       }
       if (classParentTable[c] === null) return undefined;
+    }
+    if (__classFunctionParentProtos.has(below)) {
+      const base = __classFunctionParentProtos.get(below);
+      // A null one is the home's own prototype only when `cls` itself extends the function.
+      if (base === null) return below === cls ? __throwNullReceiver(null, name) : undefined;
+      return Reflect.get(base, name, receiver);
     }
     const host = last && !classMethodTable[last] ? globalThis[last] : undefined;
     const base = typeof host === 'function' ? host.prototype : Object.prototype;
@@ -5785,7 +6960,9 @@ function __superGet(home, key, receiver) {
 // `null.x` / `undefined.x()` is a TypeError in JS. Thrown here, mem_call turns it into
 // the pending exception under a WASM `try` and rethrows it outside one.
 function __throwNullReceiver(obj, name) {
-  throw new TypeError(`Cannot read properties of ${obj} (reading '${String(name)}')`);
+  // The host converts no object key here, and leaves it out of the message.
+  const reading = __holdsProperties(name) ? '' : ` (reading '${String(name)}')`;
+  throw new TypeError(`Cannot read properties of ${obj}${reading}`);
 }
 
 // A zero-argument native member in an async (JS) body: a method is called, a member
@@ -5793,7 +6970,7 @@ function __throwNullReceiver(obj, name) {
 // an absent member throws as calling it would.
 function __jsNativeMember(obj, name) {
   const member = obj[name];
-  if (typeof member === 'function') return member.call(obj);
+  if (typeof member === 'function') return __reflectApply(member, obj, []);
   if (name in Object(obj)) return member;
   throw new TypeError(String(name) + ' is not a function');
 }
@@ -5804,19 +6981,33 @@ function __jsNativeMember(obj, name) {
 // chain defines wins over what the object inherits from Object.prototype (`toString`),
 // and loses only to an own property. Otherwise the property is read exactly once (an
 // inherited getter runs once), and a non-callable result throws in `__jsMethodInvoke`;
-// only names in `__uiMethodMap` keep the bridge route, which `__classDispatch` ends with.
+// only names in `__uiMethodMap`, on an instance or a primitive UI handle, keep the bridge
+// route, which `__classDispatch` ends with.
 function __jsMethodGet(obj, mname) {
+  if (__holdsProperties(mname)) {
+    if (obj === null || obj === undefined) __throwNullReceiver(obj, mname);
+    mname = __memDispatch.to_property_key(mname);
+  }
   const tagged = obj && typeof obj === 'object' && __classOf(obj)
-    && !Object.prototype.hasOwnProperty.call(obj, mname);
+    && !__hasOwn(obj, mname);
   if (tagged && __classHasMethod(__classOf(obj), mname)) {
     return { r: obj, m: mname, user: true };
   }
   const f = obj[mname];
-  if (tagged && typeof f !== 'function' && Object.prototype.hasOwnProperty.call(__uiMethodMap, mname)) {
+  if ((tagged || typeof obj !== 'object') && typeof f !== 'function'
+    && __hasOwn(__uiMethodMap, mname)) {
     return { r: obj, m: mname, user: true };
   }
   return { r: obj, m: mname, f };
 }
+
+// The host array methods, each with how many leading arguments it calls; the rest are data
+// and keep their identity. Read at load, before the program can replace one.
+const __arrayCallbackMethods = ['map', 'filter', 'forEach', 'find', 'findIndex', 'findLast',
+  'findLastIndex', 'some', 'every', 'flatMap', 'reduce', 'reduceRight', 'sort', 'toSorted'];
+const __arrayMethodCallbacks = new Map(Object.getOwnPropertyNames(Array.prototype)
+  .filter((name) => name !== 'constructor' && typeof Array.prototype[name] === 'function')
+  .map((name) => [Array.prototype[name], __arrayCallbackMethods.includes(name) ? 1 : 0]));
 
 function __jsMethodInvoke(ref, args) {
   if (ref.user) {
@@ -5832,14 +7023,17 @@ function __jsMethodInvoke(ref, args) {
     return result;
   }
   if (typeof ref.f !== 'function') throw new TypeError(String(ref.m) + ' is not a function');
-  return ref.f.apply(ref.r, args.map(__hostCallback));
+  // A compiled class method takes Perry values, as `reflect_apply` passes them.
+  if (__classMethodFns.has(ref.f)) return __reflectApply(ref.f, ref.r, args);
+  const callbacks = __arrayMethodCallbacks.get(ref.f) ?? args.length;
+  return __reflectApply(ref.f, ref.r, __hostArgs(ref.f, args, ref.r, callbacks));
 }
 
 // Own keys only: `mname in methods` would also find Object.prototype's names.
 function __classHasMethod(cls, mname) {
   for (let c = cls; c; c = classParentTable[c] || null) {
     const methods = classMethodTable[c];
-    if (methods && Object.prototype.hasOwnProperty.call(methods, mname)) return true;
+    if (methods && __hasOwn(methods, mname)) return true;
   }
   return false;
 }
@@ -5848,16 +7042,14 @@ function __classDispatch(objVal, mname, rawArgs) {
   // Only a null/undefined receiver throws: this function is also mem_call's fallback
   // for bridge names it does not know, where an absent method still yields undefined.
   if (objVal === null || objVal === undefined) __throwNullReceiver(objVal, mname);
-  if (typeof objVal === 'string') {
-    const fn = String.prototype[mname];
+  if (typeof objVal !== 'object' && typeof objVal !== 'function') {
+    const fn = Reflect.get(Object.getPrototypeOf(objVal), mname, objVal);
     if (typeof fn === 'function') return __callHostFunction(fn, rawArgs, objVal);
-  } else if (typeof objVal === 'number') {
-    const fn = Number.prototype[mname];
-    if (typeof fn === 'function') return __callHostFunction(fn, rawArgs, objVal);
-  } else if (Array.isArray(objVal)) {
+  } else if (Array.isArray(objVal) && !__classOf(objVal)) {
     // Array methods whose JS-native impls need a plain-JS callback (not a Perry closure
     // handle) are routed through __memDispatch before reaching here — this fallback
-    // catches methods the codegen doesn't special-case (at, findLast, flat, etc.).
+    // catches methods the codegen doesn't special-case (at, findLast, flat, etc.). An
+    // Array subclass instance reads its class's methods first.
     const fn = Array.prototype[mname];
     if (typeof fn === 'function') return __callHostFunction(fn, rawArgs, objVal);
   }
@@ -5869,8 +7061,8 @@ function __classDispatch(objVal, mname, rawArgs) {
       const methods = classMethodTable[cls];
       // Own keys only (see __classHasMethod): `in` finds Object.prototype's `toString`
       // in a subclass's table and hands a host function to Table.get.
-      if (methods && Object.prototype.hasOwnProperty.call(methods, mname)) {
-        const fn = wasmInstance?.exports.__indirect_function_table?.get(methods[mname]);
+      if (methods && __hasOwn(methods, mname)) {
+        const fn = wasmInstance?.exports.__indirect_function_table?.get(methods[mname].funcIdx);
         if (fn) {
           // Pad for omitted TS optional params (Issue #1035).
           const padded = __padBigintArgs(fn, 1, rawArgs.map(v => __jsValueToBits(v)));
@@ -5882,10 +7074,7 @@ function __classDispatch(objVal, mname, rawArgs) {
   }
   if (objVal && (typeof objVal === 'object' || typeof objVal === 'function')) {
     try {
-      // A class value's statics include its chain's (see __classStaticGet).
-      const method = typeof objVal === 'function'
-        ? __classStaticGet(objVal[__classRefName], mname, objVal, objVal)
-        : objVal[mname];
+      const method = objVal[mname];
       if (typeof method === 'function') return __callHostFunction(method, rawArgs, objVal);
       if (__isPerryClosure(method)) return __callClosureMethod(method, objVal, rawArgs);
     } catch (error) {
@@ -5907,8 +7096,9 @@ function __classDispatch(objVal, mname, rawArgs) {
 
 // Convert raw u64 BigInt bits to a JS value, decoding NaN-boxed tags directly.
 // Never reads NaN-boxed values as f64 (Firefox canonicalizes NaN through Float64Array).
+// A void WASM function returns JS `undefined` rather than tagged bits.
 function __bitsToJsValue(bits) {
-  if (bits === TAG_UNDEFINED) return undefined;
+  if (bits === undefined || bits === TAG_UNDEFINED) return undefined;
   if (bits === TAG_NULL) return null;
   if (bits === TAG_TRUE) return true;
   if (bits === TAG_FALSE) return false;

@@ -21,6 +21,7 @@
 
 use super::*;
 use crate::expr::index_get::walk_read;
+use crate::types::{I32, I64};
 
 /// The bound of a walk whose guard is lowered here.
 pub(super) struct WalkBound {
@@ -43,6 +44,7 @@ fn shape(
         op: CompareOp::Lt,
         left,
         right,
+        ..
     }) = condition
     else {
         return None;

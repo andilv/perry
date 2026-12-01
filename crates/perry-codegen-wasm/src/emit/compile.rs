@@ -17,7 +17,8 @@ impl WasmModuleEmitter {
             .collect();
 
         // First pass: collect all string literals
-        for (_, module) in modules {
+        for (mod_idx, (_, module)) in modules.iter().enumerate() {
+            self.current_mod_idx = mod_idx;
             self.collect_strings(module);
         }
 
@@ -576,7 +577,13 @@ impl WasmModuleEmitter {
         // (an object literal's method) has its own home object.
         let mut closure_class: std::collections::HashMap<(usize, FuncId), String> =
             Default::default();
+        let mut proto_kinds = Vec::new();
+        // (mod_idx, FuncId, name, length, constructible) of every closure.
+        let mut closure_names: Vec<(usize, FuncId, String, u32, bool)> = Vec::new();
         for (mod_idx, (_, module)) in modules.iter().enumerate() {
+            for f in &module.functions {
+                proto_kinds.push((mod_idx, f.id, FnProtoKind::of_function(module, f)));
+            }
             let mut module_closures: Vec<CollectedClosure> = Vec::new();
             collect_closures_from_stmts(&module.init, &mut module_closures);
             for global in &module.globals {
@@ -610,8 +617,13 @@ impl WasmModuleEmitter {
                     }
                     collect_closures_from_stmts(&method.body, &mut module_closures);
                 }
+                let accessors = || class.getters.iter().chain(&class.setters).map(|(_, f)| f);
                 let statics_start = module_closures.len();
-                for method in &class.static_methods {
+                for method in class
+                    .static_methods
+                    .iter()
+                    .chain(accessors().filter(|f| class.is_static_accessor(f)))
+                {
                     for param in &method.params {
                         if let Some(default) = &param.default {
                             collect_closures_from_expr(default, &mut module_closures);
@@ -620,21 +632,13 @@ impl WasmModuleEmitter {
                     collect_closures_from_stmts(&method.body, &mut module_closures);
                 }
                 let statics_end = module_closures.len();
-                for (_, getter) in &class.getters {
-                    for param in &getter.params {
+                for accessor in accessors().filter(|f| !class.is_static_accessor(f)) {
+                    for param in &accessor.params {
                         if let Some(default) = &param.default {
                             collect_closures_from_expr(default, &mut module_closures);
                         }
                     }
-                    collect_closures_from_stmts(&getter.body, &mut module_closures);
-                }
-                for (_, setter) in &class.setters {
-                    for param in &setter.params {
-                        if let Some(default) = &param.default {
-                            collect_closures_from_expr(default, &mut module_closures);
-                        }
-                    }
-                    collect_closures_from_stmts(&setter.body, &mut module_closures);
+                    collect_closures_from_stmts(&accessor.body, &mut module_closures);
                 }
                 for member in &class.computed_members {
                     collect_closures_from_stmts(&member.function.body, &mut module_closures);
@@ -662,8 +666,20 @@ impl WasmModuleEmitter {
             // One function per FuncId: a closure the HIR reaches by two paths (a static
             // field initializer is also in `init`) is emitted once.
             let mut seen = std::collections::HashSet::new();
-            for (fid, params, body, caps, mut_caps, this, _) in module_closures {
+            for (fid, params, body, caps, mut_caps, this, is_arrow, (is_async, is_generator)) in
+                module_closures
+            {
                 if seen.insert(fid) {
+                    let kind = FnProtoKind::of_closure(module, fid, is_async, is_generator, &body);
+                    proto_kinds.push((mod_idx, fid, kind));
+                    let name = module.closure_display_names.get(&fid).cloned();
+                    closure_names.push((
+                        mod_idx,
+                        fid,
+                        name.unwrap_or_default(),
+                        fn_length(&params),
+                        !is_arrow && kind == FnProtoKind::Function,
+                    ));
                     closure_funcs.push((fid, params, body, caps, mut_caps, this, mod_idx));
                 }
             }
@@ -693,6 +709,7 @@ impl WasmModuleEmitter {
                     // `(i64, i64, i64) -> i64`. Validator fails with
                     // "expected i64 but nothing on stack" (#1081 sibling instance).
                     self.func_param_counts.insert(async_import_idx, param_count);
+                    self.record_rest_param(async_import_idx, 0, &func.params);
                     self.async_func_imports.push((
                         func.name.clone(),
                         async_import_idx,
@@ -726,6 +743,11 @@ impl WasmModuleEmitter {
                 };
                 let type_idx = self.get_type_idx(params, results);
                 let _ = type_idx;
+                // A call leaves a value either way: the call sites push `undefined`
+                // after a function in `void_funcs`, whichever path reaches it.
+                if !has_return {
+                    self.void_funcs.insert(ffi_import_idx);
+                }
                 self.func_name_map.insert(name.clone(), ffi_import_idx);
                 self.ffi_imports
                     .push((name.clone(), param_count, has_return));
@@ -786,6 +808,7 @@ impl WasmModuleEmitter {
                     self.void_funcs.insert(user_func_idx);
                 }
                 self.func_param_counts.insert(user_func_idx, param_count);
+                self.record_rest_param(user_func_idx, 0, &func.params);
                 // Build func_name_map for ExternFuncRef resolution. Exported
                 // functions win the name; module-local helpers only fill a
                 // vacant slot (see exported_names above).
@@ -805,6 +828,9 @@ impl WasmModuleEmitter {
         for (_, module) in modules {
             for class in &module.classes {
                 self.user_classes.insert(class.name.clone());
+                if declares_no_constructor(class, &classes) {
+                    self.implicit_ctor_classes.insert(class.name.clone());
+                }
                 // Record parent class relationship
                 if let Some(parent) = &class.extends_name {
                     self.class_parent_map
@@ -819,7 +845,26 @@ impl WasmModuleEmitter {
                     let _ = type_idx;
                     self.class_ctor_map
                         .insert(class.name.clone(), user_func_idx);
+                    // An implicit constructor's `length` is 0, as `constructor(...args)`'s is.
+                    let length = class
+                        .constructor
+                        .as_ref()
+                        .map_or(0, |c| fn_length(&c.params));
+                    let name_id = self.intern_string(&class.name);
+                    self.fn_names.insert(user_func_idx, name_id);
+                    self.fn_lengths.insert(user_func_idx, length);
                     self.func_param_counts.insert(user_func_idx, param_count);
+                    self.record_rest_param(user_func_idx, 1, &ctor.params);
+                    let cap_params = ctor
+                        .params
+                        .iter()
+                        .filter(|p| perry_hir::cap_fields::is_cap_field_name(&p.name))
+                        .map(|p| (p.name.clone(), p.id))
+                        .collect();
+                    self.ctor_cap_params.insert(class.name.clone(), cap_params);
+                    if class.constructor.is_none() {
+                        self.forwarding_ctor_classes.insert(class.name.clone());
+                    }
                     user_func_idx += 1;
                 }
                 // Instance methods: params = this + declared params
@@ -834,6 +879,13 @@ impl WasmModuleEmitter {
                         .or_default()
                         .insert(method.name.clone(), user_func_idx);
                     self.func_param_counts.insert(user_func_idx, param_count);
+                    self.fn_proto_kinds
+                        .insert(user_func_idx, FnProtoKind::of_function(module, method));
+                    let name_id = self.intern_string(&method.name);
+                    self.fn_names.insert(user_func_idx, name_id);
+                    self.fn_lengths
+                        .insert(user_func_idx, fn_length(&method.params));
+                    self.record_rest_param(user_func_idx, 1, &method.params);
                     user_func_idx += 1;
                 }
                 // Static methods: no this param
@@ -851,6 +903,13 @@ impl WasmModuleEmitter {
                     self.func_name_map
                         .insert(format!("{}_{}", class.name, method.name), user_func_idx);
                     self.func_param_counts.insert(user_func_idx, param_count);
+                    self.fn_proto_kinds
+                        .insert(user_func_idx, FnProtoKind::of_function(module, method));
+                    let name_id = self.intern_string(&method.name);
+                    self.fn_names.insert(user_func_idx, name_id);
+                    self.fn_lengths
+                        .insert(user_func_idx, fn_length(&method.params));
+                    self.record_rest_param(user_func_idx, 0, &method.params);
                     user_func_idx += 1;
                 }
                 // Getters: like methods with 0 params + this
@@ -859,12 +918,15 @@ impl WasmModuleEmitter {
                     let results = vec![ValType::I64];
                     let type_idx = self.get_type_idx(params, results);
                     let _ = type_idx;
-                    self.class_method_map
+                    self.class_accessor_map
                         .entry(class.name.clone())
                         .or_default()
-                        .insert(format!("__get_{}", name), user_func_idx);
+                        .push((
+                            name.clone(),
+                            accessor_code(false, class.is_static_accessor(getter)),
+                            user_func_idx,
+                        ));
                     self.func_param_counts.insert(user_func_idx, 1);
-                    let _ = getter;
                     user_func_idx += 1;
                 }
                 // Setters: this + value
@@ -873,12 +935,15 @@ impl WasmModuleEmitter {
                     let results = vec![ValType::I64];
                     let type_idx = self.get_type_idx(params, results);
                     let _ = type_idx;
-                    self.class_method_map
+                    self.class_accessor_map
                         .entry(class.name.clone())
                         .or_default()
-                        .insert(format!("__set_{}", name), user_func_idx);
+                        .push((
+                            name.clone(),
+                            accessor_code(true, class.is_static_accessor(setter)),
+                            user_func_idx,
+                        ));
                     self.func_param_counts.insert(user_func_idx, 2);
-                    let _ = setter;
                     user_func_idx += 1;
                 }
                 // Computed members take `this` + params; the class definition installs
@@ -892,6 +957,13 @@ impl WasmModuleEmitter {
                         user_func_idx,
                     );
                     self.func_param_counts.insert(user_func_idx, param_count);
+                    self.fn_proto_kinds.insert(
+                        user_func_idx,
+                        FnProtoKind::of_function(module, &member.function),
+                    );
+                    self.fn_lengths
+                        .insert(user_func_idx, fn_length(&member.function.params));
+                    self.record_rest_param(user_func_idx, 1, &member.function.params);
                     user_func_idx += 1;
                 }
             }
@@ -901,10 +973,10 @@ impl WasmModuleEmitter {
         for (func_id, params, body, captures, mutable_captures, this, mod_idx) in &closure_funcs {
             if !self.module_func_maps[*mod_idx].contains_key(func_id) {
                 // Closure params: captures, then the captured `this`, then declared params
-                let total_params = captures.len()
+                let leading = captures.len()
                     + mutable_captures.len()
-                    + usize::from(*this == ClosureThis::Captured)
-                    + params.len();
+                    + usize::from(*this == ClosureThis::Captured);
+                let total_params = leading + params.len();
                 let wasm_params = vec![ValType::I64; total_params];
                 let results = if body.iter().any(has_return) {
                     vec![ValType::I64]
@@ -914,8 +986,44 @@ impl WasmModuleEmitter {
                 let type_idx = self.get_type_idx(wasm_params, results);
                 let _ = type_idx;
                 self.module_func_maps[*mod_idx].insert(*func_id, user_func_idx);
+                self.record_rest_param(user_func_idx, leading, params);
                 user_func_idx += 1;
             }
+        }
+        for (mod_idx, id, kind) in proto_kinds {
+            if let Some(&idx) = self.module_func_maps[mod_idx].get(&id) {
+                self.fn_proto_kinds.insert(idx, kind);
+            }
+        }
+        for (mod_idx, (_, module)) in modules.iter().enumerate() {
+            for f in &module.functions {
+                if let Some(&idx) = self.module_func_maps[mod_idx].get(&f.id) {
+                    let name = module.closure_display_names.get(&f.id).unwrap_or(&f.name);
+                    let id = self.intern_string(name);
+                    self.fn_names.insert(idx, id);
+                    self.fn_lengths.insert(idx, fn_length(&f.params));
+                    self.fn_info_globals.insert(idx, 0);
+                    if FnProtoKind::of_function(module, f) == FnProtoKind::Function {
+                        self.fn_constructors.insert(idx);
+                    }
+                }
+            }
+        }
+        for (mod_idx, fid, name, length, constructible) in closure_names {
+            if let Some(&idx) = self.module_func_maps[mod_idx].get(&fid) {
+                let id = self.intern_string(&name);
+                self.fn_names.insert(idx, id);
+                self.fn_lengths.insert(idx, length);
+                self.fn_info_globals.insert(idx, 0);
+                if constructible {
+                    self.fn_constructors.insert(idx);
+                }
+            }
+        }
+        // One global per function a value is made of, for its `__FnInfo` record.
+        for gidx in self.fn_info_globals.values_mut() {
+            *gidx = self.num_globals;
+            self.num_globals += 1;
         }
 
         // Register globals from all modules. This precedes the async JS generation below,
@@ -968,19 +1076,6 @@ impl WasmModuleEmitter {
         for key in boxed {
             if !self.module_let_globals.contains_key(&key) {
                 self.boxed_locals.insert(key);
-            }
-        }
-
-        // Async function JS generation (Phase 2): now that per-module func_maps are complete,
-        // generate the JS code for async functions with correct FuncRef resolution.
-        for (mod_idx, (_, module)) in modules.iter().enumerate() {
-            self.func_map = self.module_func_maps[mod_idx].clone();
-            self.current_mod_idx = mod_idx;
-            for func in &module.functions {
-                if func.is_async {
-                    let js_code = self.emit_js_async_function(func);
-                    self.async_js_code.push(js_code);
-                }
             }
         }
 
@@ -1134,6 +1229,23 @@ impl WasmModuleEmitter {
                                         .or_insert(fidx);
                                 }
                             }
+                            let mut classes = BTreeMap::new();
+                            for name in &public {
+                                self.intern_string(name);
+                                if let Some(class) =
+                                    resolve_export_to_class(modules, &name_to_idx, src_idx, name, 8)
+                                {
+                                    classes.insert(name.clone(), class);
+                                }
+                            }
+                            self.namespace_imports.insert(
+                                (consumer_idx, local.clone()),
+                                NamespaceImport {
+                                    source: src_idx,
+                                    members: public.into_iter().collect(),
+                                    classes,
+                                },
+                            );
                         }
                     }
                 }
@@ -1303,6 +1415,9 @@ impl WasmModuleEmitter {
                     }
                 }
             }
+            for accessors in self.class_accessor_map.values() {
+                indices.extend(accessors.iter().map(|(_, _, idx)| *idx));
+            }
             for idx in self.class_computed_map.values() {
                 if !indices.contains(idx) {
                     indices.push(*idx);
@@ -1321,6 +1436,19 @@ impl WasmModuleEmitter {
         // Build reverse map: wasm func index → table position
         for (table_idx, &func_idx) in all_func_indices.iter().enumerate() {
             self.func_to_table_idx.insert(func_idx, table_idx as u32);
+        }
+
+        // Async function JS generation: after the per-module func_maps and the table
+        // positions are complete, since a closure in an async body names its table slot.
+        for (mod_idx, (_, module)) in modules.iter().enumerate() {
+            self.func_map = self.module_func_maps[mod_idx].clone();
+            self.current_mod_idx = mod_idx;
+            for func in &module.functions {
+                if func.is_async {
+                    let js_code = self.emit_js_async_function(func);
+                    self.async_js_code.push(js_code);
+                }
+            }
         }
 
         let table_size = all_func_indices.len() as u32;
@@ -1374,6 +1502,17 @@ impl WasmModuleEmitter {
                     );
                 }
             }
+            // One constant per rest parameter, exported below for the runtime.
+            for &slot in self.rest_params.values() {
+                global_section.global(
+                    GlobalType {
+                        val_type: ValType::I32,
+                        mutable: false,
+                        shared: false,
+                    },
+                    &wasm_encoder::ConstExpr::i32_const(slot as i32),
+                );
+            }
             wasm_module.section(&global_section);
         }
 
@@ -1402,9 +1541,22 @@ impl WasmModuleEmitter {
             for &gidx in self.global_map.values() {
                 exported_globals.insert(gidx);
             }
+            // An async body (JS) passes a function's `__FnInfo` from its global.
+            for &gidx in self.fn_info_globals.values() {
+                exported_globals.insert(gidx);
+            }
             for gidx in exported_globals {
                 export_section.export(&format!("__wasm_global_{}", gidx), ExportKind::Global, gidx);
             }
+        }
+        // `__wasm_rest_<idx>`: the rest parameter's slot of function `idx`, which the
+        // runtime reads to pack the arguments of a call through the function table.
+        for (k, &idx) in self.rest_params.keys().enumerate() {
+            export_section.export(
+                &format!("__wasm_rest_{}", idx),
+                ExportKind::Global,
+                self.num_globals + k as u32,
+            );
         }
         wasm_module.section(&export_section);
 
@@ -1463,7 +1615,7 @@ impl WasmModuleEmitter {
                     code_section.function(&func);
                 }
                 for method in &class.methods {
-                    let func = self.compile_class_method(&class.name, method);
+                    let func = self.compile_class_method(Some(&class.name), method);
                     code_section.function(&func);
                 }
                 for method in &class.static_methods {
@@ -1478,16 +1630,14 @@ impl WasmModuleEmitter {
                     let func = self.compile_static_method(class, method);
                     code_section.function(&func);
                 }
-                for (_name, getter) in &class.getters {
-                    let func = self.compile_class_method(&class.name, getter);
-                    code_section.function(&func);
-                }
-                for (_name, setter) in &class.setters {
-                    let func = self.compile_class_method(&class.name, setter);
+                // A static accessor's `super` carries its own static home (`ClassMethodHome`).
+                for (_name, accessor) in class.getters.iter().chain(&class.setters) {
+                    let home = (!class.is_static_accessor(accessor)).then_some(class.name.as_str());
+                    let func = self.compile_class_method(home, accessor);
                     code_section.function(&func);
                 }
                 for member in &class.computed_members {
-                    let func = self.compile_class_method(&class.name, &member.function);
+                    let func = self.compile_class_method(Some(&class.name), &member.function);
                     code_section.function(&func);
                 }
             }
@@ -1540,6 +1690,31 @@ impl WasmModuleEmitter {
             // Call __init_strings first
             func.instruction(&Instruction::Call(init_strings_idx));
 
+            // Each function's `__FnInfo` record, once, before any code can make a closure.
+            {
+                let no_locals = BTreeMap::new();
+                let infos: Vec<(u32, u32)> =
+                    self.fn_info_globals.iter().map(|(&f, &g)| (f, g)).collect();
+                let mut ctx = FuncEmitCtx::new(self, &no_locals, start_temp_local, start_temp_i32);
+                for (func_idx, gidx) in infos {
+                    let name = ctx.emitter.fn_names.get(&func_idx).copied().unwrap_or(0);
+                    let length = ctx.emitter.fn_lengths.get(&func_idx).copied().unwrap_or(0);
+                    let proto = ctx.emitter.fn_proto_code(func_idx);
+                    let constructible = ctx.emitter.fn_constructors.contains(&func_idx);
+                    ctx.emit_frame_begin(&mut func, 4);
+                    ctx.emit_store_const(
+                        &mut func,
+                        0,
+                        f64::from_bits((STRING_TAG << 48) | u64::from(name)),
+                    );
+                    ctx.emit_store_const(&mut func, 1, f64::from(length));
+                    ctx.emit_store_const(&mut func, 2, proto);
+                    ctx.emit_store_const(&mut func, 3, f64::from(u8::from(constructible)));
+                    ctx.emit_memcall(&mut func, "fn_info", 4);
+                    func.instruction(&Instruction::GlobalSet(gidx));
+                }
+            }
+
             // Initialize globals — swap in per-module func_map for correct FuncRef resolution
             for (mod_idx, (_, module)) in modules.iter().enumerate() {
                 self.func_map = self.module_func_maps[mod_idx].clone();
@@ -1563,8 +1738,7 @@ impl WasmModuleEmitter {
                         let gidx = self.global_map[&global.id];
                         func.instruction(&Instruction::GlobalSet(gidx));
                     } else if global.name == "__platform__" {
-                        // Web platform ID = 5
-                        func.instruction(&f64_const(5.0));
+                        func.instruction(&f64_const(WEB_PLATFORM_ID));
                         func.instruction(&Instruction::I64ReinterpretF64);
                         let gidx = self.global_map[&global.id];
                         func.instruction(&Instruction::GlobalSet(gidx));
@@ -1584,8 +1758,7 @@ impl WasmModuleEmitter {
                         .unwrap_or(0);
                     let class_bits = (STRING_TAG << 48) | (class_name_id as u64);
 
-                    // Register instance methods in classMethodTable (including getters/setters),
-                    // and named static methods, which a class value carries as properties.
+                    // Register instance methods, named static methods and named accessors.
                     let methods = self.class_method_map.get(&class.name).into_iter().flatten();
                     // A static block (`__perry_static_init_N`) is not a property of the class.
                     let statics = self
@@ -1594,17 +1767,35 @@ impl WasmModuleEmitter {
                         .into_iter()
                         .flatten()
                         .filter(|(name, _)| !name.starts_with("__perry_static_init_"));
-                    let registrations: Vec<(&str, String, u32)> = methods
-                        .map(|(name, &idx)| ("class_set_method", name.clone(), idx))
-                        .chain(
-                            statics
-                                .map(|(name, &idx)| ("class_set_static_method", name.clone(), idx)),
-                        )
+                    let accessors = self
+                        .class_accessor_map
+                        .get(&class.name)
+                        .into_iter()
+                        .flatten();
+                    // The constructor registers its `__FnInfo` for the class value.
+                    let ctor = self
+                        .class_ctor_map
+                        .get(&class.name)
+                        .map(|&idx| ("class_set_ctor", class.name.clone(), idx, 0.0));
+                    // The fourth argument is a member's `fn_proto_code` or an `accessor_code`,
+                    // the fifth its `length`: a method's and the constructor's make its
+                    // `__FnInfo` (`class_set_method`).
+                    let registrations: Vec<(&str, String, u32, f64)> = methods
+                        .map(|(name, &idx)| ("class_set_method", name, idx))
+                        .chain(statics.map(|(name, &idx)| ("class_set_static_method", name, idx)))
+                        .map(|(bridge, name, idx)| {
+                            (bridge, name.clone(), idx, self.fn_proto_code(idx))
+                        })
+                        .chain(accessors.map(|(name, code, idx)| {
+                            ("class_set_accessor", name.clone(), *idx, *code)
+                        }))
+                        .chain(ctor)
                         .collect();
-                    for (bridge, method_name, func_idx) in registrations {
+                    for (bridge, method_name, func_idx, last) in registrations {
                         let real_name = method_name.as_str();
                         let method_name_id = self.string_map.get(real_name).copied().unwrap_or(0);
                         let method_bits = (STRING_TAG << 48) | (method_name_id as u64);
+                        let length = self.fn_lengths.get(&func_idx).copied().unwrap_or(0);
                         let table_idx = self
                             .func_to_table_idx
                             .get(&func_idx)
@@ -1634,9 +1825,25 @@ impl WasmModuleEmitter {
                             align: 3,
                             memory_index: 0,
                         }));
+                        func.instruction(&Instruction::I32Const(0xFF18));
+                        func.instruction(&Instruction::I64Const(last.to_bits() as i64));
+                        func.instruction(&Instruction::I64Store(wasm_encoder::MemArg {
+                            offset: 0,
+                            align: 3,
+                            memory_index: 0,
+                        }));
+                        func.instruction(&Instruction::I32Const(0xFF20));
+                        func.instruction(
+                            &Instruction::I64Const(f64::from(length).to_bits() as i64),
+                        );
+                        func.instruction(&Instruction::I64Store(wasm_encoder::MemArg {
+                            offset: 0,
+                            align: 3,
+                            memory_index: 0,
+                        }));
                         let csm_id = self.string_map.get(bridge).copied().unwrap_or(0);
                         func.instruction(&f64_const(csm_id as f64));
-                        func.instruction(&f64_const(3.0));
+                        func.instruction(&f64_const(5.0));
                         func.instruction(&Instruction::I32Const(0xFF00));
                         func.instruction(&Instruction::Call(rt.mem_call));
                         func.instruction(&Instruction::Drop);
@@ -1664,13 +1871,28 @@ impl WasmModuleEmitter {
                             align: 3,
                             memory_index: 0,
                         }));
+                        // A user parent's constructor slot, as `Expr::ClassRef` passes it, so
+                        // the child's class value inherits from the parent's; undefined for a
+                        // built-in parent (`extends Error`), which has no class value here.
+                        let parent_slot = if self.user_classes.contains(parent_name) {
+                            self.class_ctor_slot(parent_name).to_bits()
+                        } else {
+                            TAG_UNDEFINED
+                        };
+                        func.instruction(&Instruction::I32Const(0xFF10));
+                        func.instruction(&Instruction::I64Const(parent_slot as i64));
+                        func.instruction(&Instruction::I64Store(wasm_encoder::MemArg {
+                            offset: 0,
+                            align: 3,
+                            memory_index: 0,
+                        }));
                         let csp_id = self
                             .string_map
                             .get("class_set_parent")
                             .copied()
                             .unwrap_or(0);
                         func.instruction(&f64_const(csp_id as f64));
-                        func.instruction(&f64_const(2.0));
+                        func.instruction(&f64_const(3.0));
                         func.instruction(&Instruction::I32Const(0xFF00));
                         func.instruction(&Instruction::Call(rt.mem_call));
                         func.instruction(&Instruction::Drop);
@@ -1724,8 +1946,73 @@ impl WasmModuleEmitter {
             ffi_imports: ffi_import_names,
         }
     }
+
+    /// Records function `idx`'s rest parameter, if `params` has one, at its slot
+    /// after the `leading` receiver and capture parameters.
+    fn record_rest_param(&mut self, idx: u32, leading: usize, params: &[Param]) {
+        if let Some(i) = params.iter().position(|p| p.is_rest) {
+            self.rest_params.insert(idx, leading + i);
+        }
+    }
+
+    /// The arguments a direct call of WASM function `idx` passes: a rest parameter
+    /// receives the source arguments from its slot on as one array.
+    pub(super) fn with_rest_packed<'e>(
+        &self,
+        idx: Option<u32>,
+        args: &'e [Expr],
+    ) -> std::borrow::Cow<'e, [Expr]> {
+        let Some(&slot) = idx.and_then(|idx| self.rest_params.get(&idx)) else {
+            return std::borrow::Cow::Borrowed(args);
+        };
+        let mut packed: Vec<Expr> = args.iter().take(slot).cloned().collect();
+        packed.resize(slot, Expr::Undefined);
+        packed.push(Expr::Array(
+            args.get(slot..).unwrap_or_default().to_vec(),
+            None,
+        ));
+        std::borrow::Cow::Owned(packed)
+    }
+
+    /// `with_rest_packed` for a call of `idx` whose receiver is passed ahead of
+    /// `args`, as `new` and `super(...)` pass a constructor's `this`. The last `caps`
+    /// arguments are the class's captures, whose parameters follow the rest one.
+    pub(super) fn with_rest_packed_after_receiver<'e>(
+        &self,
+        idx: u32,
+        args: &'e [Expr],
+        caps: u32,
+    ) -> std::borrow::Cow<'e, [Expr]> {
+        let Some(&slot) = self.rest_params.get(&idx) else {
+            return std::borrow::Cow::Borrowed(args);
+        };
+        let slot = slot.saturating_sub(1);
+        let (args, captures) = args.split_at(args.len().saturating_sub(caps as usize));
+        let mut packed: Vec<Expr> = args.iter().take(slot).cloned().collect();
+        packed.resize(slot, Expr::Undefined);
+        packed.push(Expr::Array(
+            args.get(slot..).unwrap_or_default().to_vec(),
+            None,
+        ));
+        packed.extend_from_slice(captures);
+        std::borrow::Cow::Owned(packed)
+    }
 }
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+/// A function's `length`: its parameters before the first one with a default or the rest,
+/// less the capture parameters a class constructor takes after its own.
+fn fn_length(params: &[perry_hir::ir::Param]) -> u32 {
+    params
+        .iter()
+        .take_while(|p| {
+            p.default.is_none()
+                && !p.is_rest
+                && p.arguments_object.is_none()
+                && !perry_hir::cap_fields::is_cap_field_name(&p.name)
+        })
+        .count() as u32
+}
