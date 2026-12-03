@@ -148,6 +148,13 @@ fn canonical_parts(out: Vec<StringPart>) -> Vec<StringPart> {
         .collect()
 }
 
+/// The Number-to-String names that are no digit string (ECMA-262
+/// 6.1.6.1.20 Number::toString steps 1-4): keys a program writes via
+/// `obj[NaN]`, `obj[1 / 0]`, `obj[-1 / 0]`. Interned before the solve
+/// (`solve_fixpoint`), so a key that names one is a spelled name, as the
+/// keys a program writes are (`Model::spelled_atoms`).
+pub(crate) const NUMBER_KEY_NAMES: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
+
 impl Model {
     /// The interned set of `atoms` (sorted, distinct; `STRS_TOP` past
     /// `STRS_K`).
@@ -189,16 +196,50 @@ impl Model {
         }
     }
 
+    /// A string produced by a modeled string operation can name any property
+    /// when its transfer loses precision. Scalar operations can still
+    /// refine that result, e.g. by concatenating a known suffix.
+    pub(crate) fn generated_strs(&self, set: StrSet) -> StrSet {
+        if set == STRS_TOP {
+            STRS_ALL
+        } else {
+            self.run_born(set)
+        }
+    }
+
+    /// Does a represented string entry admit this name? An unknown birth
+    /// has no entries. A prefix-and-free entry requires both boundaries
+    /// and applies its exclusion mask only to the intervening characters.
+    pub(crate) fn strs_can_spell(&self, set: StrSet, name: &str) -> bool {
+        set == STRS_ALL || self.str_atoms(set).iter().any(|&a| {
+            if !self.atom_is_mark(a) {
+                return self.atoms[a as usize] == name;
+            }
+            if let Some((p, e, s)) = self.atom_pfx_excl(a) {
+                return name.strip_prefix(p).and_then(|n| n.strip_suffix(s))
+                    .is_some_and(|mid| ascii_mask(mid) & e == 0);
+            }
+            if let Some((e, s)) = self.atom_excl(a) {
+                return name.strip_suffix(s).is_some_and(|head| ascii_mask(head) & e == 0);
+            }
+            if let Some(p) = self.atom_prefix(a) {
+                return name.starts_with(p);
+            }
+            if let Some(s) = self.atom_suffix(a) {
+                return name.ends_with(s);
+            }
+            self.atom_infix(a).is_none_or(|c| name.contains(c))
+        })
+    }
+
     /// The join (union) of two sets.
     // See `str_set`: the `STRS_K` comparison is always false while the cap is off.
     #[allow(clippy::absurd_extreme_comparisons)]
     /// The result carries `STRS_RUN` when either side does.
     ///
-    /// P-PROTOKEY: an unknown String (`STRS_TOP`) is narrower than the
-    /// any-String entry of a reflective key (`reflective_key_strs`): both
-    /// may be every String, but by the premise only the reflective one
-    /// names a class constructor's `prototype` (`class_any_read`). So the
-    /// join of the two is the set holding that entry.
+    /// P-PROTOKEY excludes a class's own prototype for an unknown birth.
+    /// Joining one with a represented string that admits "prototype"
+    /// therefore requires the unrestricted string entry.
     pub(crate) fn strs_join(&mut self, a: StrSet, b: StrSet) -> StrSet {
         if a == b || b == STRS_NONE {
             return a;
@@ -206,11 +247,14 @@ impl Model {
         if a == STRS_NONE {
             return b;
         }
-        if a == STRS_TOP || b == STRS_TOP {
-            let other = if a == STRS_TOP { b } else { a };
-            return match self.strs_reflective(other) {
-                true => other,
-                false => STRS_TOP,
+        if strs_unrestricted(a) || strs_unrestricted(b) {
+            let other = if strs_unrestricted(a) { b } else { a };
+            return if self.strs_reflective(other) {
+                other
+            } else if a == STRS_ALL || b == STRS_ALL || self.strs_can_spell(other, "prototype") {
+                STRS_ALL
+            } else {
+                STRS_TOP
             };
         }
         let run = (a | b) & STRS_RUN;
@@ -249,9 +293,12 @@ impl Model {
             v.push(next);
             if v.len() > STRS_K {
                 // Past the bound: any String, a reflective key's entry kept.
-                return match self.strs_reflective(a) || self.strs_reflective(b) {
-                    true => self.reflective_key_strs(),
-                    false => STRS_TOP,
+                return if self.strs_reflective(a) || self.strs_reflective(b) {
+                    self.reflective_key_strs()
+                } else if self.strs_can_spell(a, "prototype") || self.strs_can_spell(b, "prototype") {
+                    STRS_ALL
+                } else {
+                    STRS_TOP
                 };
             }
         }
@@ -376,6 +423,75 @@ impl Model {
         let a = self.prefix_atom("");
         let set = self.str_set(&[a]);
         self.run_born(set)
+    }
+
+    /// Rule STR-KEYS: the own String keys of a String value (ECMA-262
+    /// 10.4.3.3 [[OwnPropertyKeys]] of a String exotic object: its integer
+    /// indices below its length, then `length`, which is not enumerable,
+    /// 10.4.3.1 / 10.4.3.5 StringGetOwnProperty): each index is ToString
+    /// of an integer, spelled of ASCII digits only (6.1.6.1.20). So the
+    /// keys are the exclusion entry "a String holding no ASCII character
+    /// but a digit" (`EXCL_MARK`), a superset of the index names that
+    /// holds no member name of an intrinsic prototype (each has a letter);
+    /// with `length` the own names (20.1.2.10). Born at run time
+    /// (`run_born`).
+    pub(crate) fn string_own_key_strs(&mut self, length: bool) -> StrSet {
+        let e = !ascii_mask("0123456789");
+        let mut v = vec![self.excl_atom(e, "").expect("a non-empty exclusion")];
+        if length {
+            v.push(self.atom("length"));
+        }
+        v.sort_unstable();
+        let set = self.str_set(&v);
+        self.run_born(set)
+    }
+
+    /// Rules EK-ARRAY, EK-ENTRY: the names a Number key spells (7.1.19 ToPropertyKey
+    /// of a Number or BigInt is its ToString, 6.1.6.1.20 / 6.1.6.2.21):
+    /// ASCII digits with `.`, `e`, `+`, `-`, or `NaN`, `Infinity`,
+    /// `-Infinity`. As entries: the exclusion entry "no ASCII character but
+    /// those" and the three names, a superset that holds no member name of
+    /// an intrinsic prototype.
+    pub(crate) fn number_key_atoms(&mut self) -> Vec<Atom> {
+        let e = !ascii_mask("0123456789.e+-");
+        let mut v = vec![self.excl_atom(e, "").expect("a non-empty exclusion")];
+        for name in NUMBER_KEY_NAMES {
+            v.push(self.atom(name));
+        }
+        v
+    }
+
+    /// Rule EK-ENTRY: the String entries that spell exactly the keys the
+    /// computed-key shape `s` admits (`model/key_shape.rs`): an exact name
+    /// itself, glob `p*` its prefix entry, `*s` its suffix entry, `*c*` its
+    /// infix entry, a free form `X + s` its exclusion entry, the numeric
+    /// form the Number-key names (`number_key_atoms`). `None` when a part
+    /// has no entry form (an except form, another glob): any String.
+    pub(crate) fn shape_entry_atoms(&mut self, s: KeyShapeId) -> Option<Vec<Atom>> {
+        let shape = self.key_shapes[s as usize].clone();
+        if !shape.except.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        if shape.numeric {
+            out.extend(self.number_key_atoms());
+        }
+        for g in &shape.globs {
+            let a = match g.as_slice() {
+                [x] => self.atom(x),
+                [p, x] if x.is_empty() && !p.is_empty() => self.prefix_atom(p),
+                [x, sfx] if x.is_empty() && !sfx.is_empty() => self.suffix_atom(sfx),
+                [x, c, y] if x.is_empty() && y.is_empty() && c.chars().count() == 1 => {
+                    self.infix_atom(c.chars().next().expect("one char"))
+                }
+                _ => return None,
+            };
+            out.push(a);
+        }
+        for (e, sfx) in &shape.free {
+            out.push(self.excl_atom(*e, sfx)?);
+        }
+        Some(out)
     }
 
     /// May the key node `n` hold a reflective own key
@@ -625,7 +741,7 @@ impl Model {
     }
 
     pub(crate) fn strs_any(&self, s: StrSet) -> bool {
-        s == STRS_TOP || self.str_atoms(s).iter().any(|&a| self.atom_is_mark(a))
+        strs_unrestricted(s) || self.str_atoms(s).iter().any(|&a| self.atom_is_mark(a))
     }
 
     /// The key shape of one entry: its exact name, or the glob `p*` of a
@@ -920,12 +1036,7 @@ impl Model {
                 }
             }
         }
-        for k in [
-            crate::model::WK_TO_PRIMITIVE,
-            "toString",
-            "valueOf",
-            crate::model::WK_TO_STRING_TAG,
-        ] {
+        for k in OBJECT_TAG_KEYS {
             let a = self.atom(k);
             if crate::builtins::native_written(self, op, a) {
                 return None;
@@ -941,12 +1052,7 @@ impl Model {
             return;
         }
         let recv = self.node_l("objtag-recv");
-        for (i, k) in [
-            crate::model::WK_TO_PRIMITIVE,
-            "toString",
-            "valueOf",
-            crate::model::WK_TO_STRING_TAG,
-        ]
+        for (i, k) in OBJECT_TAG_KEYS
         .into_iter()
         .enumerate()
         {
@@ -975,7 +1081,7 @@ impl Model {
             return;
         }
         for d in self.objtag_watch.remove(&t).unwrap_or_default() {
-            self.add_s(d, &[], prim::STR, STRS_TOP);
+            self.add_s(d, &[], prim::STR, STRS_ALL);
         }
     }
 
@@ -1638,7 +1744,7 @@ impl Model {
             }
             _ => STRS_TOP,
         };
-        let set = self.run_born(set);
+        let set = self.generated_strs(set);
         self.add_s(dst, &[], prim::STR, set);
     }
 

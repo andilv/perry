@@ -91,9 +91,21 @@ pub(crate) fn realm_own_props_unenumerable(ns: BuiltinNs) -> bool {
         | BuiltinNs::Stdout
         | BuiltinNs::Stderr
         | BuiltinNs::Stdin
+        | BuiltinNs::ReadlineStdinHandle
         | BuiltinNs::Module(_)
         | BuiltinNs::Other => false,
     }
+}
+
+/// Does the realm declare every own property of the host object `ns`
+/// (`members::realm_declared_own`)? `console` is one native namespace
+/// object (native_module.rs `js_create_native_module_namespace`) whose
+/// declaration lists each own key with its attributes and value: its own
+/// properties are those and what the program stored on it, so a copy of
+/// them or a property descriptor reads the declared values
+/// (`declared_own_values`) and the program's fields, nothing unknown.
+pub(crate) fn realm_declares_own_props(ns: BuiltinNs) -> bool {
+    members::realm_declared_own(ns).is_some()
 }
 
 /// Does the realm give the builtin function value `identity` no enumerable
