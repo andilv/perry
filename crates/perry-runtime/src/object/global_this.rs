@@ -32,6 +32,8 @@ pub(crate) fn install_dyn_eval() {
     fetch_globals::install_global_eval();
 }
 mod async_generator_state;
+#[cfg(feature = "native-host-jobs")]
+pub(crate) use async_generator_state::native_promise_internal_shape as async_generator_internal_shape;
 mod generator;
 mod generator_state;
 mod install_static;
@@ -61,6 +63,12 @@ pub(crate) mod host_function_source;
 #[cfg(feature = "native-host-objects")]
 pub(crate) mod host_language_intrinsics;
 #[cfg(feature = "native-host-objects")]
+pub(crate) mod host_atomics_intrinsics;
+#[cfg(feature = "native-host-objects")]
+pub(crate) mod host_iterator_intrinsics;
+#[cfg(feature = "native-host-objects")]
+pub(crate) mod host_finalization_registry;
+#[cfg(feature = "native-host-objects")]
 pub(crate) mod host_promise_intrinsics;
 #[cfg(feature = "native-host-objects")]
 pub(crate) mod host_reflect_intrinsics;
@@ -69,6 +77,10 @@ pub(crate) mod host_regexp_intrinsics;
 #[cfg(feature = "native-host-objects")]
 pub(crate) mod host_string_intrinsics;
 pub(super) mod phase_rows;
+#[cfg(feature = "native-host-objects")]
+pub(crate) mod host_function_kind_intrinsics;
+#[cfg(all(feature = "native-host-objects", feature = "intl-namespace"))]
+pub(crate) mod host_intl_intrinsics;
 mod populate;
 pub(crate) use populate::learn_prototype_lanes;
 mod proto_methods;
@@ -151,7 +163,7 @@ pub(crate) use fetch_globals::{
     realm_is_complete,
 };
 pub use fetch_globals::{
-    js_fetch_or_value_super, js_get_global_core, js_get_global_this,
+    js_fetch_or_value_super, js_get_global_binding_object, js_get_global_core, js_get_global_this,
     js_global_or_console_property_by_name, js_module_top_this, js_realm_complete,
     js_realm_family_phase, js_request_subclass_init, js_response_subclass_init,
     perry_realm_complete, perry_realm_core_entry, perry_realm_family_phase,
@@ -181,9 +193,10 @@ pub(crate) use install_static::{
     builtin_species_getter_thunk, install_atomics_namespace_members,
     install_builtin_constructor_statics, install_builtin_species_accessor,
     install_constructor_static, install_noop_proto_methods, install_proto_method,
-    install_proto_method_alias, install_proto_method_rest, install_proto_method_rest_with_length,
-    subtle_crypto_decapsulate_bits_thunk, subtle_crypto_decapsulate_key_thunk,
-    subtle_crypto_encapsulate_bits_thunk, subtle_crypto_encapsulate_key_thunk, ConstructorStatics,
+    install_proto_method_alias, install_proto_method_rest, install_proto_method_rest_with_captures,
+    install_proto_method_rest_with_length, subtle_crypto_decapsulate_bits_thunk,
+    subtle_crypto_decapsulate_key_thunk, subtle_crypto_encapsulate_bits_thunk,
+    subtle_crypto_encapsulate_key_thunk, ConstructorStatics,
 };
 #[cfg(feature = "temporal")]
 pub(crate) use math_temporal::install_temporal_namespace;
@@ -241,3 +254,4 @@ pub(crate) fn global_name_key(name: impl AsRef<[u8]>) -> *mut crate::StringHeade
 }
 #[cfg(feature = "native-host-objects")]
 pub(crate) use array_error::native_function_proto_intrinsic;
+

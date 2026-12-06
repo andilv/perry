@@ -161,3 +161,108 @@ fn red_skinroot4_nested_var_redeclaration_reaches_the_read() {
         "the nested `var b = new M()` reaches b.go(): {v:?}"
     );
 }
+
+/// REACTSSR5 (rule IF-COMMA): `if ((x = v, test)) S else T` evaluates the
+/// write before either branch (ECMA-262 14.6.2, 13.16.1), so both branches
+/// read `v` until the next write of `x`, as after a statement `x = v;`.
+/// react-dom-server's minified `renderElement` reuses `newProps`: the
+/// Suspense arm stores a caught error in it, the host-element arm does
+/// `if (((newProps = task.blockedSegment), null === newProps)) … else {
+/// … try { … } finally { task.blockedSegment = newProps; } }`, which read
+/// the join of every write (the error among them).
+#[test]
+fn red_reactssr5_comma_test_write_is_what_both_branches_read() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any = new N(); if (json.a) {{ b.go(); }} else if (((b = new M()), json.c)) {{ b.go(); }} else {{ try {{ json.d(); }} finally {{ b.go(); }} }} }}\nh();\n"
+    ));
+    assert!(mono(&v[1]), "the then branch reads the M: {v:?}");
+    assert!(mono(&v[2]), "the else branch's finally reads the M: {v:?}");
+}
+
+/// Control: a write in the branch before the read reaches it.
+#[test]
+fn reactssr5_control_branch_write_after_the_comma_test_reaches_the_read() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any; if (((b = new M()), json.c)) {{ if (json.e) b = new N(); b.go(); }} }}\nh();\n"
+    ));
+    assert!(!mono(&v[0]), "the N written in the branch reaches b.go(): {v:?}");
+}
+
+/// Control: after the `if`, a read sees every write (the comma test's and
+/// the branch's).
+#[test]
+fn reactssr5_control_read_after_the_if_keeps_both() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any; if (((b = new M()), json.c)) {{ b = new N(); }} b.go(); }}\nh();\n"
+    ));
+    assert!(!mono(&v[0]), "both writes reach the read after the if: {v:?}");
+}
+
+/// Control: a write that is not a leading element of the test (inside a
+/// `&&`, it may not run) gives the branches no version.
+#[test]
+fn reactssr5_control_conditional_write_in_the_test_is_no_version() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any = new N(); if (((json.z && (b = new M())), json.c)) {{ b.go(); }} }}\nh();\n"
+    ));
+    assert!(!mono(&v[0]), "the write may not run: {v:?}");
+}
+
+/// REACTSSR6 (rule IF-ASSIGN): `if ((x = v)) S else T` stores `v` in `x`
+/// and tests `v` before either branch (ECMA-262 14.6.2, 13.15.2), so both
+/// branches read `v` until the next write of `x`, as after a statement
+/// `x = v;` (the test then drops the falsy null). react-dom-server's minified `renderElement` reuses `newProps`:
+/// its SuspenseList arm does `if ((newProps = getIteratorFn(type))) if
+/// ((newProps = newProps.call(type))) …`, which called the join of every
+/// write of `newProps` (builtin functions among them).
+#[test]
+fn red_reactssr6_assignment_test_write_is_what_both_branches_read() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any = new N(); if (json.a) {{ b.go(); }} else if ((b = json.q ? new M() : null)) {{ b.go(); }} }}\nh();\n"
+    ));
+    assert!(mono(&v[1]), "the then branch reads the M: {v:?}");
+}
+
+/// The last element of a comma test that is an assignment (IF-COMMA and
+/// IF-ASSIGN together).
+#[test]
+fn red_reactssr6_comma_test_ending_in_an_assignment() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any = new N(); if (json.a) {{ b.go(); }} else if ((json.c, (b = new M()))) {{ b.go(); }} }}\nh();\n"
+    ));
+    assert!(mono(&v[1]), "the then branch reads the M: {v:?}");
+}
+
+/// Control: a write in the branch before the read reaches it.
+#[test]
+fn reactssr6_control_branch_write_after_the_assignment_test_reaches_the_read() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any; if ((b = new M())) {{ if (json.e) b = new N(); b.go(); }} }}\nh();\n"
+    ));
+    assert!(
+        !mono(&v[0]),
+        "the N written in the branch reaches b.go(): {v:?}"
+    );
+}
+
+/// Control: after the `if`, a read sees every write (the test's and the
+/// branch's).
+#[test]
+fn reactssr6_control_read_after_the_if_keeps_both() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any; if ((b = new M())) {{ b = new N(); }} b.go(); }}\nh();\n"
+    ));
+    assert!(
+        !mono(&v[0]),
+        "both writes reach the read after the if: {v:?}"
+    );
+}
+
+/// Control: a write inside `&&` in the test may not run: no version.
+#[test]
+fn reactssr6_control_conditional_assignment_in_the_test_is_no_version() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any = new N(); if (json.z && (b = new M())) {{ b.go(); }} }}\nh();\n"
+    ));
+    assert!(!mono(&v[0]), "the write may not run: {v:?}");
+}

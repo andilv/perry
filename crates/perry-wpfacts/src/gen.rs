@@ -7,6 +7,7 @@ use crate::model::*;
 use crate::pts::FxHashMap;
 use perry_hir::{Class, Export, Function, Global, Import, ImportSpecifier, Module, Stmt};
 
+mod bool_value;
 mod compare;
 mod define_keys;
 mod export;
@@ -345,6 +346,10 @@ pub struct Gen<'a> {
     /// Rule DA collectors of the `if`/`switch` statements being walked
     /// (module, local, function body, node): `narrow::Gen::def_assign_begin`.
     pub(crate) def_collect: Vec<(u32, u32, FnIdx, NodeId)>,
+    /// The one argument of the `new Array(x)` being walked is never a
+    /// Number (`Gen::expr_construct`, `never_number`): taken by
+    /// `new_builtin`.
+    pub(crate) new_array_elem: bool,
     /// In-bounds index stores (`gen/in_bounds.rs`).
     pub(crate) in_bounds: in_bounds::InBounds,
     /// The function body being walked and its locals a guard may narrow
@@ -491,6 +496,9 @@ pub struct Gen<'a> {
     /// rule, a copy, a store, a call argument); any other is a
     /// sign-observing use (`gen/zero_sign.rs`). Taken by `expr`.
     pub zs_ok: bool,
+    /// BOOLVAL (`gen/bool_value.rs`): the operand node of the `typeof`
+    /// `expr` walked last; a compare of it with "undefined" takes it.
+    pub(crate) typeof_operand: Option<NodeId>,
     /// The compound `o.k op= v` read being walked (13.15.3 step 2): the
     /// PropertySet's value's `PropertyGet` of the same key at the store's
     /// offset. It is the compound's `UpdateGet` site, not a read site.
@@ -580,8 +588,9 @@ pub struct Gen<'a> {
     pub(crate) sf_pair_generic: FxHashMap<(u32, u32), NodeId>,
     /// The generic arm's result of the last namespace pair walked.
     pub(crate) last_ns_generic: Option<NodeId>,
-    /// The for-in bodies being walked: (module, loop variable, key parameter).
-    pub(crate) for_in_key: Vec<(u32, u32, NodeId)>,
+    /// Outlined key loops: module, loop variable, key parameter and, for
+    /// for-in, the local holding the object evaluated at the loop head.
+    pub(crate) for_in_key: Vec<(u32, u32, NodeId, Option<u32>)>,
     /// ENUM1: the for-in loops being walked, outlined or not, whose key and
     /// iterated binding are never written: (module, loop variable, the
     /// local `__forin_obj` copies) (`Gen::enum_read`).
@@ -699,7 +708,7 @@ impl<'a> Gen<'a> {
     }
 
     pub fn new(modules: Vec<(&'a str, &'a Module)>, relations: bool, explain: bool) -> Self {
-        Self::new_observed(modules, relations, explain, false)
+        Self::new_observed(modules, relations, explain, false, false)
     }
 
     pub(crate) fn new_observed(
@@ -707,8 +716,11 @@ impl<'a> Gen<'a> {
         relations: bool,
         explain: bool,
         birth_census: bool,
+        finite_fallback: bool,
     ) -> Self {
         let mut m = Model::default();
+        m.finite_fallback = finite_fallback;
+        m.widened = finite_fallback;
         m.cur_fn = NO_FN;
         m.explain = explain;
         if crate::hold_ledger::on() {
@@ -786,6 +798,7 @@ impl<'a> Gen<'a> {
         crate::builtins::host_report_readers(&mut m, host);
         m.host_report = host;
         m.process_event = m.node_l("PROCEVENT");
+        m.host_promises = m.node_l("HOSTPROMISES");
         let acc = m.node_l("ESCACCESSORS");
         let r = m.reason("accessor function of a value unknown code holds");
         m.sink_node(acc, r);
@@ -883,6 +896,7 @@ impl<'a> Gen<'a> {
             code_unit_arg: false,
             narrow: Vec::new(),
             def_collect: Vec::new(),
+            new_array_elem: false,
             in_bounds: Default::default(),
             narrow_scope: None,
             narrow_consts: Default::default(),
@@ -939,6 +953,7 @@ impl<'a> Gen<'a> {
             name_folds: true,
             leaving_writes: true,
             zs_ok: false,
+            typeof_operand: None,
             compound_get: None,
             leaving_write_sabotage: false,
             jumps: 0,
@@ -1087,22 +1102,15 @@ impl<'a> Gen<'a> {
                     .resolved_path
                     .as_ref()
                     .and_then(|p| self.path_index.get(p).copied());
-                // A module outside the program that is no builtin is unseen
-                // code run at load: it may write any key of the global
-                // object (rule G reads an unresolved global as `native_written`
-                // then). It holds the global object as unknown code does, so
-                // every built-in is in its reach by name and a store into ⊤
-                // may write one (`global_in_top`, as for the global object
-                // given to unknown code). In per-unit mode a missing target
-                // is another unit.
-                // A module the realm declares (`builtin_module_tok`: its
-                // namespace object) is no unseen code either.
-                // An unresolved import (UNRES-IMPORT) is no module at all: no
-                // file backs it, nothing loads one at run time, so it runs no
-                // code and writes no global; its binding is the value the
-                // compiled program binds (`unresolved_import_value`).
+                // A resolved script outside the whole program can write the
+                // global object at load (rule G). A native binding loads no
+                // script. Calling it can hand values to foreign code. A
+                // compiled sibling unit publishes its own writes.
                 if target.is_none()
                     && !self.m.unit_mode
+                    && !imp.runtime_erased
+                    && !imp.is_native
+                    && imp.module_kind != perry_hir::ModuleKind::NativeRust
                     && !self.unresolved_import(imp)
                     && !crate::builtins::is_builtin_module(&imp.source)
                     && crate::builtins::builtin_module_tok(&mut self.m, &imp.source).is_none()
@@ -2094,17 +2102,57 @@ impl<'a> Gen<'a> {
                     );
                     self.seed_cell(&key, pv);
                 }
+                // The class is defined only where its definition runs, and
+                // that definition evaluates the heritage there
+                // (`RegisterClassParentDynamic`, a class expression's
+                // evaluated parent): a definition in a body not walked yet
+                // (an inactive CommonJS factory, DECISIONS 225) feeds the
+                // parent value when its body activates, and one that never
+                // runs defines no class. Nothing is unknown here.
+                None if self.parent_evaluated_in_body(mi, tm) => {}
                 None => {
                     let r = self
                         .m
                         .reason("E11 class with a dynamic/unresolved `extends`");
-                    self.m.add_top(pv, |_| "unresolved `extends`".into());
+                    let what = format!(
+                        "{}:{}",
+                        self.mods[mi as usize].path_short(),
+                        cname.as_deref().unwrap_or("<anonymous class>")
+                    );
+                    self.m.add_top(pv, move |_| {
+                        format!("unresolved `extends` of {what} (heritage {name:?})")
+                    });
                     let inst = self.m.tok(TokKind::Obj(tm, NO_CTX));
                     self.m.escape(inst, r);
                     self.m.mark_hard(inst, Hard::E11ReflectConstruct, r);
                 }
             }
         }
+    }
+
+    /// Does module `mi` evaluate the heritage of class `tm` at its
+    /// definition (`RegisterClassParentDynamic`, or a class expression with
+    /// an evaluated parent) in some body, so that the walk of that body
+    /// feeds the parent value (`feed_parent`)?
+    fn parent_evaluated_in_body(&mut self, mi: u32, tm: TmplId) -> bool {
+        let mut names: Vec<String> = Vec::new();
+        let module = self.modules[mi as usize].1;
+        perry_hir::tdz_check::for_each_module_expr(module, &mut |e| match e {
+            perry_hir::Expr::RegisterClassParentDynamic { class_name, .. } => {
+                names.push(class_name.clone())
+            }
+            perry_hir::Expr::ClassExprFresh {
+                template,
+                evaluated_parent: Some(_),
+                ..
+            } => names.push(template.clone()),
+            _ => {}
+        });
+        names.sort_unstable();
+        names.dedup();
+        names
+            .into_iter()
+            .any(|n| self.resolve_class_name(mi, &n) == Some(tm))
     }
 
     /// The key accessor `name` of class `c` is held under: a private one

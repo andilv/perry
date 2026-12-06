@@ -31,7 +31,8 @@ pub extern "C" fn js_get_global_this_builtin_value(name_ptr: *const u8, name_len
     // an ordinary data read instead of rematerializing a weak intern after
     // every collection. This shared lookup consults the live shape; stores,
     // deletions, accessors and prototype changes keep their ordinary semantics.
-    builtin_value_in(js_get_global_this(), name)
+    // Identifier resolution: the global environment's binding object.
+    builtin_value_in(crate::object::js_get_global_binding_object(), name)
 }
 
 /// [`js_get_global_this_builtin_value`] for a caller that names a declared
@@ -358,7 +359,7 @@ unsafe fn link_of_record(
         let word = s::object_prototype_word(obj);
         return (word != 0).then_some(f64::from_bits(word));
     }
-    let proto = crate::array::object_prototype_addr_if_resolved();
+    let proto = crate::object::prototype_chain::realm_default_prototype_addr(obj as usize);
     (proto != 0 && proto != obj as usize)
         .then(|| f64::from_bits(crate::value::js_nanbox_pointer(proto as i64).to_bits()))
 }
@@ -1163,3 +1164,9 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
 
 #[cfg(test)]
 mod shape_link_tests;
+
+#[cfg(test)]
+mod creation_realm_tests;
+
+#[cfg(test)]
+mod host_proto_accessor_tests;

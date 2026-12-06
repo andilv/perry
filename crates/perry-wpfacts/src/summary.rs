@@ -71,6 +71,12 @@ pub const MK_FN_APPLY: u8 = 9;
 pub const MK_WRITTEN_PRIM: u8 = 10;
 /// `super(...)` into a realm constructor (`Cons::SuperCtorParent`).
 pub const MK_SUPER_BUILTIN: u8 = 11;
+/// `new` of a constructible native function: its body's run (rule NEWNATIVE).
+pub const MK_NATIVE_NEW: u8 = 12;
+/// A call of `Reflect.apply` / `Reflect.construct` as a value
+/// (`builtins::reflect_statics`).
+pub const MK_REFLECT_APPLY: u8 = 13;
+pub const MK_REFLECT_CONSTRUCT: u8 = 14;
 /// A closure context key for a closure whose captured cells are its
 /// creator's context's (`CAP_OUTER`): the creator's context id with this
 /// bit. Lexical contexts never set it (kinds stop at 7 << 28).
@@ -293,6 +299,9 @@ pub struct SumState {
     pub inst_key: FxHashMap<(u8, u32, Tok, u32), u32>,
     /// Calls that exist when summaries are built: the program's calls.
     pub n_prog: usize,
+    /// Templates already allocated when summaries begin. A constructor's
+    /// receiver from one of these templates at a text birth is a finite key.
+    pub n_prog_tmpls: usize,
     /// Atoms that exist when summaries are built: the program's strings
     /// and keys (`Model::text_key`: a value the program text names).
     pub n_prog_atoms: usize,
@@ -542,6 +551,7 @@ impl Model {
                 | Cons::Fulfil { dst }
                 | Cons::Falsy { dst }
                 | Cons::NotBuffer { dst, .. }
+                | Cons::CallableValues { dst }
                 | Cons::StackOverride { dst }
                 | Cons::NotObjectProto { dst }
                 | Cons::NotError { dst, .. }
@@ -554,6 +564,7 @@ impl Model {
  | Cons::SpreadForeign { dst, .. }
                 | Cons::TypeIs { dst, .. }
                 | Cons::Objects { dst }
+                | Cons::Brand { dst, .. }
                 | Cons::NotUndefined { dst }
                 // The gate of an own-only read runs where the read does.
                 | Cons::OwnGate { dst, .. } => Some(dst),
@@ -845,6 +856,7 @@ impl Model {
     pub fn summarize_and_replay(&mut self) {
         let t0 = std::time::Instant::now();
         self.sum.n_prog = self.calls.len();
+        self.sum.n_prog_tmpls = self.tmpls.len();
         self.sum.n_prog_atoms = self.atoms.len();
         build_summaries(self);
         for n in 0..self.nodes.len() {

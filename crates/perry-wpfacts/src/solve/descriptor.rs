@@ -53,7 +53,8 @@ impl Model {
     /// flow through the field graph. Accessor invocation is an ordinary Get.
     pub(super) fn descriptor_data(&mut self, t: Tok, key: Key, dst: NodeId) {
         self.rest_used(t);
-        if t == TOP || (!self.own_props_modelled(t)
+        let declared_proto = self.with_b(|m| builtins::prototype_descriptor_data(m, t, key, dst));
+        if t == TOP || (!self.own_props_modelled(t) && !declared_proto
             && (self.unit_mode || crate::host::current().is_some() || !builtins::global_object(self, t))) {
             self.add_top(dst, |_| "own values of an unmodeled object".into());
             self.add_prim(dst, prim::ALL);
@@ -96,6 +97,8 @@ impl Model {
             let f = self.field_r(t, li);
             self.edge(f, dst);
         }
-        self.with_b(|m| builtins::descriptor_birth_values(m, t, key, dst));
+        if !declared_proto {
+            self.with_b(|m| builtins::descriptor_birth_values(m, t, key, dst));
+        }
     }
 }

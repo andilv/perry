@@ -56,10 +56,10 @@ mod link_cache;
 mod linux_dylib_libs;
 mod linux_ui_libs;
 mod macos_libs;
+mod mobile_system_libs;
 mod native_features;
 mod pkg_config;
 mod platform_cmd;
-mod runtime_layouts;
 mod staticlib;
 #[cfg(feature = "target-wasi")]
 pub(super) mod wasi;
@@ -75,6 +75,7 @@ pub(super) use link_cache::{write_link_cache_manifest, LinkCacheStatus};
 pub(super) use linux_dylib_libs::push_unix_dylib_output;
 pub use platform_cmd::select_linker_command;
 pub(super) use staticlib::staticlib_link_args;
+pub(super) use wrapper_hooks::absent_hook_object;
 #[cfg(test)]
 pub(super) use windows_link::WINDOWS_APP_MANIFEST; // consumed only by windows_link_tests
 #[cfg(test)]
@@ -553,6 +554,27 @@ pub(super) fn extra_link_args() -> Vec<String> {
 /// so no link path silently drops it.
 pub(super) fn link_pad_args() -> Vec<String> {
     split_link_env("PERRY_LINK_PAD")
+}
+
+/// Whether `PERRY_EXTRA_LINK_ARGS` turns the executable link into a shared library
+/// (`-dynamiclib` on Apple, `-shared` on ELF): the image is then a library a host
+/// loads (the agent framework), not an app, so no app bundle is built around it.
+pub(super) fn extra_link_args_link_a_library() -> bool {
+    links_a_library(&extra_link_args())
+}
+
+fn links_a_library(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "-dynamiclib" || arg == "-shared")
+}
+
+#[cfg(test)]
+#[test]
+fn a_dynamiclib_or_shared_link_arg_links_a_library() {
+    let args = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    assert!(links_a_library(&args("-dynamiclib -Wl,-install_name,@rpath/A.framework/A")));
+    assert!(links_a_library(&args("-shared")));
+    assert!(!links_a_library(&args("-Wl,-why_live,_js_fs_open -Wl,-shared_region")));
+    assert!(!links_a_library(&[]));
 }
 
 fn split_link_env(name: &str) -> Vec<String> {

@@ -557,61 +557,61 @@ fn make_locale_instance(proto_bits: u64, p: &ParsedLocale) -> f64 {
     install_bound_instance_function(
         obj,
         "toString",
-        crate::fn_info!(locale_bound_to_string, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_to_string, 0; with_declared(0)),
         0,
     );
     install_bound_instance_function(
         obj,
         "maximize",
-        crate::fn_info!(locale_bound_maximize, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_maximize, 0; with_declared(0)),
         0,
     );
     install_bound_instance_function(
         obj,
         "minimize",
-        crate::fn_info!(locale_bound_minimize, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_minimize, 0; with_declared(0)),
         0,
     );
     install_bound_instance_function(
         obj,
         "getCalendars",
-        crate::fn_info!(locale_bound_get_calendars, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_get_calendars, 0; with_declared(0)),
         0,
     );
     install_bound_instance_function(
         obj,
         "getCollations",
-        crate::fn_info!(locale_bound_get_collations, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_get_collations, 0; with_declared(0)),
         0,
     );
     install_bound_instance_function(
         obj,
         "getHourCycles",
-        crate::fn_info!(locale_bound_get_hour_cycles, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_get_hour_cycles, 0; with_declared(0)),
         0,
     );
     install_bound_instance_function(
         obj,
         "getNumberingSystems",
-        crate::fn_info!(locale_bound_get_numbering_systems, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_get_numbering_systems, 0; with_declared(0)),
         0,
     );
     install_bound_instance_function(
         obj,
         "getTimeZones",
-        crate::fn_info!(locale_bound_get_time_zones, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_get_time_zones, 0; with_declared(0)),
         0,
     );
     install_bound_instance_function(
         obj,
         "getTextInfo",
-        crate::fn_info!(locale_bound_get_text_info, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_get_text_info, 0; with_declared(0)),
         0,
     );
     install_bound_instance_function(
         obj,
         "getWeekInfo",
-        crate::fn_info!(locale_bound_get_week_info, 0; with_declared(0)),
+        crate::fn_info!(export crate::intl::locale::locale_bound_get_week_info, 0; with_declared(0)),
         0,
     );
 
@@ -706,7 +706,11 @@ pub(super) extern "C" fn locale_constructor_thunk(
     _this: crate::closure::JsThis,
     rest: f64,
 ) -> f64 {
-    super::require_new_target("Locale");
+    let new_target = super::own_new_target(closure);
+    super::require_new_target("Locale", new_target);
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let closure_handle = scope.root_raw_const_ptr(closure);
+    let new_target = scope.root_nanbox_f64(new_target);
     let tag_value = super::rest_arg(rest, 0);
     let options_value = super::rest_arg(rest, 1);
     let tag_js = JSValue::from_bits(tag_value.to_bits());
@@ -756,7 +760,9 @@ pub(super) extern "C" fn locale_constructor_thunk(
         canonicalize_aliases(&mut parsed);
     }
 
-    let proto = super::constructor_target_prototype(closure);
+    let proto = closure_handle.with_const_ptr(|closure| {
+        super::constructor_target_prototype(closure, new_target.get_nanbox_f64())
+    });
     make_locale_instance(proto.to_bits(), &parsed)
 }
 

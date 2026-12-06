@@ -329,11 +329,21 @@ impl Model {
         if let Some(&a) = self.atom_index.get(s) {
             return a;
         }
-        let a = self.atoms.len() as Atom;
-        self.atoms.push(s.to_string());
-        self.note_atom_numeric();
+        let a = self.fresh_atom(s);
         self.atom_index.insert(s.to_string(), a);
         a
+    }
+
+    /// One atom per process-wide runtime symbol, distinct from every String
+    /// and from other symbols with the same description.
+    pub fn runtime_symbol_atom(&mut self, index: u32) -> Atom {
+        if let Some(&atom) = self.runtime_symbol_atoms.get(&index) {
+            return atom;
+        }
+        let atom = self.fresh_atom(&format!("runtime symbol {index}"));
+        self.runtime_symbol_atoms.insert(index, atom);
+        self.runtime_symbol_ids.insert(atom, index);
+        atom
     }
 
     /// The key of a class private field, by its storage key
@@ -345,10 +355,28 @@ impl Model {
         if let Some(&a) = self.private_atoms.get(storage) {
             return a;
         }
-        let a = self.atoms.len() as Atom;
-        self.atoms.push(storage.to_string());
-        self.note_atom_numeric();
+        let a = self.fresh_atom(storage);
         self.private_atoms.insert(storage.to_string(), a);
+        a
+    }
+
+    pub(crate) fn internal_atom(&mut self, label: &str) -> Atom {
+        if let Some(&a) = self.internal_atoms.get(label) {
+            return a;
+        }
+        let a = self.fresh_atom(label);
+        self.internal_atoms.insert(label.to_owned(), a);
+        a
+    }
+
+    pub(crate) fn is_internal_atom(&self, a: Atom) -> bool {
+        self.internal_atoms.get(&self.atoms[a as usize]) == Some(&a)
+    }
+
+    fn fresh_atom(&mut self, s: &str) -> Atom {
+        let a = self.atoms.len() as Atom;
+        self.atoms.push(s.to_string());
+        self.note_atom_numeric();
         a
     }
 
@@ -431,6 +459,16 @@ impl Model {
     pub fn contract_reason(&mut self, s: &str) -> u32 {
         let r = self.reason(s);
         self.contract_reasons.insert(r);
+        r
+    }
+
+    /// The reason of a contract escape that happens only beside foreign code
+    /// (the member called may be unknown code's replacement); there, as
+    /// every contract escape, it hands the value to code that may write it
+    /// under any key (`writes_any`).
+    pub fn foreign_only_reason(&mut self, s: &str) -> u32 {
+        let r = self.contract_reason(s);
+        self.foreign_only_reasons.insert(r);
         r
     }
 
@@ -524,7 +562,8 @@ impl Model {
         }
         let id = self.nodes.len() as NodeId;
         if self.max_nodes != 0 && self.nodes.len() > self.max_nodes {
-            // Work bound: the program gets no facts (checked by the solver).
+            // Size bound of the precise solve: its owner switches to the
+            // finite fallback (`work_exceeded`).
             self.aborted = true;
         }
         self.nodes.push(Node::default());
@@ -576,16 +615,49 @@ impl Model {
     fn native_site_key(
         &mut self,
         at: &'static std::panic::Location<'static>,
-    ) -> Option<(CallId, &'static str, u32, u32, u32)> {
-        let (call, made) = self.native_site.as_mut()?;
+    ) -> Option<(CallId, crate::model::NativeRun, &'static str, u32, u32, u32)> {
+        let call = self.native_site.as_ref()?.0;
         let f = at.file();
         if !(f.contains("src/builtins/") || f.contains("src\\builtins\\")) {
             return None;
         }
-        let k = made.entry((f, at.line(), at.column())).or_insert(0);
+        let run = self.native_run(call);
+        let (_, made) = self.native_site.as_mut()?;
+        let k = made.entry((run, f, at.line(), at.column())).or_insert(0);
         let ord = *k;
         *k += 1;
-        Some((*call, f, at.line(), at.column(), ord))
+        Some((call, run, f, at.line(), at.column(), ord))
+    }
+
+    /// NATIVE-RUN: run `f`, whose nodes the model keys by token itself (a
+    /// memo per receiver token, finite with the tokens), outside the call's
+    /// NATIVE-SITE sharing: a node made for one receiver never takes the
+    /// rules another receiver's run attached at the same code position.
+    pub(crate) fn per_token_nodes<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let site = self.native_site.take();
+        let r = f(self);
+        self.native_site = site;
+        r
+    }
+
+    /// NATIVE-RUN: the model run at `call` ([`crate::model::NativeRun`]):
+    /// the innermost native dispatched at it, and its receiver when that
+    /// is a runtime object.
+    fn native_run(&self, call: CallId) -> crate::model::NativeRun {
+        use crate::model::NO_RUN;
+        match self.native_callees.last() {
+            Some(&(c, t, recv)) if c == call => {
+                let r = recv.filter(|&r| {
+                    r != TOP
+                        && matches!(
+                            self.toks[r as usize],
+                            TokKind::ObjectProto | TokKind::NativeProto(..) | TokKind::Builtin(_)
+                        )
+                });
+                (t, r.unwrap_or(NO_RUN))
+            }
+            _ => (NO_RUN, NO_RUN),
+        }
     }
 
     /// A builtin model's write of `Node::frame`: a node the widened runs at
@@ -2267,9 +2339,20 @@ impl Model {
     /// TypeError, RangeError, SyntaxError, ReferenceError, URIError, the fs
     /// errors): a fresh realm `Error` (family Error, as `new Error()`), one
     /// for every kind. Its own `message`, `stack` and `name` are strings;
-    /// any other own key the runtime writes on it (`code`, `errno`,
-    /// `syscall`, `path`, ...: `set_error_user_prop`) holds a primitive.
+    /// an own key the runtime writes on it (`code`, `errno`, `syscall`,
+    /// `path`, ...: `set_error_user_prop`) holds a primitive, but one a
+    /// producer declares (`feed_core_error_own`): its own properties are
+    /// those, so a copy of them reads its fields (`own_props_modelled`).
+    ///
+    /// One object stands for every such error of the program: their births
+    /// are the same runtime code with the same own keys, so the one token
+    /// is their join. A token per request made one per solve step that asks
+    /// (a captured stack on an unknown target throws one, and a caught one
+    /// can be that target again): no finite key, and the solve never ended.
     pub(crate) fn runtime_error(&mut self) -> Tok {
+        if let Some(t) = self.runtime_err {
+            return t;
+        }
         let tm = self.tmpls.len() as TmplId;
         self.tmpls.push(Template {
             kind: TmplKind::BObj {
@@ -2308,7 +2391,39 @@ impl Model {
         }
         let fa = self.field_any(t);
         self.add_prim(fa, prim::ALL);
+        self.runtime_err = Some(t);
         t
+    }
+
+    /// R-CEOWN: the own properties a runtime producer gives a core error
+    /// before it is thrown, beside the primitives of `runtime_error`: each
+    /// row of the realm table `CORE_ERROR_OWN`, read from perry-runtime's
+    /// source (error.rs `CoreError::with_own_string_array`: module_require.rs
+    /// gives a failed `require` of a `createRequire` an enumerable own
+    /// `requireStack`, a fresh Array of strings, as Node does). One token per
+    /// key stands for that value of every such error, as `runtime_error`
+    /// stands for the errors: one Array whose elements are strings (and
+    /// what the program stores in it). Sabotage `ceown`: no row is fed.
+    pub(crate) fn feed_core_error_own(&mut self, sabotage: bool) {
+        let t = self.runtime_error();
+        if sabotage {
+            return;
+        }
+        let mut keys: Vec<&'static str> = Vec::new();
+        for row in perry_realm_table::CORE_ERROR_OWN {
+            if keys.contains(&row.key) {
+                continue;
+            }
+            keys.push(row.key);
+            let v = match row.value {
+                perry_realm_table::CoreErrorOwnValue::StringArray => {
+                    self.host_string_array(&format!("runtime:Error.{}", row.key))
+                }
+            };
+            let a = self.atom(row.key);
+            let f = self.field(t, a);
+            self.add_tok(f, v);
+        }
     }
 
     pub(super) fn marker_template(&mut self, display: String) -> TmplId {

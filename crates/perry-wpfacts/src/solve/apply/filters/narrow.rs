@@ -151,6 +151,15 @@ impl Model {
                     self.cur_range = saved;
                 }
             }
+            Cons::CallableValues { dst } => {
+                for &t in toks {
+                    if let TokKind::Proxy(p) = self.toks[t as usize] {
+                        self.proxy_call(n, c.clone(), p);
+                    } else if self.is_marker(t) || builtins::accessor_callable(self, t) {
+                        self.add_tok(dst, t);
+                    }
+                }
+            }
             Cons::StackOverride { dst } => {
                 for &t in toks {
                     let k = &self.toks[t as usize];
@@ -193,6 +202,27 @@ impl Model {
                     let saved = self.cur_range.replace(self.rg(n));
                     self.add_s(dst, &[], prim, strs);
                     self.cur_range = saved;
+                }
+            }
+            // HOSTSURF: the WebIDL brand check of interface type `proto`
+            // (`host::effects::branded`); ⊤ and markers may be one.
+            // A program class instance passes once `super()` into an
+            // interface's construct made it a platform object
+            // (`host::construct::brand_slot`).
+            Cons::Brand { proto, dst } => {
+                let (pass, rest): (Vec<Tok>, Vec<Tok>) = toks.iter().copied().partition(|&t| {
+                    t == TOP
+                        || self.is_marker(t)
+                        || crate::host::effects::branded(self, t, &self.atoms[proto as usize])
+                });
+                for t in pass {
+                    self.add_tok(dst, t);
+                }
+                let p = self.atoms[proto as usize].clone();
+                for t in rest {
+                    if let Some(slot) = crate::host::construct::brand_slot(self, t, &p) {
+                        self.edge(slot, dst);
+                    }
                 }
             }
             // Rule T7: every value but `%Object.prototype%`.

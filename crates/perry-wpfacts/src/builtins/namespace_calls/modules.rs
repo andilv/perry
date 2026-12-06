@@ -71,10 +71,13 @@ pub(crate) fn solved_namespace_call(module: &str, method: &str) -> Option<&'stat
 /// a computed specifier.
 pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
     let name = spec.map(|a| m.atoms[a as usize].clone());
-    // `require('module')` is the node:module namespace: its `_cache` and
-    // `_extensions` read the program's require cache and extensions
-    // (`loads.rs`, node module objects), so it hands them to program code
-    // only.
+    // require_thunk resolves a supported builtin before consulting the path
+    // registry. The resolver returns its original callable even after the
+    // program writes to the namespace's default export.
+    let ret = m.calls[call as usize].ret;
+    if name.as_deref().is_some_and(|s| builtin_resolver_result(m, s, ret)) {
+        return;
+    }
     // A compiled module named by a constant path: its exports (the
     // registry record's `exports`, as `require.cache[path]` holds).
     let rec = spec.and_then(|a| m.cjs_paths.get(&a)).copied();
@@ -139,6 +142,9 @@ pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
     let builtin_only = name.is_some() && !names.is_empty();
     let mods = m.node_l("require: builtin module objects");
     for n in names {
+        if builtin_resolver_result(m, n, mods) {
+            continue;
+        }
         if let Some(t) = builtin_module_tok(m, n) {
             m.add_tok(mods, t);
         }
@@ -213,10 +219,24 @@ pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
     let fresh_n = m.node_l("require: a record the runtime caches");
     m.add_tok(fresh_n, fresh);
     let site = m.anon_store_site();
+    // Rule CJS-FRESH-KEY: `require_path` makes that record only for a file
+    // name the path registry does not answer (`registered_path_module_value`
+    // is undefined: a text module, a `.json` read from disk, an addon), and
+    // the registry looks a name up as it was registered, canonicalized
+    // (`gen_cjs.rs`). So the record is never stored under the name of a
+    // compiled module, spelled or canonical (`Model::cjs_paths`): the static
+    // edge's read of its own slot (`__perry_require_static_N`) does not see
+    // it. A registration under a name no constant spells is not excluded.
+    let registered: Vec<String> = m
+        .cjs_paths
+        .keys()
+        .map(|&a| m.atoms[a as usize].clone())
+        .collect();
+    let fresh_key = Key::Any(m.except_shape(registered));
     m.cons(
         cache_node,
         Cons::Store {
-            key: Key::Any(0),
+            key: fresh_key,
             src: fresh_n,
             site,
             region: m.thrown,

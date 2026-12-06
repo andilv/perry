@@ -200,6 +200,33 @@ impl<'a> Gen<'a> {
                 self.raise_on(o);
                 ret
             }
+            // A computed key on a Proxy local, `p[k]( ... )`: codegen lowers
+            // it as any computed-key call (`lower_computed_key_call`):
+            // ToPropertyKey( k ), p.[[Get]]( k ), then Call( f, p, args ),
+            // with `this` = the Proxy (ECMA-262 13.3.6.1).
+            Expr::ProxyGet { proxy, key } => {
+                let o = self.expr(fx, proxy);
+                let i = self.expr(fx, key);
+                self.to_property_key(i);
+                let (call, ret) = self.new_call(ThisArg::Node(o), args, spread);
+                match self.read_key(fx.module, key) {
+                    Key::Named(a) => {
+                        self.m.cons(
+                            o,
+                            Cons::MCall {
+                                key: Key::Named(a),
+                                call,
+                            },
+                        );
+                    }
+                    Key::Any(_) => {
+                        let shape = self.key_shape(fx.module, key);
+                        self.m.cons(o, Cons::IdxMCall { idx: i, call, shape });
+                    }
+                }
+                self.raise_on(o);
+                ret
+            }
             Expr::PropertyGet {
                 object,
                 property,
@@ -879,11 +906,27 @@ impl<'a> Gen<'a> {
                 .filter(|k| (0..=i64::from(dense)).contains(k)),
             _ => None,
         };
+        // `new Array(x)` of an `x` that is never a Number
+        // (`Gen::new_array_elem`): the Array of the one element `x`
+        // (ECMA-262 23.1.1.1 step 5), length 1 with no hole
+        // (`js_array_constructor_single`: `js_array_alloc(1)`, length 1,
+        // slot 0 written).
+        let one_elem = std::mem::take(&mut self.new_array_elem)
+            && name == "Array"
+            && spread.is_empty()
+            && args.len() == 1;
         let (call, ret) = self.new_call(ThisArg::Undef, args, spread);
         if name == "Array" {
             let site = self.m.calls[call as usize].site;
             if let Some(k) = birth_len {
                 self.m.arr_len_at_site.entry(site).or_default().len = Some(k);
+            }
+            if one_elem {
+                let b = self.m.arr_len_at_site.entry(site).or_default();
+                if self.arr_lengths {
+                    b.len = Some(1);
+                }
+                b.one_elem = true;
             }
             // A push-filled `new Array()` (`push_fills`): born empty, so
             // without a hole, and with its fill's final length.
@@ -1145,21 +1188,23 @@ impl<'a> Gen<'a> {
                 let (Some(o), Some(s)) = (arg(0), arg(1)) else {
                     return self.extern_fail(name, &args, &spread);
                 };
-                let vals = self.load(s, Key::any());
+                // CopyDataProperties (ECMA-262 7.3.25): the source's own
+                // enumerable keys, key by key (getters run), as the literal
+                // built in one expression copies them (`Cons::Spread`). The
+                // methods on the source's prototype chain are not copied.
                 if let Some(tm) = birth_tm {
                     self.m.tmpls[tm as usize].birth_keys.clear();
                     self.m.tmpls[tm as usize].definite.clear();
                     self.m.tmpls[tm as usize].has_computed_members = true;
                 }
-                self.store(
-                    fx,
-                    o,
-                    Key::any(),
-                    vals,
+                let site = self.store_site(
+                    fx.module,
+                    fx.f,
                     name.to_string(),
                     birth_tm,
                     birth_tm.is_some(),
                 );
+                self.m.cons(s, Cons::Spread { into: o, site });
                 self.prim_node(prim::UNDEF)
             }
             "js_object_literal_set_prototype" => {
@@ -1362,6 +1407,9 @@ impl<'a> Gen<'a> {
             }
             // A `yield*` re-yield returns its pull's kind: this step closure
             // may hand back an inner result object (kind 2).
+            // A baked module path of an `@entry` program, with the install
+            // root put in (`perry-runtime` `install_root.rs`): a fresh string.
+            "js_install_path_literal" => self.prim_node(prim::STR),
             "js_iterator_delegate_kind" => {
                 self.m.funcs[fx.f as usize].gen_reyields = true;
                 self.prim_node(prim::NUM)

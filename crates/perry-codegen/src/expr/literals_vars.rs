@@ -240,10 +240,7 @@ fn demote_extracted_string_binding(ctx: &mut FnCtx<'_>, id: u32, value: &str) {
     }
 }
 
-/// #1380: method names addressable on a `Set` instance, used by the
-/// `typeof set.<name>` fold to report "function" (Set method values are
-/// not materialized as real function objects). Includes the ES2024
-/// composition methods.
+/// Set operations still recognized by the legacy `typeof` fold.
 fn is_set_method_name(name: &str) -> bool {
     matches!(
         name,
@@ -255,13 +252,6 @@ fn is_set_method_name(name: &str) -> bool {
             | "entries"
             | "values"
             | "keys"
-            | "union"
-            | "intersection"
-            | "difference"
-            | "symmetricDifference"
-            | "isSubsetOf"
-            | "isSupersetOf"
-            | "isDisjointFrom"
     )
 }
 
@@ -374,13 +364,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // `undefined` and `null` lower to their NaN-tagged bit patterns.
         Expr::Undefined => Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED))),
         Expr::Null => Ok(double_literal(f64::from_bits(crate::nanbox::TAG_NULL))),
-        Expr::NewTarget => {
-            if let Some(slot) = ctx.new_target_stack.last().cloned() {
-                Ok(ctx.block().load(DOUBLE, &slot))
-            } else {
-                Ok(ctx.block().call(DOUBLE, "js_new_target_get", &[]))
-            }
-        }
+        Expr::NewTarget => Ok(crate::codegen::new_target::current(ctx)),
 
         // `void <expr>` — evaluate the operand for side effects, return
         // undefined. Used both as `void 0` (a common idiom for `undefined`)

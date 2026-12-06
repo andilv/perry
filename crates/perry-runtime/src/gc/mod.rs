@@ -41,6 +41,9 @@ mod byte_store_placement;
 #[cfg(feature = "external-gc")]
 mod external;
 #[cfg(feature = "external-gc")]
+#[cfg(test)]
+pub(crate) use external::test_host::{enter_test_realm, install_test_host, test_creation_realm};
+#[cfg(feature = "external-gc")]
 pub(crate) use external::{host_note_external_bytes, host_active, host_classify, HostClass, host_owns_payload, host_weak_collections_enabled, host_weak_key_is_valid, host_allocate, host_reallocate, host_collect, host_header, host_liveness, host_array_growth_prepare, host_array_growth_transfer};
 mod json_defer;
 mod policy;
@@ -337,7 +340,7 @@ mod regex_census;
 pub use census::{census_poll_signal, gc_census_enabled};
 pub use heap_snapshot::gc_build_v8_heap_snapshot_json;
 pub(crate) use heap_snapshot::{gc_build_v8_heap_snapshot_json_with_format, HeapSnapshotFormat};
-pub(crate) use heap_stats::heap_stats;
+pub(crate) use heap_stats::{heap_stats, memory_usage_external};
 
 pub fn gc_collect_minor() -> u64 {
     if defer_gc_request(DeferredGcRequest::DirectMinor) {
@@ -952,7 +955,15 @@ fn gc_collect_full_mark_sweep_with_trigger(trigger: GcTriggerSnapshot) -> GcColl
     gc_drain_active_budgeted_cycle();
     GC_TRIGGER_BUMPED.with(|c| c.set(false));
     diagnostic_hooks::site_full_started(diagnostic_hooks::site_take_full_site(), trigger.kind);
-    GcCycleState::new_full(trigger).run_to_completion()
+    let outcome = GcCycleState::new_full(trigger).run_to_completion();
+    // An embedded agent's soft heap limit (`agent_state`), checked on the
+    // heap a full collection left.
+    if crate::agent_state::active() {
+        let (mut used, mut total) = (0u64, 0u64);
+        crate::arena::js_arena_stats(&mut used, &mut total);
+        crate::agent_state::check_heap_limit(used);
+    }
+    outcome
 }
 
 fn gc_collect_emergency_full() -> GcCollectOutcome {
@@ -1482,6 +1493,8 @@ pub unsafe extern "C" fn js_gc_init_with_layouts(
     image: *const crate::codegen_abi::PerryLayoutImageV1,
 ) {
     assert!(!image.is_null(), "null layout image");
+    // An embedded run of a program image that already ran ends here.
+    crate::agent_state::enter_program_image();
 
     // #8546: this is the first runtime call of every `main` / `perry_module_init`,
     // on the thread about to run that image's module init — so it is where the

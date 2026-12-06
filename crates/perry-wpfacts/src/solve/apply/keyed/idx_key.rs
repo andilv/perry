@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Rule KEY-SYM-READ (ECMA-262 7.1.19 ToPropertyKey keeps a Symbol; a
+/// Symbol key is no String key, 6.1.7): the part of a computed key the
+/// general lookup reads (`index_needs_general_key`: a String, a Symbol, an
+/// object or ⊤) is Symbols only, at a site with no shape of its own. That
+/// lookup names every Symbol-keyed property (a well-known, a registry, a
+/// unique symbol's) and no String name: the any-Symbol shape
+/// (`Model::any_symbol_shape`), as a store under such a key writes (rule
+/// KEY-SYM, `Cons::StoreIndexed`). A key that comes to hold a String or a
+/// token later runs the general lookup as well (its own done-tag).
+fn symbol_only_general_key(toks: Tokens<'_>, p: u16, shape: KeyShapeId) -> bool {
+    shape == 0 && toks.is_empty() && p & prim::SYMBOL != 0 && p & prim::STR == 0
+}
+
 impl Model {
     pub(in crate::solve::apply) fn apply_idx_key(
         &mut self,
@@ -44,6 +57,15 @@ impl Model {
                                     true => Key::Any(s),
                                     false => Key::Named(a),
                                 };
+                                self.with_b(|m| builtins::prim_load(m, recv, key, dst));
+                            }
+                        }
+                        None if symbol_only_general_key(toks, prim, shape) => {
+                            if self
+                                .idx_done
+                                .insert((n, TOP, dst, crate::model::IDX_PRIM_SYM | recv))
+                            {
+                                let key = Key::Any(self.any_symbol_shape());
                                 self.with_b(|m| builtins::prim_load(m, recv, key, dst));
                             }
                         }
@@ -142,7 +164,15 @@ impl Model {
                         }
                     }
                     None => {
-                        if named && self.idx_done.insert((n, obj, dst, 1)) {
+                        if named && symbol_only_general_key(toks, prim, shape) {
+                            if self
+                                .idx_done
+                                .insert((n, obj, dst, crate::model::IDX_SYM_KEY))
+                            {
+                                let key = Key::Any(self.any_symbol_shape());
+                                self.load_from(origin, obj, key, dst);
+                            }
+                        } else if named && self.idx_done.insert((n, obj, dst, 1)) {
                             self.load_from(origin, obj, Key::Any(shape), dst);
                         }
                         // P-PROTOKEY: a reflective own key beside other
@@ -179,6 +209,13 @@ impl Model {
                 // node of a marker stands outside that collapse: in
                 // `x = x.next[0]` per unit it made a marker per iteration
                 // (CHB11: 27k markers and 25 GB on tssrc).
+                // HOSTINDEX: a legacy platform object's indexed (and named)
+                // properties under a Number key (WebIDL §3.9.1), beside the
+                // element read below.
+                if !self.is_marker(obj) && index_has_numeric_key(prim) {
+                    let i = self.num_literal_index(n);
+                    crate::host::legacy::load_number(self, obj, i, dst);
+                }
                 let exact = match !self.is_marker(obj) && index_has_numeric_key(prim) {
                     true => self.exact_index_slot(n, obj),
                     false => None,
@@ -341,6 +378,18 @@ impl Model {
                     TOP => 128 | recv_prim,
                     _ => IDX_CALL_ANY,
                 };
+                // Rule KEY-SYM-READ: a Symbols-only key calls the
+                // Symbol-keyed methods alone.
+                let (rule, shape) = match symbol_only_general_key(toks, prim, shape) {
+                    true => (
+                        match obj {
+                            TOP => crate::model::IDX_PRIM_SYM | recv_prim,
+                            _ => crate::model::IDX_CALL_SYM,
+                        },
+                        self.any_symbol_shape(),
+                    ),
+                    false => (rule, shape),
+                };
                 if named && self.idx_done.insert((n, obj, call, rule)) {
                     match obj {
                         TOP => self.with_native(call, |m, call| {
@@ -391,11 +440,12 @@ impl Model {
                 }
             }
             Cons::ForInKeys { ft, call, list } => {
-                // A primitive's keys (a string's indices) are no literal's.
-                // `undefined` and `null` run no iteration (ECMA-262 14.7.5.6
-                // ForIn/OfHeadEvaluation step 6.a).
-                if prim & !(prim::NULL | prim::UNDEF) != 0 {
-                    self.for_in_every_key(call, ft, list == crate::model::KeyList::OwnNames);
+                // A primitive's keys (a string's indices, rule FORIN-KEYS
+                // (a)). `undefined` and `null` run no iteration (ECMA-262
+                // 14.7.5.6 ForIn/OfHeadEvaluation step 6.a).
+                let p = prim & !(prim::NULL | prim::UNDEF);
+                if p != 0 {
+                    self.for_in_prim(call, ft, list, p);
                 }
                 for &t in toks {
                     self.for_in_tok(call, ft, t, list);

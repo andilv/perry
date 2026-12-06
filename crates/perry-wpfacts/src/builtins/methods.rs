@@ -85,6 +85,30 @@ pub fn tok_store(m: &mut Model, t: Tok, _key: Key, src: NodeId) {
             }
         }
     }
+    // RTOBJ25 S3: a realm-born object the runtime reads no member of on its
+    // own (`members::runtime_unread_birth`, derived from the runtime's holds
+    // of it: `node:module.Module.prototype`, whose `require` next.js's
+    // require-hook.js replaces). A named store there is the program's write
+    // of that object (the field above, which program reads see, ECMA-262
+    // 10.1.8.1), no E20 sink. Not `__proto__` (its [[SetPrototypeOf]]), not
+    // a computed key, not where code the analysis does not see runs.
+    if !m.foreign_code() {
+        // `NativeProto(X)` is `X.prototype` (`members::realm_born`).
+        if let (TokKind::NativeProto(name, _), Key::Named(a)) = (&m.toks[t as usize], _key) {
+            let proto = format!("{name}.prototype");
+            if m.atoms[a as usize] != "__proto__"
+                && super::members::realm_born(&proto).is_some()
+                && super::members::runtime_unread_birth(&proto)
+            {
+                return;
+            }
+        }
+    }
+    // HOST-MEMBER-STORE: a declared writable data member of a host-surface
+    // prototype is the program's to replace; only program code reads it.
+    if crate::host::member_store::program_member(m, t, _key) {
+        return;
+    }
     match m.toks[t as usize] {
         // Object.prototype members are reachable from every object the
         // runtime handles: unknown code may call them with any receiver.
@@ -105,7 +129,25 @@ pub fn tok_store(m: &mut Model, t: Tok, _key: Key, src: NodeId) {
                 );
             }
             let r = m.reason("E20 stored on a builtin/global object");
-            let retained = if !m.unit_mode && super::global_object(m, t) {
+            // The realm's own value of the key, stored back (`retained`, not
+            // escaped by this store): the runtime holds it there already, so
+            // the store hands it nothing new. Any other value stored there
+            // escapes.
+            // `process`'s host-value keys (`env`, `argv`, `execArgv`: the
+            // declared `strings`/`record` properties) hold the one object the
+            // runtime made there (`Model::process_arrays`; `process.env` is
+            // env_misc.rs `js_process_env_impl`): that token is the realm's
+            // own value of the key. next.js's enhanceGlobals stores
+            // `process.env = global.process.env` back on `process`.
+            let host_value = match (_key, &m.toks[t as usize]) {
+                (Key::Named(a), TokKind::Builtin(BuiltinNs::Process)) if !m.unit_mode => {
+                    m.process_arrays.iter().find(|p| p.0 == a).map(|p| p.2)
+                }
+                _ => None,
+            };
+            let retained = if host_value.is_some() {
+                host_value
+            } else if !m.unit_mode && super::global_object(m, t) {
                 match _key {
                     Key::Named(a) => m
                         .native_property(t, &m.atoms[a as usize])
@@ -127,6 +169,16 @@ pub fn tok_store(m: &mut Model, t: Tok, _key: Key, src: NodeId) {
                         }
                         _ => Some(value),
                     }
+                })
+                // A global key whose value is a builtin namespace object
+                // (next.js enhanceGlobals: `global.process = process`): the
+                // namespace token its reads birth (`global_namespace_birth`).
+                .or_else(|| match _key {
+                    Key::Named(a) => {
+                        let n = m.atoms[a as usize].clone();
+                        super::global_namespace_birth(m, &n).map(|ns| m.tok(TokKind::Builtin(ns)))
+                    }
+                    _ => None,
                 })
             } else {
                 None
@@ -594,6 +646,26 @@ pub(super) fn own_method_inner(m: &mut Model, t: Tok, key: Key, call: CallId) {
         {
             function_method(m, t, name.as_deref(), call)
         }
+        // Rule KEY-SYM-NS (ECMA-262 7.1.19 ToPropertyKey keeps a Symbol;
+        // 10.1.8.1 OrdinaryGet): under a key that is a Symbol and nothing
+        // else, a namespace whose own keys are described owns only its
+        // Symbol-keyed ones (its well-known members) and what the program
+        // stored (`key_fields`, bound by `method_on`); the chain's members
+        // (`Function.prototype[@@hasInstance]`, 20.2.3.6) are the chain
+        // walk's (`Cons::ProtoMethods`). Each own one the shape admits is
+        // called by its name; a key naming none calls nothing here.
+        TokKind::Builtin(ns)
+            if name.is_none()
+                && matches!(key, Key::Any(s) if m.symbol_only_shape(s))
+                && members::ns_own_keys(ns).is_some() =>
+        {
+            for k in members::ns_own_keys(ns).unwrap_or_default() {
+                if k.starts_with(WK_PREFIX) && m.key_may_name_str(key, &k) {
+                    let a = m.atom(&k);
+                    own_method_inner(m, t, Key::Named(a), call);
+                }
+            }
+        }
         TokKind::Builtin(ns) => ns_method(m, ns, name.as_deref(), call),
         // A class object is a function value: its chain ends at
         // `%Function.prototype%`, whose `bind` makes a bound function of
@@ -944,8 +1016,30 @@ pub(crate) fn annexb_define(m: &mut Model, origin: Tok, call: CallId, setter: bo
     let objproto = matches!(m.toks[origin as usize], TokKind::ObjectProto);
     let modeled = accessor_receiver(m, origin, key) || objproto;
     let own = !modeled && origin != TOP && !m.is_marker(origin) && !m.is_chain_proto(origin);
+    // A runtime object (a builtin namespace or prototype): B.2.2.2 step 3
+    // defines under ToPropertyKey(P) alone. A literal key is that key; any
+    // other key node defines under each of its String constants when it
+    // holds finitely many, else under any key (`Cons::AccessorKeyed`,
+    // DEF-KEY). The accessor rule installs only a callable getter
+    // (step 2: IsCallable(getter), else a TypeError and no define).
+    let realm = own
+        && c.spread.is_empty()
+        && matches!(
+            m.toks[origin as usize],
+            TokKind::Builtin(_) | TokKind::NativeProto(..)
+        );
+    let lit = realm && m.call_lit.contains_key(&call);
     if modeled || own {
-        let key = if own { m.atom(crate::STAR_KEY) } else { key };
+        let key = if own && !lit {
+            m.atom(crate::STAR_KEY)
+        } else {
+            key
+        };
+        let kind = match (own, realm) {
+            (false, _) => 0u8,
+            (true, false) => 1,
+            (true, true) => 2,
+        };
         // One holder per (call, own, setter): the rules below read the
         // holder's tokens as they come (ThisFrom edges from it, Accessor
         // installs on each), and the call's key and arguments are the
@@ -958,13 +1052,13 @@ pub(crate) fn annexb_define(m: &mut Model, origin: Tok, call: CallId, setter: bo
         #[cfg(not(test))]
         let packet = false;
         let memo = !packet && !m.gen_inert(m.cur_fn);
-        if let Some(&holder) = m.annexb_holders.get(&(call, own, setter)).filter(|_| memo) {
+        if let Some(&holder) = m.annexb_holders.get(&(call, kind, setter)).filter(|_| memo) {
             m.add_tok(holder, origin);
             return;
         }
         let holder = m.node_l("annexb-holder");
         if memo {
-            m.annexb_holders.insert((call, own, setter), holder);
+            m.annexb_holders.insert((call, kind, setter), holder);
         }
         m.add_tok(holder, origin);
         if own {
@@ -972,6 +1066,17 @@ pub(crate) fn annexb_define(m: &mut Model, origin: Tok, call: CallId, setter: bo
             for &f in c.args_from(1).iter().take(1).chain(&c.spread) {
                 m.cons(f, Cons::ThisFrom { recv: holder });
             }
+        }
+        if realm && !lit {
+            m.cons(
+                c.args[0],
+                Cons::AccessorKeyed {
+                    holder,
+                    f: c.args[1],
+                    setter,
+                },
+            );
+            return;
         }
         // Spread positions are not retained in CallSite: any direct or
         // spread value may be argument 1, and its key is not known here.

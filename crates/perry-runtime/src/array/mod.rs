@@ -57,10 +57,17 @@ mod strict_dense_test_helpers;
 #[cfg(test)]
 pub(crate) use indexing::test_element_accessor_calls;
 mod indexing_support;
+/// Arrays born on a native host heap take the default chain once the realm is published.
+#[cfg(all(test, feature = "native-host-objects"))]
+mod host_born_tests;
 mod is_array;
 mod iter_methods;
 mod iter_object;
 mod iterator;
+#[cfg(feature = "native-host-objects")]
+pub(crate) use iterator::is_async_from_sync_method;
+#[cfg(feature = "native-host-jobs")]
+pub(crate) use iterator::native_promise_internal_shape as async_from_sync_internal_shape;
 mod iterator_brand;
 pub(crate) use iterator_brand::{has_materialized_iterator_brand, mark_materialized_iterator};
 #[cfg(test)]
@@ -294,6 +301,8 @@ pub use self::numeric_range::{
     js_array_fill_range_strided_tagged, js_array_numeric_range_add, js_array_numeric_range_add_len,
 };
 pub use self::prototype_addr::scan_prototype_addr_cache_roots_mut;
+#[cfg(feature = "native-host-objects")]
+pub(crate) use self::prototype_addr::note_array_prototype_intrinsic;
 pub(crate) use self::prototype_addr::{
     array_prototype_addr, array_prototype_addr_if_resolved, forget_object_prototype_intrinsic,
     function_prototype_addr, intrinsic_constructor_addr, intrinsic_constructor_addr_if_bound,
@@ -302,8 +311,8 @@ pub(crate) use self::prototype_addr::{
     note_realm_namespace, note_realm_restricted_callee_pair, object_prototype_addr,
     object_prototype_addr_if_resolved, object_prototype_addr_matches, object_prototype_cell,
     prime_prototype_addr_cache, primitive_wrapper_prototype_addr, realm_array_values_addr,
-    realm_instance_layout, realm_namespace_value, realm_restricted_callee_pair_addr,
-    RealmIntrinsics,
+    realm_array_values_unbuilt, realm_instance_layout, realm_namespace_value,
+    realm_restricted_callee_pair_addr, RealmIntrinsics,
 };
 #[cfg(test)]
 pub(crate) use self::prototype_addr::{

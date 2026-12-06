@@ -58,6 +58,7 @@ impl Model {
             Cons::Meta { op, reason } => format!("Meta {op:?} reason={reason}"),
             Cons::LenIndex { lo, hi } => format!("LenIndex {lo} {hi}"),
             Cons::LenPermuted { t } => format!("LenPermuted {t}"),
+            Cons::CopyLen { out } => format!("CopyLen {out}"),
             Cons::ClassBindingGet { dst } => format!("ClassBindingGet dst={dst:?}"),
             Cons::ClassBindingSet { src } => format!("ClassBindingSet src={src:?}"),
             Cons::CjsPublish { dst } => format!("CjsPublish dst={:?}", dst),
@@ -182,6 +183,7 @@ impl Model {
             Cons::TypeIs { mask, dst } => format!("TypeIs mask={mask:#x} dst={:?}", dst),
             Cons::ProtoObjects { dst } => format!("ProtoObjects dst={:?}", dst),
             Cons::NotRegExp { dst } => format!("NotRegExp dst={:?}", dst),
+            Cons::CallableValues { dst } => format!("CallableValues dst={dst:?}"),
             Cons::StackOverride { dst } => format!("StackOverride dst={dst:?}"),
             Cons::NotObjectProto { dst } => format!("NotObjectProto dst={:?}", dst),
             Cons::NotError { hook, dst } => format!("NotError hook={:?} dst={:?}", hook, dst),
@@ -189,6 +191,7 @@ impl Model {
                 format!("NotBuffer shared={shared} dst={:?}", dst)
             }
             Cons::Objects { dst } => format!("Objects dst={:?}", dst),
+            Cons::Brand { proto, dst } => format!("Brand proto={proto:?} dst={:?}", dst),
             Cons::Hard { kind, reason } => format!(
                 "Hard kind={:?} reason={:?}",
                 kind,

@@ -98,6 +98,7 @@ fn use_of(m: &Model, c: &Cons, reads: &FxHashSet<NodeId>) -> Option<String> {
         | Cons::Defined { .. }
         | Cons::NotNullish { .. }
         | Cons::NotBuffer { .. }
+        | Cons::CallableValues { .. }
         | Cons::StackOverride { .. }
         | Cons::NotObjectProto { .. }
         | Cons::NotError { .. }
@@ -112,6 +113,7 @@ fn use_of(m: &Model, c: &Cons, reads: &FxHashSet<NodeId>) -> Option<String> {
         | Cons::NotUndefined { .. }
         | Cons::Falsy { .. }
         | Cons::Objects { .. }
+        | Cons::Brand { .. }
         | Cons::RetInto { .. }
         | Cons::ArgInto { .. }
         | Cons::Call { .. }

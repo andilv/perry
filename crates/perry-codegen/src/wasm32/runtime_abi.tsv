@@ -1482,6 +1482,7 @@ js_ext_net_nm_install	void
 js_ext_net_set_tls_metadata	void	i64,i32s,ptr,usize,ptr,usize,i64,i32s
 js_ext_net_socket_alloc	i64	f64
 js_ext_net_socket_connect	i64	f64,f64,f64
+js_ext_net_server_listen_args	f64	i64,ptr,usize
 js_ext_net_socket_emit	f64	i64,i64,ptr,usize
 js_ext_net_socket_emit_abort_error	void	i64
 js_ext_net_socket_end	void	i64,i64
@@ -1735,6 +1736,7 @@ js_function_apply_proxy	f64	f64,f64,f64
 js_function_apply_read	f64	f64,f64,f64
 js_function_bind	f64	f64,ptr,usize
 js_function_ctor_from_strings	f64	ptr,usize
+js_function_member_lookup	f64	ptr,f64,i64,i64,i64,i32u,i32u
 js_function_order_first_call	void	ptr
 js_function_prototype_call_body	f64	ptr,i64,ptr,usize
 js_function_prototype_value_for_read	f64	f64
@@ -1957,6 +1959,7 @@ js_in_operator	f64	f64,f64
 js_inline_arena_slow_alloc	ptr	ptr,usize,usize
 js_inline_arena_state	ptr	
 js_install_global_value_surfaces	void	
+js_install_path_literal	f64	f64
 js_instanceof	f64	f64,i32u
 js_instanceof_dynamic	f64	f64,f64
 js_instanceof_noncallable_rhs	f64	
@@ -2125,6 +2128,7 @@ js_method_call_value	f64	f64,f64,ptr,usize
 js_method_call_value_apply	f64	f64,f64,i64
 js_method_direct_shape_class	i32u	f64,ptr
 js_method_direct_shape_guard	i32s	f64,i32u,i32u
+js_method_key	f64	f64,f64
 js_method_lookup	f64	ptr,f64,i64,i64,i64
 js_method_prepare	f64	f64,i64
 js_microtasks_pending	i32s	
@@ -2381,6 +2385,7 @@ js_new_instance	f64	i64,i64,i64,i64,i64
 js_new_target_enter	f64	f64
 js_new_target_get	f64	
 js_new_target_leave	void	
+js_new_target_own	f64	ptr
 js_new_target_set	f64	f64
 js_new_target_value	f64	
 js_nm_enable_install_all	void	
@@ -2440,7 +2445,8 @@ js_node_http2_server_close	void	i64,i64
 js_node_http2_server_listen	i64	i64,i64
 js_node_http2_server_on	f64	i64,ptr,i64
 js_node_http_create_server	i64	i64
-js_node_http_create_server_with_options	i64	f64,f64
+js_node_http_create_server_with_options	f64	f64,f64
+js_node_http_server_new	f64	f64,f64
 js_node_http_im_aborted	i32s	i64
 js_node_http_im_add_header_line	void	i64,f64,f64,f64
 js_node_http_im_complete	i32s	i64
@@ -2473,6 +2479,7 @@ js_node_http_im_trailers_json	ptr	i64
 js_node_http_im_url	ptr	i64
 js_node_http_incoming_message_abort_signal	void	f64
 js_node_http_incoming_message_birth	f64	f64,f64,f64,f64,f64,f64,f64,f64
+js_node_http_incoming_message_parser_fields	f64	f64,f64,f64,f64,f64,f64,f64
 js_node_http_incoming_message_create	f64	f64
 js_node_http_incoming_message_dump_unread	void	f64
 js_node_http_incoming_message_init	void	f64,f64
@@ -2522,10 +2529,18 @@ js_node_http_res_write_full	f64	i64,f64,i64,i64
 js_node_http_res_write_head	i64	i64,f64,i64,i64
 js_node_http_res_write_processing	void	i64
 js_node_http_res_write_with_cb	i32s	i64,f64,i64
+js_node_http_response_clear_send_date	void	f64
 js_node_http_response_layout_receiver	i32s	f64
+js_node_http_response_mark_destroyed	void	f64,bool
+js_node_http_response_mark_ended	void	f64
+js_node_http_response_mark_header_sent	void	f64
 js_node_http_response_prototype_method	f64	i32s,ptr,usize
+js_node_http_response_set_content_length	void	f64,f64
+js_node_http_response_set_max_requests_per_socket	void	f64,f64
+js_node_http_response_set_status	void	f64,f64,f64
 js_node_http_response_state_get	f64	f64
 js_node_http_response_state_set	void	f64,f64
+js_node_http_response_store_header	void	f64,f64
 js_node_http_server_address_json	ptr	i64
 js_node_http_server_close	void	i64,i64
 js_node_http_server_close_all_connections	void	i64
@@ -3053,6 +3068,8 @@ js_perry_net_accept_start	i32s	i64,ptr
 js_perry_net_adopt_stream	i32s	i64,i32s,i64,ptr
 js_perry_net_available	i32s	
 js_perry_net_close	i32s	i64,ptr
+js_perry_net_cluster_listener_drop	void	ptr
+js_perry_net_cluster_listener_release	void	ptr
 js_perry_net_completion_bytes	ptr	ptr,ptr
 js_perry_net_core_drop	void	ptr
 js_perry_net_core_init	i32s	ptr,i32s
@@ -3063,6 +3080,7 @@ js_perry_net_link_accept_start	i32s	ptr,usize,ptr
 js_perry_net_link_adopt_descriptor	i32s	ptr,usize,i32s,ptr
 js_perry_net_link_adopt_stream	i32s	ptr,usize,i64,ptr
 js_perry_net_link_close	i32s	ptr,usize,ptr,ptr
+js_perry_net_link_cluster_listen	i32s	ptr,usize,ptr,usize,i16u,i32u,ptr,ptr,ptr
 js_perry_net_link_deadline_arm	i32s	ptr,usize,i64,ptr
 js_perry_net_link_deadline_cancel	i32s	ptr,usize,ptr
 js_perry_net_link_deadline_park	i32s	ptr,usize,ptr
@@ -3712,6 +3730,7 @@ js_runtime_install_global_webcrypto	void
 js_runtime_install_global_webfetch	void	
 js_runtime_install_global_websocket	void	
 js_runtime_install_intl_datetime	void	
+js_runtime_install_intl_display_names	void	
 js_runtime_install_intl_locale	void	
 js_runtime_install_intl_namespace	void	
 js_runtime_install_intl_segmenter	void	

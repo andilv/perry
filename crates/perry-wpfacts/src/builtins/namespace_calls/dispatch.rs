@@ -40,6 +40,31 @@ fn call_throws(ns: BuiltinNs) -> bool {
     )
 }
 
+/// The realm's `Module.prototype.require` native.
+pub const MODULE_INSTANCE_REQUIRE: &str = "node:module.Module.prototype.require";
+
+/// A call of `node:module.Module.prototype.require(id)` with receiver
+/// `recv` (perry-runtime process/node_module.rs `js_module_instance_require`,
+/// the native's thunk in module_cjs.rs): a receiver that is no object throws
+/// a TypeError; `Get(this, "filename")` and, unless that is a string,
+/// `Get(this, "id")` (`module_get_named_field`: a getter there runs with
+/// `this` = the receiver; neither value is converted); then
+/// `js_module_create_require(base)`, which throws unless the base is a
+/// string or a URL object (`validate_create_require_base`, no conversion
+/// protocol), and a call of the require it makes with `id`: the program's
+/// require (`BuiltinNs::Require`, as `createRequire`'s result in
+/// statics.rs), which resolves per specifier.
+pub fn module_instance_require(m: &mut Model, call: CallId, recv: NodeId) {
+    for k in ["filename", "id"] {
+        let key = Key::Named(m.atom(k));
+        let dst = m.node_l("module-require-base");
+        m.cons(recv, Cons::Load { key, dst });
+    }
+    let err = m.runtime_error();
+    m.add_tok(m.calls[call as usize].region, err);
+    call_builtin_ns(m, BuiltinNs::Require, call);
+}
+
 pub fn call_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
     crate::family_reach::namespace(m, ns, None);
     m.diagnostic_builtin(call, |_| format!("{ns:?}"));
@@ -107,10 +132,15 @@ pub fn call_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
             ret_prim(m, call, p);
         }
         BuiltinNs::Object => {
-            let c = m.calls[call as usize].clone();
-            for &a in &c.args {
-                m.edge(a, c.ret);
+            if object_ctor_result(m, call).is_some() {
+                return;
             }
+            // Spread arguments: the first is any of them; ToObject of each
+            // value, and an ordinary object for a nullish or missing one.
+            let c = m.calls[call as usize].clone();
+            let vals = all_arg_values(m, call);
+            let to = to_object(m, vals, call);
+            m.edge(to, c.ret);
             let o = site_tmpl(m, call, "Object()");
             ret_tok(m, call, o);
         }

@@ -251,6 +251,13 @@ pub(crate) fn realm_array_values_addr() -> usize {
     }
 }
 
+/// Is this realm's %Array.prototype.values% not built yet? (The bare cell
+/// read: no healing, nothing to move.)
+#[inline]
+pub(crate) fn realm_array_values_unbuilt() -> bool {
+    crate::state::state().realm_intrinsics.array_values.get() == 0
+}
+
 /// Record this realm's %Array.prototype.values%.
 pub(crate) fn note_realm_array_values(addr: usize) {
     crate::state::state()
@@ -703,6 +710,13 @@ pub(crate) fn primitive_wrapper_prototype_addr(value: f64) -> usize {
 /// the realm global exists (the class prototype chain reaches it first).
 pub(crate) fn note_object_prototype_intrinsic(addr: usize) {
     prototype_addrs()[OBJECT_PROTO_CACHE].set(addr);
+}
+
+/// Bind THIS thread's `Array.prototype` row to a host-published realm's
+/// `%Array.prototype%` (`perry_host_realm_publish_pristine_v1`).
+#[cfg(feature = "native-host-objects")]
+pub(crate) fn note_array_prototype_intrinsic(addr: usize) {
+    prototype_addrs()[ARRAY_PROTO_CACHE].set(addr);
 }
 
 /// **This realm's** `%Function.prototype%` address, or 0 while this thread

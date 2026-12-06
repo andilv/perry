@@ -57,10 +57,37 @@ impl Model {
     }
 
     /// JSON's touch of `t` reads its own values only (`implicit`): a callable
-    /// (never descended) or an object whose own properties the solver
-    /// models (`own_props_modelled`); any other keeps the any-key read.
+    /// (never descended), an object whose own properties the solver models
+    /// (`own_props_modelled`), or a host instance, which owns its fields and
+    /// its declared [LegacyUnforgeable] members only
+    /// (`host::instance_own`); any other keeps the any-key read.
     pub(super) fn json_reads_own(&self, t: Tok) -> bool {
-        t != TOP && (self.is_callable_tok(t) || self.own_props_modelled(t))
+        t != TOP
+            && (self.is_callable_tok(t)
+                || self.own_props_modelled(t)
+                || crate::host::instance_own::host_instance(self, t))
+    }
+
+    /// `t` is an Array exotic object (IsArray, 7.2.2, of an ordinary value):
+    /// an Array of the program, or an instance of a class whose native
+    /// parent (on its class chain) is %Array% (`super()` makes it with
+    /// ArrayCreate, 23.1.1.1 step 4).
+    pub(super) fn array_exotic(&self, t: Tok) -> bool {
+        if self.is_arr(t) {
+            return true;
+        }
+        let TokKind::Obj(tm, _) = self.toks[t as usize] else {
+            return false;
+        };
+        let mut at = Some(tm);
+        while let Some(c) = at {
+            let tp = &self.tmpls[c as usize];
+            if let Some((_, name)) = &tp.native_parent {
+                return name == "Array";
+            }
+            at = tp.parent;
+        }
+        false
     }
 
     /// `t` is callable (IsCallable, 7.2.3): a function, class, bound or
@@ -291,9 +318,29 @@ impl Model {
         }
         // The touch looks up and calls the protocol's keys and reads its
         // values, nothing else.
+        // `Protocol::Any` (a runtime operation whose protocol the model does
+        // not name, e.g. a builtin method's argument) is runtime code: it
+        // CALLS only methods whose names it spells, the keys some runtime
+        // protocol names (`Protocol::runtime_keys`, as the protocol lookups
+        // on a given prototype in `settle_native_given`; 11-24 decision),
+        // never a method under an unknown key (`bind`, `call`, `apply`, a
+        // program method). It may still READ any key (an array-like's
+        // `length` and elements, a record's own values, a typed-array
+        // source): those are loads (`reads`: getters run, each value is
+        // touched by the same protocol), not calls. Calling every member of
+        // the value's chain per touched value, each result touched again
+        // (`of_result`), bound every builtin function a program holds at
+        // every arity, and its solve did not end.
         let keys: Option<Vec<Atom>> = proto
             .keys()
             .map(|ks| ks.iter().map(|k| self.atom(k)).collect());
+        // `Protocol::Callback` (program code handed the value) keeps every
+        // key: `None`.
+        let looked_up: Option<Vec<Atom>> = match &keys {
+            Some(ks) => Some(ks.clone()),
+            None if proto == Protocol::Callback => None,
+            None => Some(Protocol::runtime_keys().iter().map(|k| self.atom(k)).collect()),
+        };
         let mut reads: Vec<Key> = proto
             .reads()
             .iter()
@@ -308,9 +355,19 @@ impl Model {
         // `json_own`: those values (`Cons::OwnValues`, getters of own
         // accessors run) where the solver models the own properties.
         let mut json_own = false;
+        if proto == Protocol::Any {
+            reads.push(Key::any());
+        }
         if proto.reads_all() {
             if proto == Protocol::Json && self.json_reads_own(t) {
                 json_own = !self.is_callable_tok(t);
+                // SerializeJSONArray (25.5.2.6 step 7.a) reads Get(value,
+                // index): a hole reads an index on the chain (an accessor
+                // there runs). The element key's load walks it.
+                if self.array_exotic(t) {
+                    let ek = self.elem_key();
+                    reads.push(ek);
+                }
             } else {
                 reads.push(Key::any());
             }
@@ -513,7 +570,7 @@ impl Model {
         // (7.3.21 step 4) also reads Get( p, "prototype" ), a value compared
         // only.
         if let TokKind::Proxy(p) = self.toks[t as usize] {
-            let mut ks: Vec<Key> = match &keys {
+            let mut ks: Vec<Key> = match &looked_up {
                 None => vec![Key::any()],
                 Some(ks) => ks.iter().map(|&a| Key::Named(a)).collect(),
             };
@@ -525,7 +582,7 @@ impl Model {
                 self.cons(f, Cons::Call { call });
             }
         } else {
-            match keys {
+            match looked_up {
                 None => self.method_on(t, Key::any(), call),
                 Some(ks) => {
                     for a in ks {

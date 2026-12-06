@@ -596,6 +596,25 @@ impl Model {
         self.edge(src, n);
     }
 
+    /// Rule BD-A: a constructor on `tm`'s chain defined `a` at birth
+    /// (`Model::birth_attrs` is keyed by the defining class's template, and
+    /// a subclass instance runs its parent's constructor on itself): the
+    /// descriptor's attributes, not a plain slot, decide a [[Set]] of `a`
+    /// (10.1.9.2 OrdinarySetWithOwnDescriptor step 2.a).
+    pub(crate) fn birth_defined(&self, tm: TmplId, a: Atom) -> bool {
+        if self.birth_attrs.is_empty() {
+            return false;
+        }
+        let mut cur = Some(tm);
+        while let Some(c) = cur {
+            if self.birth_attrs.contains_key(&(c, a)) {
+                return true;
+            }
+            cur = self.tmpls[c as usize].parent;
+        }
+        false
+    }
+
     /// Rule BD-A: `a` is a birth key of `tm` (definite) that a constructor
     /// on its chain defined non-writable and non-configurable
     /// (`Model::birth_attrs`).
@@ -657,6 +676,7 @@ impl Model {
         // (`Model::rest_elem_node`), or a store under one constant index
         // (`Cons::StoreIndexed`): an element store, into index slot `i` of
         // a rest array.
+        let given = key;
         let slot = match key {
             Key::Named(a) => self.index_slot_atom(a),
             _ => None,
@@ -684,6 +704,14 @@ impl Model {
             (None, None) => key,
         };
         let slot = slot.filter(|_| self.is_index_exact(t));
+        // HOSTINDEX: [[Set]] on a legacy platform object that is the
+        // receiver runs its indexed or named setter (WebIDL §3.9.3).
+        if self.store_recv.is_none_or(|r| r == t)
+            && !self.own_define_site(site)
+            && crate::host::legacy::store(self, t, given, src)
+        {
+            return;
+        }
         // A class private field: what its class's code stores (`private_field`);
         // on an object of this unit, its own field too.
         if let Key::Named(a) = key {
@@ -1020,13 +1048,12 @@ impl Model {
         if !theirs {
             self.census_store_ctx(Some((site, self.store_at)));
             if !builtins::builtin_function(self, t) {
-                builtins::note_native_data_write(
-                    self,
-                    t,
-                    Some(wkey),
-                    &what,
-                    builtins::WriteValue::Value(src),
-                );
+                let value = if self.non_enumerable_define(site) {
+                    builtins::WriteValue::NonEnumerable(src)
+                } else {
+                    builtins::WriteValue::Value(src)
+                };
+                builtins::note_native_data_write(self, t, Some(wkey), &what, value);
             }
             self.census_store_ctx(None);
         }
@@ -1040,8 +1067,9 @@ impl Model {
         // OPTIMISTIC (owner 2026-11-16): an unknown string key of a store is
         // never "__proto__" (DECISIONS 217, as for computed reads). Only a
         // key whose KNOWN strings include it runs the setter.
-        if key.is_any() && !num_only && !json_key && self.key_names_known_str(key, "__proto__")
-            || matches!(key, Key::Named(a) if self.atoms[a as usize] == "__proto__")
+        if (key.is_any() && !num_only && !json_key && self.key_names_known_str(key, "__proto__")
+            || matches!(key, Key::Named(a) if self.is_proto_key(Key::Named(a))))
+            && !self.own_define_site(site)
         {
             self.super_relink.insert(t);
             // SKINROOT11: a same-key copy's `__proto__` case is its own
@@ -1074,6 +1102,14 @@ impl Model {
                     self.json_relink.insert(t);
                 }
                 self.given_prototype(t, src);
+            }
+            // Rule PROTO-SET: a computed key known to spell `"__proto__"`
+            // makes an own property only where the setter may not run, as
+            // the named store does (`realm_set_skip`); its shaped store
+            // writes no `__proto__` field (`key_store_node`).
+            if key.is_any() {
+                let pk = Key::Named(self.atom("__proto__"));
+                self.store_into(t, pk, src, site);
             }
         }
         if t == TOP {
@@ -1402,16 +1438,20 @@ impl Model {
             Key::Named(a) => slot.is_none() && self.realm_set_skip(t, a, src, site),
             Key::Any(_) => false,
         };
+        if let TokKind::Obj(tm, ctx) = self.toks[t as usize]
+            && !realm_set && matches!(self.tmpls[tm as usize].kind, TmplKind::BObj { .. })
+        {
+            self.builtin_property_writes
+                .entry(tm)
+                .or_default()
+                .insert((ctx, walk_key, site));
+        }
         match key {
             Key::Named(_) if realm_set => {}
             Key::Named(a) => {
                 // A BD-A define of a non-enumerable key makes no for-in key
                 // (`field_r`, as a method definition).
-                let hidden = self
-                    .stores
-                    .get(site as usize)
-                    .and_then(|s| s.define_attrs)
-                    .is_some_and(|attrs| attrs & perry_abi::LAYOUT_KEY_NON_ENUMERABLE != 0);
+                let hidden = self.non_enumerable_define(site);
                 let f = match slot {
                     Some(i) => self.index_slot(t, i),
                     None if hidden => self.field_r(t, a),
@@ -1574,7 +1614,7 @@ impl Model {
     /// A site that defines an own property ([[DefineOwnProperty]], no
     /// [[Set]]): `defineProperty`, a class field (CreateDataPropertyOrThrow,
     /// 7.3.6 / 10.2.10 DefineField), a literal-descriptor or birth define.
-    pub(super) fn own_define_site(&self, site: SiteId) -> bool {
+    pub(crate) fn own_define_site(&self, site: SiteId) -> bool {
         self.define_site(site)
             || self.stores.get(site as usize).is_some_and(|s| {
                 s.define_attrs.is_some()
@@ -1627,6 +1667,12 @@ impl Model {
         }
         self.reopen_realm_set();
         !self.wl.is_empty()
+    }
+
+    fn non_enumerable_define(&self, site: SiteId) -> bool {
+        self.hidden_data_defines.contains(&site)
+            || self.stores.get(site as usize).and_then(|s| s.define_attrs)
+                .is_some_and(|attrs| attrs & perry_abi::LAYOUT_KEY_NON_ENUMERABLE != 0)
     }
 
     pub(super) fn define_site(&self, site: SiteId) -> bool {

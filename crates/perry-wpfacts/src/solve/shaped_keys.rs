@@ -75,6 +75,23 @@ impl Model {
             {
                 Some(s)
             }
+            // Rule CLASS-SHAPE: a class constructor is a function object
+            // (ECMA-262 15.7.14 ClassDefinitionEvaluation, 10.2.3
+            // OrdinaryFunctionCreate) whose own properties are String-keyed
+            // (`length`, `name`, `prototype` and its static members) or
+            // symbol-keyed static members: a String key reads and writes
+            // only the names it admits (10.1.8.1 [[Get]], 10.1.9.2
+            // OrdinarySet, 10.1.6.3). Its unknown-key read takes the shaped
+            // stores too (`class_any_read`). A key that may be `__proto__`
+            // keeps every member.
+            Key::Any(s)
+                if s != 0
+                    && !self.unit_mode
+                    && matches!(self.toks[t as usize], TokKind::ClassObj(_))
+                    && !self.key_may_name_str(key, "__proto__") =>
+            {
+                Some(s)
+            }
             _ => None,
         }
     }
@@ -142,14 +159,24 @@ impl Model {
                 self.edge(v, n);
             }
         }
+        // CLASS-SHAPE: an unknown String key may spell any name a shaped
+        // store wrote (`key_store_node` adds those made later).
+        for (_, w, store) in self.shaped_of.get(&t).cloned().unwrap_or_default() {
+            if store {
+                self.edge(w, n);
+            }
+        }
         n
     }
 
     /// The own-field values a computed-key read of `t` sees.
     pub fn key_fields(&mut self, t: Tok, key: Key) -> NodeId {
-        let split = self
-            .shape_splits(t, key)
-            .or_else(|| self.global_read_split(t, key));
+        let split = match key {
+            // A prototype lookup reaching this link has already found the
+            // excluded names on a nearer holder. Read named fields separately.
+            Key::Any(s) if s != 0 && !self.key_shapes[s as usize].except.is_empty() => Some(s),
+            _ => self.shape_splits(t, key).or_else(|| self.global_read_split(t, key)),
+        };
         let Some(s) = split else {
             return match key {
                 Key::Named(a) => self.field_r(t, a),
@@ -210,8 +237,15 @@ impl Model {
             let numeric = self.numeric_field(t);
             self.edge(n, numeric);
         }
+        // Rule PROTO-SET: a [[Set]] under `"__proto__"` runs the
+        // `%Object.prototype%` setter and makes no own property (ECMA-262
+        // B.2.2.1.2); where it may make one, the key is known to spell it
+        // and `store_into` stores under the name (`realm_set_skip`).
         for a in self.field_keys.get(&t).cloned().unwrap_or_default() {
-            if self.key_may_name(key, a) && !self.final_class_proto(t, a) {
+            if self.key_may_name(key, a)
+                && !self.final_class_proto(t, a)
+                && !self.is_proto_key(Key::Named(a))
+            {
                 let f = self.field(t, a);
                 self.edge(n, f);
             }
@@ -222,6 +256,10 @@ impl Model {
             }
         }
         self.shaped_of.entry(t).or_default().push((s, n, true));
+        // CLASS-SHAPE: the class constructor's unknown-key read.
+        if let Some(&w) = self.class_any_reads.get(&t) {
+            self.edge(n, w);
+        }
         // ENUM3: a computed key a for-in over `t` may enumerate.
         if let Some(&w) = self.enum_key_watch.get(&t) {
             self.edge(n, w);
@@ -241,7 +279,8 @@ impl Model {
         let Some(v) = self.shaped_of.get(&t).cloned() else {
             return;
         };
-        let fixed = self.final_class_proto(t, a);
+        // Rule PROTO-SET (`key_store_node`): no shaped store writes `__proto__`.
+        let fixed = self.final_class_proto(t, a) || self.is_proto_key(Key::Named(a));
         for (s, w, store) in v {
             if self.key_may_name(Key::Any(s), a) {
                 match store {

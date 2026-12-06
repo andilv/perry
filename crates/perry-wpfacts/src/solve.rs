@@ -17,6 +17,7 @@ pub(crate) mod map_vals;
 mod not_error;
 mod own_read;
 mod proto_first;
+mod proto_setter;
 mod range_inputs;
 mod record_entry;
 mod shadow;
@@ -79,9 +80,6 @@ fn index_has_numeric_key(prim: u16) -> bool {
     prim & (prim::NUM | prim::BIGINT) != 0
 }
 
-/// How many times the work bound a widened solve may use before it stops.
-const WIDENED_WORK: u64 = 1000;
-
 mod fixpoint;
 mod implicit;
 pub(crate) use implicit::implsrc_on;
@@ -125,22 +123,23 @@ impl Model {
         }
         self.add_tokens_s(n, Tokens::Slice(toks), prim, strs);
     }
-    /// The work bound (`FactsConfig::max_work`, 0 = none). Past it a
-    /// whole-program solve (`Model::widen`) is widened (`bind_layout`: no
-    /// new calling contexts) and goes on to its fixpoint; past `WIDENED_WORK` times it, or past it
-    /// at all per unit, the solve stops and claims nothing.
+    /// Past one of the precise solve's deterministic bounds: work, nodes or
+    /// points-to entries. Each selects the finite fallback (the owner of the
+    /// graph regenerates it), instead of a program without facts.
+    pub(crate) fn work_exceeded(&self) -> bool {
+        (self.max_work != 0 && self.work.get() > self.max_work)
+            || (self.max_nodes != 0 && self.nodes.len() > self.max_nodes)
+            || (self.max_pts != 0 && self.pts_entries > self.max_pts)
+    }
+
+    /// Stop the precise graph. Its owner regenerates from the semantic
+    /// inputs after dropping the graph, including pending notifications.
     pub(crate) fn past_work_bound(&mut self) -> bool {
-        if self.max_work == 0 || self.work.get() <= self.max_work {
-            return false;
-        }
-        self.widened = self.widen;
-        if !self.widen {
+        let over = self.work_exceeded();
+        if over {
             self.aborted = true;
-        } else if self.work.get() > self.max_work.saturating_mul(WIDENED_WORK) {
-            self.aborted = true;
-            self.widened_stop = true;
         }
-        self.aborted
+        over
     }
 
     /// A string that is no copy of another node's is any string
@@ -385,6 +384,7 @@ impl Model {
                 | Cons::Fulfil { .. }
                 | Cons::Falsy { .. }
                 | Cons::NotBuffer { .. }
+                | Cons::CallableValues { .. }
                 | Cons::StackOverride { .. }
                 | Cons::NotObjectProto { .. }
                 | Cons::NotError { .. }
@@ -398,6 +398,7 @@ impl Model {
                 | Cons::SpreadForeign { .. }
                 | Cons::TypeIs { .. }
                 | Cons::Objects { .. }
+                | Cons::Brand { .. }
                 | Cons::NotUndefined { .. }
                 | Cons::TopSink { .. }
                 | Cons::RuntimeStore { .. }
@@ -1226,6 +1227,9 @@ impl Model {
                 // an operation through it is on it alone, and the lookups
                 // that pass it ask it under its identity
                 // (`builtins::intrinsic_miss_on`).
+                // An own descriptor observes only the declared holder.
+                TokKind::NativeProto(..) if matches!(c, Cons::OwnDescriptor { .. })
+                    && builtins::descriptor_prototype(self, *t).is_some() => {}
                 TokKind::NativeProto(..) if builtins::realm_proto_of(self, *t).is_some() => {}
                 TokKind::NativeProto(..) => native = true,
                 _ => {}

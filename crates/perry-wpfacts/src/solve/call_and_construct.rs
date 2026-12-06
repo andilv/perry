@@ -23,13 +23,19 @@ impl Model {
     /// Run `f` as the native `native` dispatched at `call`: a value it hands
     /// to unknown code may run there, throwing into the call's region
     /// (`Model::cur_native_call`); a STOP report names the native.
+    /// `recv`: the receiver the native runs on, when one token (NATIVE-RUN:
+    /// a runtime object's run keeps its own widened nodes).
     pub(crate) fn native_frame<R>(
         &mut self,
         call: CallId,
         native: Option<Tok>,
+        recv: Option<Tok>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let prev = self.cur_native_call.replace(call);
+        if let Some(t) = native {
+            self.native_callees.push((call, t, recv));
+        }
         let pushed = native.is_some_and(|t| {
             self.stop_top
                 .as_mut()
@@ -41,6 +47,9 @@ impl Model {
             if let Some(s) = self.stop_top.as_mut() {
                 s.natives.pop();
             }
+        }
+        if native.is_some() {
+            self.native_callees.pop();
         }
         self.cur_native_call = prev;
         r
@@ -118,7 +127,16 @@ impl Model {
         } else {
             call
         };
-        let native = self.native_frame(call, Some(t), |m| m.native_call(call, t, this_tok));
+        // A summarized parent's realm member called on a receiver: the
+        // parent's summary (`summarized_member_call`).
+        if let Some(o) = this_tok {
+            if self.with_b(|m| builtins::summarized_member_call(m, t, o, call)) {
+                return;
+            }
+        }
+        let native = self.native_frame(call, Some(t), this_tok, |m| {
+            m.native_call(call, t, this_tok)
+        });
         if native {
             return;
         }
@@ -200,7 +218,9 @@ impl Model {
                 if let Some(s) = m.stop_top.as_mut() {
                     s.natives.push((call, t));
                 }
+                m.native_callees.push((call, t, this_tok));
                 builtins::call_builtin_ns(m, ns, call);
+                m.native_callees.pop();
                 if let Some(s) = m.stop_top.as_mut() {
                     s.natives.pop();
                 }
@@ -942,7 +962,7 @@ impl Model {
     /// it; `None`: any element.
     pub(crate) fn rest_elem_node(&mut self, arr_node: NodeId, at: Option<u32>) -> NodeId {
         let ek = match at {
-            Some(i) => Key::Named(self.atom(&format!("[[Index{i}]]"))),
+            Some(i) => Key::Named(self.internal_atom(&format!("[[Index{i}]]"))),
             None => self.elem_key(),
         };
         // Elements of whatever array the node holds: a store relay. A rest
@@ -1016,6 +1036,17 @@ impl Model {
             let f = builtins::global_field(self, g, a);
             self.cons(f, Cons::New { call });
         }
+        // HOSTCTOR: a provider global whose value declares its [[Construct]]
+        // (`new Element()`): `new` of every value the global holds
+        // (`host::effects::global_load`: the provider's interface object and
+        // what the program stored over it). Perry's by-name model does not
+        // run: the provider declared the global.
+        if crate::host::construct::global_entry(&name).is_some() {
+            let v = self.node_l("host-global-new");
+            crate::host::effects::global_load(self, &name, v);
+            self.cons(v, Cons::New { call });
+            return;
+        }
         self.with_native(call, |m, call| builtins::construct_named(m, &name, call));
     }
 
@@ -1030,6 +1061,13 @@ impl Model {
             NO_CTX
         } else {
             call
+        };
+        // Finite fallback: a birth context is a program call or `BORN`
+        // (`fallback_origin`), whichever call (a forwarded Proxy construct,
+        // a made call) the birth happened under.
+        let call = match call {
+            _ if self.finite_fallback && (call as usize) < self.calls.len() => self.fallback_origin(call),
+            _ => call,
         };
         let k = TokKind::Obj(tm, call);
         if let Some(&t) = self.tok_index.get(&k) {
@@ -1152,15 +1190,69 @@ impl Model {
             // A realm constructor whose declaration says what `new` does
             // (declared at the body its dispatch arm calls): the declaration
             // runs, as for a global constructor by name. Any value of it
-            // (`const S = inspector.Session; new S()`) is that constructor.
+            // (`const S = inspector.Session; new S()`, `const FR =
+            // global.FinalizationRegistry; new FR(cb)`) is that constructor:
+            // perry-runtime constructs a global constructor's value with the
+            // factory its by-name form calls (class_registry/construct/
+            // builtin.rs, builtin_alias_construct.rs).
             TokKind::BuiltinFn(Native::Member { identity, .. })
-                if !self.unit_mode && builtins::declared_construct(identity).is_some() =>
+                if !self.unit_mode && builtins::declared_super_construct(identity).is_some() =>
             {
-                let e = builtins::declared_construct(identity).expect("guarded");
+                let e = builtins::declared_super_construct(identity).expect("guarded");
                 self.diagnostic_callee(call, t);
                 self.with_native(call, |m, call| builtins::run_construct(m, e, call));
             }
+            // Rule NEWNATIVE: a constructible native function whose body the
+            // runtime declares without naming `this` or the callee
+            // (`constructible = true`, `Error.prepareStackTrace`): `new`
+            // allocates an ordinary object with prototype `Get(F,
+            // "prototype")` (ECMA-262 10.2.2 steps 3, 10.1.13), runs the
+            // declared body, and yields the body's object result, else that
+            // object (step 10-12).
+            TokKind::BuiltinFn(Native::Member { identity, holder: None })
+                if !self.unit_mode
+                    && builtins::native_constructible(self, t)
+                    && builtins::declared_static(identity).is_some() =>
+            {
+                let e = builtins::declared_static(identity).expect("guarded");
+                self.diagnostic_callee(call, t);
+                let inst = builtins::native_new_instance(self, call);
+                let held = self.node_l("native-new-instance");
+                self.add_tok(held, inst);
+                let pr = self.new_target_proto(call, t);
+                self.cons(held, Cons::ProtoFrom { src: pr });
+                self.add_tok(c.ret, inst);
+                let made = self.node_l("native-new-body-result");
+                if let Some(call2) = self.solver_call_keyed(
+                    call,
+                    (crate::summary::MK_NATIVE_NEW, t, 0),
+                    None,
+                    CallSite {
+                        ret: made,
+                        this: ThisArg::Tok(inst),
+                        ..c.clone()
+                    },
+                ) {
+                    self.with_native(call2, |m, call2| builtins::run_function(m, e, call2));
+                    self.cons(made, Cons::Objects { dst: c.ret });
+                }
+            }
             TokKind::Top | TokKind::BuiltinFn(_) => {
+                // The realm's own global constructor as a value
+                // (`new util.TextEncoder()`: node:util's export is the
+                // global's value): its [[Construct]] is the intrinsic's, the
+                // one `new TextEncoder()` runs (`construct_realm`).
+                if let TokKind::BuiltinFn(Native::Member { identity, holder: None }) =
+                    self.toks[t as usize]
+                {
+                    if !self.unit_mode && builtins::realm_global_constructor(identity) {
+                        self.diagnostic_callee(call, t);
+                        self.with_native(call, |m, call| {
+                            builtins::construct_realm(m, identity, call, false)
+                        });
+                        return;
+                    }
+                }
                 if t == TOP {
                     self.top_calls += 1;
                 }
@@ -1201,8 +1293,8 @@ impl Model {
                 if t == TOP {
                     self.add_tok(c.ret, TOP);
                 } else {
-                    self.add_top(c.ret, |_| {
-                        "`new` of an opaque builtin function value".into()
+                    self.add_top(c.ret, |m| {
+                        format!("`new` of an opaque builtin function value {}", m.tok_name(t))
                     });
                 }
             }
@@ -1240,6 +1332,15 @@ impl Model {
             }
             TokKind::Builtin(ns) => {
                 self.with_native(call, |m, call| builtins::new_builtin_ns(m, ns, call))
+            }
+            // HOSTCTOR: a host interface object that declares its
+            // [[Construct]]: a fresh platform object of `I.prototype`
+            // (`host::construct`). Without a declaration nothing flows, as
+            // before.
+            TokKind::Obj(..) if crate::host::construct::entry(self, t).is_some() => {
+                let e = crate::host::construct::entry(self, t).expect("guarded");
+                self.diagnostic_callee(call, t);
+                self.with_native(call, |m, call| crate::host::construct::construct(m, e, call));
             }
             _ => {}
         }

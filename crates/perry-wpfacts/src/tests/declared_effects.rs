@@ -55,6 +55,7 @@ fn open_keeps_the_hand_arm_species_of_the_receiver_runs() {
             of,
             args: Cow::Borrowed(&[]),
             elems: Cow::Borrowed(&[]),
+            indices: false,
         })
     };
     assert!(interpretable(&[species(this.clone())]));
@@ -299,4 +300,73 @@ fn sort_default_coerces_elements() {
         "{}",
         pf.dump_text()
     );
+}
+
+#[test]
+fn set_difference_calls_the_captured_set_record_on_direct_and_extracted_calls() {
+    for call in ["s.difference(other)", "f.call(s, other)"] {
+        let pf = facts(&format!(r#"
+            class Entry {{ mark = 0; }}
+            class Trace {{ readSize = 1; readHas = 2; readKeys = 3; }}
+            const trace = new Trace();
+            class Other {{
+                receiver = 1;
+                get size() {{ return trace.readSize; }}
+                get has() {{
+                    console.log(trace.readHas);
+                    return function(this: any, v: any) {{ console.log(this.receiver, v.mark); return false; }};
+                }}
+                get keys() {{ console.log(trace.readKeys); return function() {{ return {{ next() {{ return {{ done: true, value: 0 }}; }} }}; }}; }}
+            }}
+            const other = new Other();
+            const s: any = new Set([new Entry()]);
+            const f = s.difference;
+            const result = {call};
+            result.forEach((v: any) => console.log(v.mark));
+        "#));
+        for key in ["readSize", "readHas", "readKeys"] {
+            holds(&pf, key, &["Trace"]);
+        }
+        if call == "f.call(s, other)" {
+            for site in sites(&pf, "call") {
+                assert!(!site.top);
+                assert_eq!(site.receivers, ["builtin-fn:Set.prototype.difference"]);
+            }
+        }
+        holds(&pf, "receiver", &["Other"]);
+        holds(&pf, "mark", &["Entry"]);
+    }
+}
+
+#[test]
+fn set_union_steps_the_iterator_returned_by_keys() {
+    let pf = facts(r#"
+        class Entry { mark = 0; }
+        class Step {
+            value = new Entry();
+            constructor(public finished: boolean) {}
+            get done() { return this.finished; }
+        }
+        class Iter {
+            cursor = 0;
+            next() {
+                const done = this.cursor > 0;
+                this.cursor = 1;
+                return new Step(done);
+            }
+        }
+        class Other {
+            owner = 0;
+            size = 0;
+            has(v: any) { return false; }
+            keys() { console.log(this.owner); return new Iter(); }
+        }
+        const s: any = new Set();
+        const result = s.union(new Other());
+        result.forEach((v: any) => console.log(v.mark));
+    "#);
+    holds(&pf, "owner", &["Other"]);
+    holds(&pf, "cursor", &["Iter"]);
+    holds(&pf, "finished", &["Step"]);
+    holds(&pf, "mark", &["Entry"]);
 }

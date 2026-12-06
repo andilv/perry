@@ -125,6 +125,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         | Cons::Fulfil { dst }
         | Cons::Falsy { dst }
         | Cons::NotBuffer { dst, .. }
+        | Cons::CallableValues { dst }
         | Cons::StackOverride { dst }
         | Cons::NotObjectProto { dst }
         | Cons::NotError { dst, .. }
@@ -138,6 +139,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
  | Cons::SpreadForeign { dst, .. }
         | Cons::TypeIs { dst, .. }
         | Cons::Objects { dst }
+        | Cons::Brand { dst, .. }
         | Cons::NotUndefined { dst } => Use::To(dst),
         Cons::RetInto { call, .. } | Cons::ArgInto { call, .. } => {
             let ret = m.calls[call as usize].ret;
@@ -167,6 +169,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons) -> Use {
         | Cons::ElemUndef { .. }
         | Cons::LenIndex { .. }
         | Cons::LenPermuted { .. }
+        | Cons::CopyLen { .. }
         | Cons::ArrayLenArg { .. }
         | Cons::CaseMap { .. }
         | Cons::ConsoleFormat { .. }

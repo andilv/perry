@@ -140,6 +140,7 @@ pub(crate) fn solve(m: &mut Model) {
                     | Cons::Fulfil { dst }
                     | Cons::Defined { dst }
                     | Cons::NotBuffer { dst, .. }
+                    | Cons::CallableValues { dst }
                     | Cons::StackOverride { dst }
                     | Cons::NotObjectProto { dst }
                     | Cons::NotError { dst, .. }
@@ -154,6 +155,7 @@ pub(crate) fn solve(m: &mut Model) {
                     | Cons::NotUndefined { dst }
                     | Cons::Falsy { dst }
                     | Cons::Objects { dst }
+                    | Cons::Brand { dst, .. }
                         if filters =>
                     {
                         f(src, *dst)

@@ -25,6 +25,7 @@ impl Model {
             Cons::IndexKept => format!("indexkept {n}"),
             Cons::LenIndex { lo, hi } => format!("lenindex {n} {lo} {hi}"),
             Cons::LenPermuted { t } => format!("lenpermuted {n} {t}"),
+            Cons::CopyLen { out } => format!("copylen {n} {out}"),
             Cons::ClassBindingGet { dst } => format!("classbindingget {n} {dst}"),
             Cons::ClassBindingSet { src } => format!("classbindingset {n} {src}"),
             Cons::CjsPublish { dst } => format!("cjspublish {n} {dst}"),
@@ -102,11 +103,13 @@ impl Model {
             Cons::TypeIs { mask, dst } => format!("typeis {n} {mask:#x} {dst}"),
             Cons::NotBuffer { shared, dst } => format!("notbuffer {n} {dst} shared={shared}"),
             Cons::NotRegExp { dst } => format!("notregexp {n} {dst}"),
+            Cons::CallableValues { dst } => format!("callablevalues {n} {dst}"),
             Cons::StackOverride { dst } => format!("stackoverride {n} {dst}"),
             Cons::NotObjectProto { dst } => format!("notobjectproto {n} {dst}"),
             Cons::NotError { hook, dst } => format!("noterror {n} {hook} {dst}"),
             Cons::ProtoObjects { dst } => format!("protoobjects {n} {dst}"),
             Cons::Objects { dst } => format!("objects {n} {dst}"),
+            Cons::Brand { proto, dst } => format!("brand {n} {dst} proto={proto}"),
             Cons::TopIfAny { dst, from, reason } => format!(
                 "topifany {n} {dst} {from} {}",
                 reason.map_or(-1, |r| r as i64)

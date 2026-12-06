@@ -407,6 +407,7 @@ pub(in crate::codegen) fn compile_static_method(
         imported_func_param_counts: &cross_module.imported_func_param_counts,
         imported_func_has_rest: &cross_module.imported_func_has_rest,
         imported_func_synthetic_arguments: &cross_module.imported_func_synthetic_arguments,
+        imported_func_rest_and_arguments: &cross_module.imported_func_rest_and_arguments,
         method_param_counts: &cross_module.method_param_counts,
         method_has_rest: &cross_module.method_has_rest,
         method_has_synthetic_arguments: &cross_module.method_has_synthetic_arguments,
@@ -595,6 +596,9 @@ pub(in crate::codegen) fn compile_static_method(
         late_exposed_buffer_locals: native_facts.late_exposed_buffer_locals(),
         buffer_alias_scopes,
     };
+    if perry_hir::analysis::body_reads_new_target(&f.body) {
+        crate::codegen::new_target::bind_own(&mut ctx, None);
+    }
     crate::codegen::arguments::materialize_arguments_object(
         &mut ctx,
         &f.params,

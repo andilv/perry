@@ -1543,6 +1543,7 @@ pub(super) fn compile_function(
         imported_func_param_counts: &cross_module.imported_func_param_counts,
         imported_func_has_rest: &cross_module.imported_func_has_rest,
         imported_func_synthetic_arguments: &cross_module.imported_func_synthetic_arguments,
+        imported_func_rest_and_arguments: &cross_module.imported_func_rest_and_arguments,
         method_param_counts: &cross_module.method_param_counts,
         method_has_rest: &cross_module.method_has_rest,
         method_has_synthetic_arguments: &cross_module.method_has_synthetic_arguments,
@@ -1744,6 +1745,11 @@ pub(super) fn compile_function(
             .extend(super::signature_entry::param_range_facts(f, plan));
     }
     let wrapper_name = format!("__perry_wrap_{}", public_llvm_name);
+    if perry_hir::analysis::body_reads_new_target(&f.body) {
+        let constructible = !f.is_async && !f.is_generator;
+        let published = constructible.then_some(wrapper_name.as_str());
+        crate::codegen::new_target::bind_own(&mut ctx, published);
+    }
     super::arguments::materialize_arguments_object(
         &mut ctx,
         &f.params,

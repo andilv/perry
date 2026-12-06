@@ -34,6 +34,7 @@ impl Model {
             | Cons::CjsPublish { .. }
             | Cons::LenIndex { .. }
             | Cons::LenPermuted { .. }
+            | Cons::CopyLen { .. }
             | Cons::IndexHole { .. }
             | Cons::IndexHoleIn { .. }
             | Cons::IndexKept { .. }
@@ -77,6 +78,8 @@ impl Model {
             | Cons::TypeIs { .. }
             | Cons::ProtoObjects { .. }
             | Cons::NotBuffer { .. }
+            | Cons::Brand { .. }
+            | Cons::CallableValues { .. }
             | Cons::StackOverride { .. }
             | Cons::NotObjectProto { .. }
             | Cons::NotError { .. }

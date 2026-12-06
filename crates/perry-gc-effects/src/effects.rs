@@ -151,7 +151,7 @@ pub fn natives(manifest: &str) -> Result<Vec<Native>> {
 fn species(o: &RealmOperand) -> bool {
     match o {
         RealmOperand::Species { .. } => true,
-        RealmOperand::Union(members) => members.iter().any(species),
+        RealmOperand::Union(members) | RealmOperand::Or(members) => members.iter().any(species),
         _ => false,
     }
 }
@@ -163,7 +163,7 @@ fn fresh(o: &RealmOperand) -> bool {
         RealmOperand::Fresh { .. }
         | RealmOperand::Promise { .. }
         | RealmOperand::FreshByTag { .. } => true,
-        RealmOperand::Union(members) => members.iter().any(fresh),
+        RealmOperand::Union(members) | RealmOperand::Or(members) => members.iter().any(fresh),
         _ => false,
     }
 }
@@ -178,21 +178,26 @@ fn runs_code(e: &RealmEffect) -> bool {
         | RealmEffect::Escapes(_)
         | RealmEffect::AsyncResource(_)
         | RealmEffect::Open => true,
-        RealmEffect::Returns(o) => species(o),
+        RealmEffect::Returns(o) | RealmEffect::Throws(o) => species(o),
         // A comparison runs no program code.
-        RealmEffect::StoresFresh | RealmEffect::Identity(_) | RealmEffect::StoresBytes(_) => false,
+        // [[SetPrototypeOf]] of an ordinary object reads and calls nothing.
+        RealmEffect::StoresFresh
+        | RealmEffect::Identity(_)
+        | RealmEffect::StoresBytes(_)
+        | RealmEffect::SetsProto { .. } => false,
     }
 }
 
 fn keeps(e: &RealmEffect) -> bool {
     match e {
         RealmEffect::Stores { .. }
+        | RealmEffect::SetsProto { .. }
         | RealmEffect::StoresFresh
         | RealmEffect::Escapes(_)
         | RealmEffect::AsyncResource(_)
         | RealmEffect::Open => true,
 
-        RealmEffect::Returns(o) => fresh(o) || species(o),
+        RealmEffect::Returns(o) | RealmEffect::Throws(o) => fresh(o) || species(o),
         RealmEffect::Calls { args, this, .. } => species(this) || args.iter().any(species),
         RealmEffect::Reads(_)
         | RealmEffect::UtilFormat(_)
@@ -360,6 +365,9 @@ mod tests {
                     steps: Cow::Borrowed(&[]),
                 }),
                 args: Cow::Borrowed(&[]),
+                host: false,
+                if_callable: None,
+                construct: false,
             },
             wrong[0].clone(),
         ];
@@ -375,11 +383,13 @@ mod tests {
             elems: Cow::Borrowed(&[]),
             fields: Cow::Borrowed(&[]),
             slots: Cow::Borrowed(&[]),
+            optional: Cow::Borrowed(&[]),
         })];
         assert!(violations(&fresh, false, true).is_empty());
         let stores = [RealmEffect::Stores {
-            src: this(),
+            src: RealmOperand::Slot(this()),
             dst: this(),
+            interface: None,
         }];
         assert!(violations(&stores, false, true).is_empty());
         // `stores(fresh)` keeps values only in the call's own births.
@@ -401,6 +411,9 @@ mod tests {
             callee: slot(RealmSlotRoot::Arg(0)),
             this: RealmOperand::Prim(Cow::Borrowed(&[RealmPrim::Undefined])),
             args: Cow::Borrowed(&[]),
+            host: false,
+            if_callable: None,
+            construct: false,
         };
         let returns =
             |n| RealmEffect::Returns(RealmOperand::Slot(slot(RealmSlotRoot::Returned(n))));
@@ -419,8 +432,9 @@ mod tests {
         };
         assert!(ok(&[call.clone(), coerce]).is_ok());
         let store = RealmEffect::Stores {
-            src: this(),
+            src: RealmOperand::Slot(this()),
             dst: slot(RealmSlotRoot::Returned(0)),
+            interface: None,
         };
         assert!(ok(&[call, store])
             .unwrap_err()
@@ -440,6 +454,7 @@ mod tests {
             of: this(),
             args: Cow::Borrowed(&[]),
             elems: Cow::Borrowed(&[]),
+            indices: false,
         });
         assert!(violations(&[made], true, true).is_empty());
     }

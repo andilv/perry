@@ -54,6 +54,7 @@ pub fn map_cons(
         Meta { op, reason } => Meta { op, reason },
         LenIndex { lo, hi } => LenIndex { lo, hi },
         LenPermuted { t } => LenPermuted { t },
+        CopyLen { out } => CopyLen { out },
         ClassBindingGet { dst } => ClassBindingGet { dst: n(dst) },
         ClassBindingSet { src } => ClassBindingSet { src: n(src) },
         CjsPublish { dst } => CjsPublish { dst: n(dst) },
@@ -164,6 +165,7 @@ pub fn map_cons(
             shared,
             dst: n(dst),
         },
+        CallableValues { dst } => CallableValues { dst: n(dst) },
         StackOverride { dst } => StackOverride { dst: n(dst) },
         NotObjectProto { dst } => NotObjectProto { dst: n(dst) },
         NotError { hook, dst } => NotError {
@@ -171,6 +173,7 @@ pub fn map_cons(
             dst: n(dst),
         },
         Objects { dst } => Objects { dst: n(dst) },
+        Brand { proto, dst } => Brand { proto, dst: n(dst) },
         TopIfAny { dst, from, reason } => TopIfAny {
             dst: n(dst),
             from: n(from),
@@ -791,6 +794,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | Fulfil { .. }
             | Falsy { .. }
             | NotBuffer { .. }
+            | CallableValues { .. }
             | StackOverride { .. }
             | NotObjectProto { .. }
             | NotError { .. }
@@ -804,6 +808,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | SpreadForeign { .. }
             | TypeIs { .. }
             | Objects { .. }
+            | Brand { .. }
             | NotUndefined { .. }
             | Hard { .. }
             | Miss { .. }

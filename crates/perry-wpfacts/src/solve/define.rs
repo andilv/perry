@@ -238,7 +238,9 @@ impl Model {
                     let star = self.atom(crate::STAR_KEY);
                     self.define_on.insert((d.o, star, true));
                     for t in self.nodes[d.o as usize].pts.to_sorted() {
-                        self.define_any_old(d, t);
+                        if !self.define_shaped_key(d, t) {
+                            self.define_any_old(d, t);
+                        }
                     }
                     return;
                 }
@@ -279,13 +281,17 @@ impl Model {
                         }
                     }
                 }
-                false if d.desc == NO_NODE && self.ordinary_symbol_holder(t)
+                false if d.desc == NO_NODE && self.exact_key_define_holder(t)
                     && self.const_str_keys(d.key).is_some() => {
                     for a in self.const_str_keys(d.key).unwrap() {
                         self.ordinary_define_part(d, t, Key::Named(a));
                     }
                 }
-                false => self.define_any_old(d, t),
+                false => {
+                    if !self.define_shaped_key(d, t) {
+                        self.define_any_old(d, t);
+                    }
+                }
             }
         }
         let Some(g) = glob else {
@@ -370,6 +376,87 @@ impl Model {
         !self.unit_mode && matches!(self.toks[t as usize], TokKind::Obj(tm, _)
             if matches!(self.tmpls[tm as usize].kind,
                 TmplKind::Class { .. } | TmplKind::Lit { .. } | TmplKind::ObjCreate { .. } | TmplKind::FnInst { .. }))
+    }
+
+    /// Rule DEFKEY-PROTO: a receiver on which a define whose key node holds
+    /// finitely many String constants (`const_str_keys`) defines each of
+    /// them by name, as a define under a literal key does: an ordinary
+    /// object of the program (`ordinary_symbol_holder`) and a class
+    /// prototype (an ordinary object, made by OrdinaryObjectCreate in
+    /// ClassDefinitionEvaluation, ECMA-262 15.7.14). ToPropertyKey of a
+    /// String is that String (7.1.19), so `Object.defineProperty(o, k, d)`
+    /// creates or replaces the own property under one of the constants
+    /// (20.1.2.4 -> 7.3.8 -> 10.1.6.3) and writes no other key. (A
+    /// decorator helper's `__defProp(target, key, desc)`, its key a
+    /// parameter that holds one member name per call, took the any-key
+    /// path on a class prototype: every decorated member's value under
+    /// every key of the prototype.) Rule DEFKEY-CLASS: a class constructor
+    /// too, a function object (15.7.14 ClassDefinitionEvaluation, 10.2.3
+    /// OrdinaryFunctionCreate) whose [[DefineOwnProperty]] is the ordinary
+    /// one (10.2: only [[Call]] and [[Construct]] are its own), as rule
+    /// CLASS-SHAPE splits it for a shaped key.
+    fn exact_key_define_holder(&self, t: Tok) -> bool {
+        self.ordinary_symbol_holder(t)
+            || (!self.unit_mode
+                && matches!(self.toks[t as usize], TokKind::Proto(_) | TokKind::ClassObj(_)))
+    }
+
+    /// Rule DEF-SHAPE: `Object.defineProperty(o, k, d)` (direct or a value
+    /// call) whose key node holds Strings of known shape only (`key_entry_shapes`:
+    /// constants and solver prefix, suffix, infix and exclusion entries, rule
+    /// M3), beside `undefined`, `null` and the Booleans (rule K8). ToPropertyKey
+    /// of a String is that String and of the others their names (ECMA-262
+    /// 7.1.19, 7.1.17), so the define creates or replaces the one own property
+    /// under a name the key spells (20.1.2.4 -> 7.3.8 -> 10.1.6.3
+    /// ValidateAndApplyPropertyDescriptor) and writes no other key: a
+    /// constant defines by name, an entry of a shape under that shape (the
+    /// store `o[k] = v` under the same key takes, `key_store_node`), never
+    /// under any key. Taken for a data define (no `get` or `set` that may
+    /// hold a function; the rule runs again as they grow and then adds the
+    /// any-key path) on a receiver every shape splits (`shape_splits`);
+    /// any other define keeps `define_any_old`. True when taken.
+    fn define_shaped_key(&mut self, d: DefineAny, t: Tok) -> bool {
+        if self.unit_mode
+            || d.accessor
+            || self.may_hold_callable(d.get)
+            || self.may_hold_callable(d.set)
+        {
+            return false;
+        }
+        let Some(entries) = self.key_entry_shapes(d.key) else {
+            return false;
+        };
+        let mut keys = Vec::with_capacity(entries.len() + 4);
+        for (a, s) in entries {
+            if !self.atom_is_mark(a) {
+                keys.push(Key::Named(a));
+                continue;
+            }
+            if self.shape_splits(t, Key::Any(s)).is_none() {
+                return false;
+            }
+            keys.push(Key::Any(s));
+        }
+        let p = self.nodes[d.key as usize].prim;
+        for (bit, n) in [
+            (prim::UNDEF, "undefined"),
+            (prim::NULL, "null"),
+            (prim::TRUE, "true"),
+            (prim::FALSE, "false"),
+        ] {
+            if p & bit != 0 {
+                keys.push(Key::Named(self.atom(n)));
+            }
+        }
+        // A named part on a receiver with no shaped part: the DEFKEY-PROTO
+        // receivers only, as the define under String constants takes them.
+        if !keys.iter().any(|k| matches!(k, Key::Any(_))) && !self.exact_key_define_holder(t) {
+            return false;
+        }
+        for key in keys {
+            self.ordinary_define_part(d, t, key);
+        }
+        true
     }
 
     fn ordinary_define_part(&mut self, d: DefineAny, t: Tok, key: Key) {
@@ -690,22 +777,41 @@ impl Model {
             && matches!(self.toks[t as usize],
                 TokKind::Builtin(ns) if crate::builtins::realm_declares_own_props(ns));
         if host {
-            if let Some(&h) = self.define_any_host.get(&d.id()) {
+            // ToPropertyKey (7.1.19) of a key that holds only finitely many
+            // String constants is one of them (`const_str_keys`): the define
+            // replaces the own property under that key alone, one store per
+            // constant. Any other key stores under any key. The key node
+            // only grows: a later non-constant adds the any-key store, the
+            // named ones kept beside it.
+            let keys: Vec<Option<Atom>> = match self.const_str_keys(d.key) {
+                Some(atoms)
+                    if atoms
+                        .iter()
+                        .all(|&a| self.atoms[a as usize] != crate::STAR_KEY) =>
+                {
+                    atoms.into_iter().map(Some).collect()
+                }
+                _ => vec![None],
+            };
+            for a in keys {
+                if let Some(&h) = self.define_any_host.get(&(d.id(), a)) {
+                    self.add_tok(h, t);
+                    continue;
+                }
+                let h = self.node_l("define-any-host");
+                self.define_any_host.insert((d.id(), a), h);
                 self.add_tok(h, t);
-                return;
+                let key = a.map_or_else(Key::any, Key::Named);
+                self.cons(
+                    h,
+                    Cons::Store {
+                        key,
+                        src: d.value,
+                        site: d.site,
+                        region: self.thrown,
+                    },
+                );
             }
-            let h = self.node_l("define-any-host");
-            self.define_any_host.insert(d.id(), h);
-            self.add_tok(h, t);
-            self.cons(
-                h,
-                Cons::Store {
-                    key: Key::any(),
-                    src: d.value,
-                    site: d.site,
-                    region: self.thrown,
-                },
-            );
             return;
         }
         if let Some(&h) = self.define_any_old.get(&d.id()) {

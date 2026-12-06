@@ -106,7 +106,7 @@ pub(crate) fn enum_free_seed(m: &Model, from: Tok) -> bool {
 pub(crate) fn enum_top_written_any(m: &mut Model, of: Tok, dst: NodeId) {
     let star = m.atom(crate::STAR_KEY);
     if !locked_chain_read(m, of, star) {
-        any_written(m, dst);
+        super::super::native_protocol::enumerable_native_read(m, star, dst);
     }
 }
 
@@ -114,9 +114,7 @@ pub(crate) fn enum_top_written_any(m: &mut Model, of: Tok, dst: NodeId) {
 /// built-in object an enumerable-key read reads (`Model::enum_read_tok`):
 /// the opaque answer once the key is written there, a replay before.
 pub(crate) fn enum_top_written(m: &mut Model, a: Atom, dst: NodeId) {
-    if !intrinsic_miss(m, a, NativeMiss::Load(dst)) {
-        opaque_member(m, dst);
-    }
+    super::super::native_protocol::enumerable_native_read(m, a, dst);
 }
 
 pub(crate) fn builtin_proto_value(m: &mut Model, ns: Option<BuiltinNs>, dst: NodeId) {
@@ -162,15 +160,20 @@ pub(crate) fn ordinary_box(m: &Model, t: Tok) -> bool {
 /// ENUM1: an instance of a language builtin none of whose properties is
 /// enumerable: a `Map`, `Set`, `WeakMap`, `WeakSet` or `Promise` (ECMA-262
 /// 24.1.1.1, 24.2.2.1, 24.3.1.1, 24.4.1.1, 27.2.3.1: OrdinaryCreateFromConstructor
-/// with internal slots only, no own property; the properties of its
-/// prototype are non-enumerable, clause 18). A for-in over it visits only
-/// keys the program wrote on it or its chain, so `o[k]` of that for-in
-/// reads no builtin member. Not an iterator, an Error (the V8 `stack` own
-/// property), a typed array (its indices are enumerable) or a host object.
+/// with internal slots only, no own property), a `Date` (21.4.2.1: the same,
+/// slot [[DateValue]]) or a `RegExp` (22.2.3.1 RegExpAlloc: its one own
+/// property `lastIndex` is defined {[[Enumerable]]: false}); the properties
+/// of its prototype are non-enumerable, accessors included (clause 18). A
+/// for-in over it visits only keys the program wrote on it or its chain
+/// (perry-runtime `js_for_in_keys_value`: a Date's or RegExp's enumerable
+/// expandos), so `o[k]` of that for-in reads no builtin member. Not an
+/// iterator, an Error (the V8 `stack` own property), a typed array (its
+/// indices are enumerable) or a host object.
 pub(crate) fn enum_free_instance(m: &Model, t: Tok) -> bool {
     matches!(m.toks[t as usize], TokKind::Obj(tm, _)
         if matches!(m.tmpls[tm as usize].kind, TmplKind::BObj { what, .. }
-            if matches!(members::bobj_family(what), Family::Collection | Family::Promise)))
+            if matches!(members::bobj_family(what), Family::Collection | Family::Promise)
+                || matches!(what, "RegExp" | "Date")))
 }
 
 /// SKINROOT7: a built-in instance on a chain an enumerable-key read walks
@@ -185,10 +188,10 @@ pub(crate) fn enum_free_instance(m: &Model, t: Tok) -> bool {
 /// - `TypedArray`: own properties are the integer-indexed elements
 ///   (10.4.5.1 [[GetOwnProperty]]: {[[Enumerable]]: true}, a Number or
 ///   BigInt, 10.4.5.15 TypedArrayGetElement), nothing else (23.2.5.1);
-/// - the `enum_free_instance` kinds (Map, Set, WeakMap, WeakSet, Promise).
+/// - the `enum_free_instance` kinds (Map, Set, WeakMap, WeakSet, Promise,
+///   Date, RegExp).
 /// Not a host `Buffer` (Node's `Buffer.prototype` members are enumerable),
-/// not an Error, not a Date or RegExp (their prototype link is a
-/// `NativeProto` that `enum_free_ns` does not name), not a marker (it stands for a caller's value). A prototype
+/// not an Error, not a marker (it stands for a caller's value). A prototype
 /// the program gave the instance is the next link (`proto_node`); a
 /// program-made member of the built-in prototype is `enum_top_written`.
 pub(crate) fn enum_free_link_obj(m: &Model, t: Tok) -> bool {

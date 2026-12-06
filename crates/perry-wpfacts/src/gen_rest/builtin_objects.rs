@@ -50,17 +50,21 @@ impl<'a> Gen<'a> {
         let mi = fx.module;
         match e {
             // ------------------------------------------- builtin objects
+            // ECMA-262 26.1.1.1: the WeakRef keeps its target in
+            // [[WeakRefTarget]], the slot the realm declarations of the
+            // constructor (reached as a value) and of
+            // `WeakRef.prototype.deref` name (`islot(.., target)`).
             Expr::WeakRefNew(x) => {
                 let v = self.expr(fx, x);
                 let (t, n) = self.bobj(mi, "WeakRef");
-                let a = self.m.atom("#target");
+                let a = crate::builtins::internal_atom(&mut self.m, "target");
                 let f = self.m.field(t, a);
                 self.m.edge(v, f);
                 n
             }
             Expr::WeakRefDeref(x) => {
                 let r = self.expr(fx, x);
-                let a = self.m.atom("#target");
+                let a = crate::builtins::internal_atom(&mut self.m, "target");
                 let out = self.load(r, Key::Named(a));
                 self.m.add_prim(out, prim::UNDEF);
                 self.name_fold_call(r, "WeakRef", "deref", vec![], out);
@@ -172,7 +176,10 @@ impl<'a> Gen<'a> {
                 };
                 match self.for_in_key_of(mi, k).filter(|_| key.is_none()) {
                     Some(kp) => self.define_keyed(fx, on, kp, dn, r, accessor, own),
-                    None => self.define_property(fx, on, key, dn, r, accessor, own, Some(kn)),
+                    None => {
+                        let hidden = !accessor && self.non_enumerable_literal(mi, d);
+                        self.define_property(fx, on, key, dn, r, accessor, own, Some(kn), hidden);
+                    }
                 }
                 on
             }
@@ -264,7 +271,7 @@ impl<'a> Gen<'a> {
                 if let Some(props) = props {
                     let pv = self.expr(fx, props);
                     let descs = self.load(pv, Key::any());
-                    self.define_property(fx, n, None, descs, r, false, [None, None], None);
+                    self.define_property(fx, n, None, descs, r, false, [None, None], None, false);
                 }
                 n
             }
@@ -806,8 +813,7 @@ impl<'a> Gen<'a> {
                 self.m.add_tok(p, TOP);
                 p
             }
-            Expr::WebCryptoDigest { .. }
-            | Expr::WebCryptoImportKey { .. }
+            Expr::WebCryptoImportKey { .. }
             | Expr::WebCryptoExportKey { .. }
             | Expr::WebCryptoSign { .. }
             | Expr::WebCryptoVerify { .. }
@@ -865,6 +871,30 @@ impl<'a> Gen<'a> {
             | Expr::WorkerNew { is_eval: true, .. } => {
                 let name = variant_name(e);
                 self.fail_closed(fx, e, &name)
+            }
+            // CASCADE F3: `crypto.subtle.digest(algorithm, data)`
+            // (perry-stdlib webcrypto/digest.rs `js_webcrypto_digest`). The
+            // algorithm is a String, or an object whose `name` the runtime
+            // reads (`extract_hash_algo`: one [[Get]] of `name`, no
+            // coercion). The data's bytes are copied (`bytes_from_jsvalue`:
+            // a String's, a Buffer's or a typed array's payload; anything
+            // else is no bytes): no key of it is read, nothing of it is
+            // kept. The result is a fresh Promise that settles with a fresh
+            // Uint8Array of the digest (`alloc_uint8array_from_slice`) or
+            // rejects with a fresh DOMException (`reject_with_dom_exception`).
+            // No operand is written or handed to other code.
+            Expr::WebCryptoDigest { algo, data } => {
+                let a = self.expr(fx, algo);
+                let name = self.m.atom("name");
+                let _ = self.load(a, Key::Named(name));
+                let _ = self.expr(fx, data);
+                let (t, n) = self.bobj(mi, "TypedArray");
+                let fa = self.m.field_any(t);
+                self.m.add_prim(fa, prim::NUM);
+                let (p, reason) = self.promise_of_r(mi, n);
+                let (_, ex) = self.bobj(mi, "DOMException");
+                self.m.edge(ex, reason);
+                p
             }
             // `new Worker(filename, options)` (node:worker_threads Worker;
             // an eval-mode Worker runs JS SOURCE and stays unmodeled above:

@@ -435,6 +435,8 @@ pub enum Cons {
     /// primitive pass. The binding's other values pass all (a `Guard`,
     /// `guard::NOT_OBJECT_CTOR`, on the read of the global).
     NotObjectProto { dst: NodeId },
+    /// Values that pass IsCallable, including a proxy once its target supplies [[Call]].
+    CallableValues { dst: NodeId },
     /// Values accepted by the runtime stack formatter closure check.
     StackOverride { dst: NodeId },
     /// Rule NOT-ERROR: `x instanceof Error` false of the intrinsic binding:
@@ -469,6 +471,16 @@ pub enum Cons {
     /// kind (`guard::BOXED_NUM` .. `BOXED_OTHER`, `builtins::to_object_into`). A rule of the program text, like
     /// `NotNullish`.
     Objects { dst: NodeId },
+    /// HOSTSURF `is(slot, I)` and `stores(.., interface: I)`: the WebIDL
+    /// conversion to interface type I (a platform object implementing I,
+    /// else a TypeError). Only the host-born objects whose declared chain
+    /// reaches `proto` (the atom of `I.prototype`; an interface inheriting
+    /// from I included), ⊤ and markers flow into `dst`; no primitive, no
+    /// Proxy (`host::effects::branded`). A program class instance flows
+    /// once `super()` into the [[Construct]] of such an interface made it
+    /// a platform object (HOSTCTOR, `host::construct::brand_slot`); no
+    /// other program object does.
+    Brand { proto: Atom, dst: NodeId },
     /// Every object token reaches a HARD operation.
     Hard { kind: Hard, reason: u32 },
     /// DECISIONS 242 (contract half): another unit's function reads `key`
@@ -1022,6 +1034,11 @@ pub enum Cons {
     /// permuted in place (`reverse`, `copyWithin`): once the length is not
     /// a point it is ⊤ (`Model::arr_len_permuted`).
     LenPermuted { t: Tok },
+    /// The node is a source Array's length node, and token `out` is a copy
+    /// of its indices (rule COPY-LEN, `slice()`, a default-species copy):
+    /// the copy's length follows the source's later growth
+    /// (`Model::arr_copy_len`).
+    CopyLen { out: Tok },
     /// The node is an operand of `+`: `str` ⊇ String when the value may be
     /// a String (or an object, whose ToPrimitive may return one); `num` ⊇
     /// the numeric kinds of its other values (Number for a Number, Boolean,
@@ -1238,6 +1255,7 @@ impl Cons {
                 | Cons::FieldTruthy { .. }
                 | Cons::Fulfil { .. }
                 | Cons::NotBuffer { .. }
+                | Cons::CallableValues { .. }
                 | Cons::StackOverride { .. }
                 | Cons::NotObjectProto { .. }
                 | Cons::NotError { .. }
@@ -1264,6 +1282,7 @@ impl Cons {
                 | Cons::StrIndex { .. }
                 | Cons::StrSubstring { .. }
                 | Cons::LenPermuted { .. }
+                | Cons::CopyLen { .. }
                 | Cons::ElemUndef { .. }
                 | Cons::StoreIndexed { .. }
                 | Cons::RetInto { .. }
@@ -1272,6 +1291,7 @@ impl Cons {
                 | Cons::FieldTruthy { .. }
                 | Cons::Fulfil { .. }
                 | Cons::NotBuffer { .. }
+                | Cons::CallableValues { .. }
                 | Cons::StackOverride { .. }
                 | Cons::NotObjectProto { .. }
                 | Cons::NotError { .. }
@@ -1346,12 +1366,14 @@ impl Cons {
             Cons::SpreadForeign { .. } => "spreadforeign",
             Cons::TypeIs { .. } => "typeis",
             Cons::NotBuffer { .. } => "notbuffer",
+            Cons::CallableValues { .. } => "callablevalues",
             Cons::StackOverride { .. } => "stackoverride",
             Cons::NotObjectProto { .. } => "notobjectproto",
             Cons::NotError { .. } => "noterror",
             Cons::NotRegExp { .. } => "notregexp",
             Cons::ProtoObjects { .. } => "protoobjects",
             Cons::Objects { .. } => "objects",
+            Cons::Brand { .. } => "brand",
             Cons::Hard { .. } => "hard",
             Cons::Miss { .. } => "miss",
             Cons::DeleteKey { .. } => "deletekey",
@@ -1407,6 +1429,7 @@ impl Cons {
             Cons::Range { .. } => "range",
             Cons::LenIndex { .. } => "lenindex",
             Cons::LenPermuted { .. } => "lenpermuted",
+            Cons::CopyLen { .. } => "copylen",
             Cons::Plus { .. } => "plus",
             Cons::ArrayLenArg { .. } => "arraylenarg",
             Cons::CaseMap { .. } => "casemap",
@@ -1484,6 +1507,7 @@ impl Cons {
             | Cons::TypeIs { .. }
             | Cons::Falsy { .. }
             | Cons::Objects { .. }
+            | Cons::Brand { .. }
             | Cons::FieldTruthy { .. }
             | Cons::Range { .. }
             | Cons::Plus { .. }
@@ -1497,10 +1521,12 @@ impl Cons {
             | Cons::IdxOwnKey { .. }
             | Cons::LenIndex { .. }
             | Cons::LenPermuted { .. }
+            | Cons::CopyLen { .. }
             | Cons::IndexHole
             | Cons::IndexHoleIn { .. }
             | Cons::IndexKept
             | Cons::ArrayLenArg { .. }
+            | Cons::CallableValues { .. }
             | Cons::StackOverride { .. }
             | Cons::NotObjectProto { .. }
             | Cons::NotError { .. }

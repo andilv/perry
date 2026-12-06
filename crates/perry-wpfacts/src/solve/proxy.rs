@@ -1453,6 +1453,10 @@ impl Model {
     /// per receiver: a Proxy is none, its call is the `CallArgs` rule.
     fn proxy_call_run(&mut self, c: Cons, p: u32) {
         match c {
+            Cons::CallableValues { dst } => {
+                let t = self.tok(TokKind::Proxy(p));
+                self.add_tok(dst, t);
+            }
             Cons::Call { call } => {
                 let this = self.calls[call as usize].this.clone();
                 self.proxy_invoke(p, call, this);
@@ -1785,6 +1789,10 @@ impl Model {
         match *c {
             // Holds the global object only, never a Proxy.
             Cons::InterpRuns { .. } => {}
+            Cons::Load { key, dst } if self.internal_read_atom(key, dst).is_some() => {
+                let t = self.tok(TokKind::Proxy(p));
+                self.load_from(t, t, key, dst);
+            }
             Cons::Load { key, dst } => self.proxy_get_into(p, key, NO_NODE, dst),
             // Not a Map: what an element read of the Proxy reads.
             Cons::MapEntryAt { dst, .. } => {
@@ -2196,6 +2204,7 @@ impl Model {
             | Cons::TypeIs { .. }
             | Cons::Falsy { .. }
             | Cons::Objects { .. }
+            | Cons::Brand { .. }
             // Rule G1/G2 (`x && x.key`, `x.key === b`): the test reads
             // `x.key` = p.[[Get]](key) (10.5.8, `proxy_get`: the get trap
             // and the forward), then ToBoolean (7.1.2) or IsStrictlyEqual
@@ -2250,7 +2259,7 @@ impl Model {
                 self.apply_inner(n, c, Tokens::Slice(&[t]), 0);
             }
             // Rule PXVAL: rules that read the Proxy as a value and run no
-            // internal method of it. `LenIndex`, `LenPermuted`, `IndexHole`,
+            // internal method of it. `LenIndex`, `LenPermuted`, `CopyLen`, `IndexHole`,
             // `IndexHoleIn` and `IndexKept` are rules of an Array exotic
             // object (10.4.2), which a Proxy is not (`is_arr`): the index
             // store into it is its [[Set]] (10.5.9), the Store arm.
@@ -2263,10 +2272,12 @@ impl Model {
             // the body's reads of `this` reach the Load arm (the get trap).
             Cons::LenIndex { .. }
             | Cons::LenPermuted { .. }
+            | Cons::CopyLen { .. }
             | Cons::IndexHole
             | Cons::IndexHoleIn { .. }
             | Cons::IndexKept
             | Cons::ArrayLenArg { .. }
+            | Cons::CallableValues { .. }
             | Cons::StackOverride { .. }
             | Cons::NotObjectProto { .. }
             | Cons::NotError { .. }
@@ -2484,7 +2495,7 @@ impl Model {
             }
             Cons::Implicit {
                 reason,
-                proto: Protocol::Any,
+                proto: Protocol::Any | Protocol::Callback,
                 ..
             } => {
                 let t = self.tok(TokKind::Proxy(p));

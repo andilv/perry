@@ -57,12 +57,30 @@ impl Model {
         n
     }
 
+    pub(crate) fn internal_read_atom(&self, key: Key, dst: NodeId) -> Option<Atom> {
+        match key {
+            Key::Named(a) if self.is_internal_atom(a) && !self.ordinary_channel_reads.contains(&dst) => Some(a),
+            _ => None,
+        }
+    }
+
     /// dst ⊇ value of `key` read on object `t` (receiver `origin`).
     pub fn load_from(&mut self, origin: Tok, t: Tok, key: Key, dst: NodeId) {
         #[cfg(test)]
         if self.packet_emit(crate::summary::packet::Emission::LoadFrom(
             origin, t, key, dst,
         )) {
+            return;
+        }
+        if let Some(a) = self.internal_read_atom(key, dst) {
+            // A missing internal slot contributes no value. A present slot
+            // contributes exactly its contents, including a stored undefined.
+            if t == TOP {
+                self.add_tok(dst, TOP);
+            } else {
+                let slot = self.field_r(t, a);
+                self.edge(slot, dst);
+            }
             return;
         }
         self.symbol_access(origin, t, key, ChainAct::Load(dst, self.thrown));
@@ -76,6 +94,9 @@ impl Model {
                 return;
             }
         }
+        // HOSTINDEX: a legacy platform object's indexed and named
+        // properties (WebIDL §3.9.1), beside the ordinary lookup below.
+        crate::host::legacy::load(self, t, key, dst);
         if self.is_yield_key(key) {
             let builtin_result = self.tmpl_of(t).is_some_and(|tm| {
                 matches!(
@@ -189,6 +210,15 @@ impl Model {
             if self.is_constructor_key(key) {
                 let f = self.tok(TokKind::Builtin(BuiltinNs::Function));
                 self.add_tok(dst, f);
+                // ⊤ may be a native small handle (a registered native's
+                // result: `readline.createInterface`, a server). Its
+                // `constructor` read is the handle readers' (perry-runtime
+                // ic_miss.rs, get_field_by_name_tail.rs,
+                // http_handle_prototype.rs `constructor_or_stub`): the
+                // registered constructor or dispatcher value, else the
+                // realm's one empty stub object (`null_stub_value`).
+                let stub = builtins::unresolved_namespace(self);
+                self.add_tok(dst, stub);
             }
             return;
         }
@@ -267,7 +297,8 @@ impl Model {
         // key; what an own key holds reaches the read through its field.
         let chain_defined =
             matches!(key, Key::Named(a) if builtins::locked_chain_defines(self, t, a));
-        if !present && !private && !realm && !first && !ctor_proto && !chain_defined {
+        if !present && !private && !realm && !first && !ctor_proto && !chain_defined
+        {
             self.add_prim(dst, prim::UNDEF);
         }
         // What a closed marker's own load gives (its classes' chain through
@@ -380,9 +411,15 @@ impl Model {
             self.accessor_hit(origin, t, Key::any(), act);
             // An ordinary object a builtin made finds `Object.prototype`'s
             // members in `tok_load`; a prototype the program gave it
-            // (`Object.setPrototypeOf`) is on its chain: its values.
+            // (`Object.setPrototypeOf`) is on its chain: its values and,
+            // where it is a builtin object (a builtin function, a builtin
+            // prototype), that object's members and its own chain's
+            // (ECMA-262 10.1.8.1 OrdinaryGet walks every link): with
+            // `Object.prototype.valueOf` the prototype of a `JSON.parse`
+            // record, `rec[k]` may be `Function.prototype.call`. The birth
+            // chain's builtin links add what `tok_load` read already.
             if crate::builtins::ordinary_box(self, t) || crate::builtins::array_chain(self, t) {
-                let cv = self.cv_recv(origin, t, key, false);
+                let cv = self.cv_recv(origin, t, key, true);
                 self.edge(cv, dst);
             }
             return;
@@ -397,6 +434,19 @@ impl Model {
         // realm global (`realm`, REALM-PRESENT): the global object's own
         // property, which `tok_load` read with every write that can reach it.
         if let Key::Named(a) = key {
+            if realm && builtins::global_object(self, t) {
+                // DEFGLOBAL: the program's own accessor under the declared
+                // key (`Object.defineProperty(globalThis, "navigator",
+                // { get })`, 10.1.6.3) replaced that own property: the read
+                // runs its getter with the global object as `this`
+                // (10.1.8.1 step 7), now or once it is installed later in
+                // the solve (`accessor_installed` replays `visits`).
+                // `tok_load` no longer counts it as an unmodeled write
+                // (`global_value_stored`).
+                let act = ChainAct::Load(dst, self.thrown);
+                self.visits.entry(t).or_default().insert((origin, key, act));
+                self.accessor_hit(origin, t, key, act);
+            }
             if builtins::namespace_owns(self, t, a) || realm {
                 return;
             }
@@ -435,11 +485,22 @@ impl Model {
             self.builtin_field_use(r, key, ChainAct::Load(dst, self.thrown));
         }
         self.proto_value_at(t, dst);
-        // A program function born with another intrinsic prototype
-        // (`%AsyncGeneratorFunction.prototype%`, a generator object's
-        // `%GeneratorPrototype%` chain) has one the model does not
-        // describe: not `Function.prototype`, whose reads differ.
         if let TokKind::Func(f, _) = self.toks[r as usize] {
+            // Rule GEN-PROTO-OF: a generator object (its step closure) is
+            // made by OrdinaryCreateFromConstructor(G,
+            // "%GeneratorFunction.prototype.prototype%") (ECMA-262 27.5.3.1,
+            // 27.6.3.2): its [[Prototype]] is what `G.prototype` holds when
+            // that is an Object (`proto_node` holds `FuncInfo::gen_proto`),
+            // else the realm's generator prototype (GetPrototypeFromConstructor,
+            // 10.1.14 step 4).
+            if self.funcs[f as usize].gen_step() {
+                let p = builtins::generator_realm_proto(self, f);
+                self.add_tok(dst, p);
+                return;
+            }
+            // A program function born with another intrinsic prototype
+            // (`%AsyncGeneratorFunction.prototype%`) has one the model does
+            // not describe: not `Function.prototype`, whose reads differ.
             if !builtins::born_with_function_proto(self, f) {
                 self.add_tok(dst, TOP);
                 return;
@@ -740,15 +801,34 @@ impl Model {
         n
     }
 
-    /// Does a lookup of `key` stop at prototype `q` (a declared member)?
-    pub(super) fn stops_at(&self, q: Tok, key: Key) -> bool {
-        match (key, &self.toks[q as usize]) {
-            (Key::Named(a), TokKind::Proto(tm)) => {
-                self.tmpls[*tm as usize].proto_members.contains(&a)
-                    && !self.hard.contains_key(&q)
-                    && !self.escaped.contains_key(&q)
+    /// Descriptors which still end an OrdinaryGet at this prototype.
+    fn stopping_members(&self, q: Tok) -> &[Atom] {
+        match self.toks[q as usize] {
+            TokKind::Proto(tm) if !self.hard.contains_key(&q) && !self.escaped.contains_key(&q) => {
+                &self.tmpls[tm as usize].proto_members
             }
-            _ => false,
+            _ => &[],
+        }
+    }
+
+    pub(super) fn stops_at(&self, q: Tok, key: Key) -> bool {
+        matches!(key, Key::Named(a) if self.stopping_members(q).contains(&a))
+    }
+
+    /// OrdinaryGet continues only for keys without an own descriptor
+    /// (10.1.8.1). On a hard or escaped prototype the stopped lookup is
+    /// replayed with every original alternative (`resume_stopped`).
+    pub(super) fn unshadowed_chain_key(&mut self, q: Tok, key: Key) -> Option<Key> {
+        let Key::Any(s) = key else {
+            return (!self.stops_at(q, key)).then_some(key);
+        };
+        let stops: Vec<_> = self.stopping_members(q).iter().copied()
+            .filter(|&a| self.key_may_name(key, a))
+            .collect();
+        if stops.is_empty() {
+            Some(key)
+        } else {
+            self.remaining_keys(s, &stops)
         }
     }
 

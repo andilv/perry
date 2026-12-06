@@ -835,6 +835,7 @@ pub(super) fn compile_method(
         imported_func_param_counts: &cross_module.imported_func_param_counts,
         imported_func_has_rest: &cross_module.imported_func_has_rest,
         imported_func_synthetic_arguments: &cross_module.imported_func_synthetic_arguments,
+        imported_func_rest_and_arguments: &cross_module.imported_func_rest_and_arguments,
         method_param_counts: &cross_module.method_param_counts,
         method_has_rest: &cross_module.method_has_rest,
         method_has_synthetic_arguments: &cross_module.method_has_synthetic_arguments,
@@ -1088,6 +1089,12 @@ pub(super) fn compile_method(
         }
     }
 
+    // A standalone constructor reads its target from the runtime cell.
+    if method.name != format!("{}_constructor", class.name)
+        && perry_hir::analysis::body_reads_new_target(method_body)
+    {
+        crate::codegen::new_target::bind_own(&mut ctx, None);
+    }
     super::arguments::materialize_arguments_object(
         &mut ctx,
         &method.params,
