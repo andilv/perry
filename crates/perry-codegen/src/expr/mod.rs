@@ -25,6 +25,26 @@ pub(crate) fn emit_class_value(blk: &mut LlBlock, class_id: u32) -> String {
     )
 }
 
+/// A tagged-template call site's word: a zero-initialized pointer-sized global
+/// of the image's writable data (thread-local when the program starts
+/// workers, so each agent keeps its own template object). The runtime fills
+/// it with the site's template object and registers it as a global root
+/// (`js_tagged_template_get_or_init`); an image restore resets it. Returns
+/// the word's address operand.
+pub(crate) fn emit_template_site_word(ctx: &mut FnCtx<'_>) -> String {
+    let site = ctx.ic_site_counter;
+    ctx.ic_site_counter += 1;
+    let slot = format!("@{}_template", inline_cache_global_name(ctx, site));
+    let tls = if ctx.program_has_worker {
+        "thread_local "
+    } else {
+        ""
+    };
+    ctx.typed_parse_rodata
+        .push(format!("{slot} = private {tls}global i64 0, align 8"));
+    slot
+}
+
 /// [`emit_class_value`] behind a per-site cache: a zero-initialised global
 /// (thread-local when the program starts workers, so each agent caches its
 /// own class object) holds the NaN-boxed value after the first use. The object
@@ -182,12 +202,10 @@ pub(crate) use channel::{
 pub(crate) use collection_receiver::{select_collection_receiver, unbox_collection_receiver};
 pub(crate) use helpers::{
     array_store_needs_layout_note, array_store_needs_write_barrier, buffer_alias_metadata_suffix,
-    class_field_store_needs_string_addref, emit_all_pointer_array_declaration,
-    emit_string_addref_if_heap_string, expr_has_numeric_pointer_free_array_layout,
+    emit_all_pointer_array_declaration, expr_has_numeric_pointer_free_array_layout,
     expr_produces_fresh_heap_allocation, expr_produces_non_pointer_bits_by_construction,
     is_global_this_builtin_name, lower_expr_with_expected_type, lower_js_args_array,
-    store_may_alias_local_string, store_needs_string_addref, unbox_ffi_str_arg,
-    unbox_pointer_or_null, unbox_str_handle, unbox_to_i64,
+    unbox_ffi_str_arg, unbox_pointer_or_null, unbox_str_handle, unbox_to_i64,
 };
 pub(crate) use i32_fast_path::temps as i32_temps;
 pub(crate) use i32_fast_path::{
@@ -241,15 +259,14 @@ pub(crate) use write_barrier::{
     emit_array_numeric_write_note_on_block, emit_gated_root_nanbox_store,
     emit_jsvalue_slot_store_on_block, emit_jsvalue_slot_store_pointer_tested,
     emit_jsvalue_slot_store_pointer_tested_known, emit_jsvalue_slot_store_scalar_aware_on_block,
-    emit_jsvalue_slot_store_with_flags_on_block, emit_jsvalue_slot_store_with_value_bits_on_block,
-    emit_layout_note_slot_on_block, emit_may_carry_heap_pointer_check,
-    emit_root_nanbox_store_for_expr, emit_root_nanbox_store_on_block,
-    emit_scalar_aware_store_gated_on_pointerness, emit_write_barrier,
-    emit_write_barrier_birth_slots_generation_tested, emit_write_barrier_slot_generation_tested,
-    emit_write_barrier_slot_on_block, emit_write_barrier_slot_value_and_generation_tested,
-    lower_array_super_init, lower_event_emitter_async_resource_subclass_init,
-    lower_event_emitter_subclass_init, lower_node_stream_super_init, lower_stream_super_init,
-    EVENT_EMITTER_INIT_KEYS,
+    emit_jsvalue_slot_store_with_value_bits_on_block, emit_layout_note_slot_on_block,
+    emit_may_carry_heap_pointer_check, emit_root_nanbox_store_for_expr,
+    emit_root_nanbox_store_on_block, emit_scalar_aware_store_gated_on_pointerness,
+    emit_write_barrier, emit_write_barrier_birth_slots_generation_tested,
+    emit_write_barrier_slot_generation_tested, emit_write_barrier_slot_on_block,
+    emit_write_barrier_slot_value_and_generation_tested, lower_array_super_init,
+    lower_event_emitter_async_resource_subclass_init, lower_event_emitter_subclass_init,
+    lower_node_stream_super_init, lower_stream_super_init, SlotStore, EVENT_EMITTER_INIT_KEYS,
 };
 
 // Issue #1098 phase 3: the `FnCtx` definition stays in this trunk, but its
@@ -282,9 +299,13 @@ mod entry_block_alloca_tests;
 #[cfg(test)]
 mod family_guard_tests;
 #[cfg(test)]
+mod field_hole_tests;
+#[cfg(test)]
 mod hit_path_access_tests;
 #[cfg(test)]
 mod index_append_layout_note_tests;
+#[cfg(test)]
+mod index_set_add_tests;
 #[cfg(test)]
 mod index_set_barrier_tests;
 #[cfg(test)]
@@ -327,6 +348,8 @@ mod slice7_rooting_tests;
 #[cfg(test)]
 mod slice8_rooting_tests;
 mod slot_rep;
+#[cfg(test)]
+mod tagged_template_site_tests;
 // #7128: the env-knob table and the pure `gates -> context flags` derivation.
 // Every `FnCtx` construction site goes through `RepselContextFlags` so that a
 // knob cannot silently acquire a second representation's sites again.
@@ -463,6 +486,8 @@ pub(crate) struct FnCtx<'a> {
     pub rest_counter: Vec<(u32, u32, u32)>,
     pub program_has_worker: bool,
     pub program_has_tla: bool,
+    /// See `CompileOptions::program_may_register_loader_hooks`.
+    pub program_may_register_loader_hooks: bool,
     pub program_has_thread_agents: bool,
     /// Function being built (blocks, params, registers).
     pub func: &'a mut LlFunction,
@@ -887,7 +912,7 @@ pub(crate) struct FnCtx<'a> {
     /// Module-wide untyped string accumulators
     /// (`collectors::string_accumulator_locals`): selected for the in-place
     /// self-append and demoted on ordinary reads, like a declared `string`.
-    pub string_accumulator_locals: &'a std::collections::HashSet<u32>,
+    pub string_accumulator_locals: &'a crate::collectors::StringAppendLocals,
     /// Module-wide contents-stable bindings
     /// (`collectors::contents_stable_bindings`): the only bindings that may
     /// keep a proof about their object's contents (`admits_contents_proof`).
@@ -900,9 +925,11 @@ pub(crate) struct FnCtx<'a> {
     /// the slots the birth reserves (0: the plain empty birth), from the
     /// facts (`ElisionFacts::list_capacities`) or the collector's sixteen.
     pub pushed_array_birth: u64,
-    /// Set while lowering `<id>.length`: that read of `id` cannot hand the
-    /// string anywhere, so it skips the unique-owner demote.
-    pub string_length_read_of: Option<u32>,
+    /// Set while lowering a read of `id` that cannot hand the string anywhere
+    /// (`<id>.length`, a comparison operand, a test, the receiver of a
+    /// receiver-free string method): it skips the sole-owner mark
+    /// (`literals_vars::demote_extracted_string_binding`).
+    pub non_escaping_read_of: Option<u32>,
     /// Closure rest param index: closure `FuncId` → index of the rest
     /// parameter. Built once in `compile_module` from the collected
     /// closures. Used by the closure call site in `lower_call` to
@@ -1025,6 +1052,8 @@ pub(crate) struct FnCtx<'a> {
     /// FuncIds whose body reads dynamic `this` — see
     /// `CrossModuleCtx::funcs_reading_dynamic_this` (#3576).
     pub funcs_reading_dynamic_this: &'a std::collections::HashSet<u32>,
+    /// `CrossModuleCtx::funcs_counting_arguments`.
+    pub funcs_counting_arguments: &'a std::collections::HashSet<u32>,
     /// Type alias map (name → Type) aggregated from all modules. Used
     /// to resolve `Named` types in function signatures and dispatch.
     pub type_aliases: &'a std::collections::HashMap<String, perry_hir::types::Type>,
@@ -1039,6 +1068,9 @@ pub(crate) struct FnCtx<'a> {
     /// `arguments` rest; the cross-module call bundles ALL args into it.
     pub imported_func_synthetic_arguments: &'a std::collections::HashSet<String>,
     pub imported_func_rest_and_arguments: &'a std::collections::HashSet<String>,
+    /// `CompileOptions::imported_func_receivers`.
+    pub imported_func_receivers:
+        &'a std::collections::HashMap<String, crate::codegen::ExportReceiver>,
     /// Imported function return types, keyed by local function name.
     /// Used for type-aware dispatch on cross-module call results.
     pub imported_func_return_types: &'a std::collections::HashMap<String, perry_hir::types::Type>,
@@ -1602,6 +1634,11 @@ pub(crate) struct FnCtx<'a> {
     /// The body's `Object.create(P)` binding families
     /// (`layout_desc::create_families`).
     pub create_families: crate::layout_desc::create_families::CreateState,
+    /// MAPMIXED: the method site emitted next carries `SITE_DIRECT_MAP_ARM`
+    /// (its heap receivers of a non-ordinary cell kind are realm-born Maps
+    /// whose member is the intrinsic one). Set by the generic dispatch around
+    /// the emission only; the site takes it.
+    pub map_kind_arm: bool,
     /// The open class-guard run (`class_guard_memo`).
     pub class_guard_window: Option<class_guard_memo::Window>,
     /// The open Map get-then-set regions (`map_entry_fusion`).
@@ -2749,34 +2786,10 @@ pub(crate) fn element_shape_loop_fact_for_property_get<'f>(
     }
 }
 
-/// Build a linker-unique inline-cache global name.
-///
-/// `ic_site_counter` is only module-wide. LLVM codegen-unit splitting can
-/// promote a private global for cross-unit use, so the source-module prefix is
-/// also required to keep separately compiled modules from defining the same
-/// `perry_ic_N` symbol at the final application link.
-pub(crate) fn inline_cache_global_name(ctx: &FnCtx<'_>, site_id: u32) -> String {
-    inline_cache_global_name_for_prefix(ctx.strings.module_prefix(), site_id)
-}
-
 mod array_iteration;
+mod inline_cache_global;
 pub(crate) use array_iteration::{array_iteration_facts, array_program_facts};
-
-/// The definition emitted for every name in `FnCtx::ic_globals`.
-///
-/// #9708: an inline-cache site owns an 8-byte pointer **slot**, not its cache
-/// words. The slot is zero-initialised (so it lands in `__bss` and costs
-/// nothing until touched) and stays null until the runtime's miss handler
-/// primes the site, at which point it publishes a cache allocated from the
-/// runtime's IC arena (`perry_runtime::object::pic_slot_resolve`). A site
-/// the program never executes therefore costs 8 bytes of zero-fill instead
-/// of a 96-byte cache that dirtied a resident page on first touch. Every
-/// inline hit path loads the slot through [`emit_inline_cache_slot`] and
-/// proves it non-null before reading a cache word; every runtime miss entry
-/// takes the slot's address.
-pub(crate) fn inline_cache_global_definition(name: &str) -> String {
-    format!("@{name} = private global ptr null")
-}
+pub(crate) use inline_cache_global::{inline_cache_global_definition, inline_cache_global_name};
 
 /// Record a cold-arm bailout for a compiler-private versioned-loop callback.
 /// The stack context is `[counter_slot_ptr, original_bound, resume_index]` as
@@ -2812,14 +2825,6 @@ pub(crate) fn emit_versioned_loop_callback_deopt(ctx: &mut FnCtx<'_>) {
     ctx.block().store(I32, &poison, &counter_slot);
     ctx.block().br(&continue_label);
     ctx.current_block = continue_idx;
-}
-
-fn inline_cache_global_name_for_prefix(module_prefix: &str, site_id: u32) -> String {
-    if module_prefix.is_empty() {
-        format!("perry_ic_{site_id}")
-    } else {
-        format!("perry_ic_{module_prefix}__{site_id}")
-    }
 }
 
 /// #8591: return this invocation's cached inline-arena state.
@@ -2882,10 +2887,7 @@ pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
             let state = blk.load(PTR, &state_ptr);
             let data = blk.load(PTR, &state);
             let data_initialised = blk.icmp_ne(PTR, &data, "null");
-            let birth_field = blk.gep(I8, &state, &[(I64, inline_birth::BIRTH_FLAGS_OFFSET)]);
-            let birth_address = blk.load(PTR, &birth_field);
-            let birth_initialised = blk.icmp_ne(PTR, &birth_address, "null");
-            let initialised = blk.and(crate::types::I1, &data_initialised, &birth_initialised);
+            let initialised = data_initialised;
             blk.cond_br(&initialised, &ready_label, &slow_label);
             state
         };
@@ -2915,27 +2917,6 @@ pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
     ctx.current_block = done_idx;
     ctx.block()
         .phi(PTR, &[(&cached, &cached_pred), (&fresh, &init_pred)])
-}
-
-#[cfg(test)]
-mod inline_cache_name_tests {
-    use super::inline_cache_global_name_for_prefix;
-
-    #[test]
-    fn cache_symbols_are_unique_across_source_modules() {
-        assert_eq!(
-            inline_cache_global_name_for_prefix("packages_a_ts", 7),
-            "perry_ic_packages_a_ts__7"
-        );
-        assert_eq!(
-            inline_cache_global_name_for_prefix("packages_b_ts", 7),
-            "perry_ic_packages_b_ts__7"
-        );
-        assert_ne!(
-            inline_cache_global_name_for_prefix("packages_a_ts", 7),
-            inline_cache_global_name_for_prefix("packages_b_ts", 7)
-        );
-    }
 }
 
 impl<'a> FnCtx<'a> {
@@ -3422,6 +3403,7 @@ mod hit_path_tests;
 pub(crate) mod index_get;
 pub(crate) use index_get::guarded_array::emit_spread_stack_admission;
 pub(crate) mod booleans;
+pub(crate) mod heal_holder;
 pub(crate) mod held_len;
 #[cfg(test)]
 mod index_get_claim_tests;
@@ -3489,7 +3471,11 @@ mod js_runtime;
 mod literals_vars;
 pub(crate) mod private_resume_frame;
 pub(crate) mod resume_locals;
-pub(crate) use literals_vars::{bind_local, bind_lowered_value_to_local, note_born_local_write};
+pub(crate) use literals_vars::{
+    bind_local, bind_lowered_value_to_local, demote_extracted_string_binding,
+    note_born_local_write, operand_keeps_string, receiver_free_string_method,
+    string_read_marks_held, with_non_escaping_read,
+};
 pub(crate) mod logical_collections;
 mod math_simple;
 pub(crate) mod method_site;
@@ -4903,7 +4889,12 @@ pub(crate) fn lower_expr_value(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Optio
         } => binary::lower_boolean_logical_value(ctx, expr),
         Expr::Compare {
             op, left, right, ..
-        } => lower_compare_value(ctx, *op, left, right),
+        } => match literals_vars::compare_operand_read(ctx, left, right) {
+            Some(id) => literals_vars::with_non_escaping_read(ctx, id, |ctx| {
+                lower_compare_value(ctx, *op, left, right)
+            }),
+            None => lower_compare_value(ctx, *op, left, right),
+        },
         Expr::Unary {
             op: UnaryOp::Not,
             operand,

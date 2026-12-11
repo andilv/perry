@@ -377,12 +377,15 @@ pub(super) fn birth_at(
     ) {
         return super::layout_birth::prototype(&expression, entry);
     }
-    if expression.starts_with("module_set_value(") && expression.ends_with(')') {
+    if (expression.starts_with("module_set_value(") || expression.starts_with("allowed_flags_set("))
+        && expression.ends_with(')')
+    {
         return super::array::set(entry);
     }
     // build_record is generated in the declaring layout's module. The
     // storage and property order come from that same declaration.
-    if let Some((layout, _)) = expression.strip_prefix("crate::object::runtime_layouts::")
+    if let Some((layout, _)) = expression
+        .strip_prefix("crate::object::runtime_layouts::")
         .and_then(|s| s.strip_suffix(')'))
         .and_then(|s| s.split_once("::build_record("))
     {

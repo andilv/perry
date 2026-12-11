@@ -140,6 +140,7 @@ fn empty_opts() -> CompileOptions {
         imported_func_has_rest: std::collections::HashSet::new(),
         imported_func_synthetic_arguments: std::collections::HashSet::new(),
         imported_func_rest_and_arguments: std::collections::HashSet::new(),
+        imported_func_receivers: std::collections::HashMap::new(),
         imported_func_return_types: std::collections::HashMap::new(),
         imported_vars: std::collections::HashSet::new(),
         output_type: "executable".to_string(),
@@ -168,6 +169,7 @@ fn empty_opts() -> CompileOptions {
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
         program_has_tla: false,
+        program_may_register_loader_hooks: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -444,6 +446,7 @@ fn typed_feedback_instruments_property_and_method_boundaries() {
                 args: vec![Expr::Number(2.0)],
                 type_args: Vec::new(),
                 byte_offset: 0,
+                callee_text: None,
             }),
             Stmt::Return(
                 Some(Expr::PropertyGet {
@@ -639,6 +642,7 @@ fn a_default_build_emits_no_typed_feedback_recording_calls() {
                 args: vec![Expr::Number(2.0)],
                 type_args: Vec::new(),
                 byte_offset: 0,
+                callee_text: None,
             }),
             Stmt::Return(
                 Some(Expr::PropertyGet {
@@ -1130,6 +1134,7 @@ fn typed_feedback_guards_direct_class_method_specialization() {
                 args: vec![Expr::Number(5.0)],
                 type_args: Vec::new(),
                 byte_offset: 0,
+                callee_text: None,
             }),
             0,
         )],
@@ -1256,6 +1261,7 @@ fn synthetic_arguments_only_method_uses_shape_guarded_direct_call() {
                 args: vec![Expr::Number(7.0)],
                 type_args: Vec::new(),
                 byte_offset: 0,
+                callee_text: None,
             }),
             0,
         )],
@@ -1320,7 +1326,8 @@ fn typed_feedback_guards_direct_closure_call_specialization() {
         Vec::new(),
         Type::Number,
         vec![
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: 2,
                 name: "cb".to_string(),
@@ -1352,6 +1359,7 @@ fn typed_feedback_guards_direct_closure_call_specialization() {
                     args: vec![Expr::Number(9.0)],
                     type_args: Vec::new(),
                     byte_offset: 0,
+                    callee_text: None,
                 }),
                 0,
             ),
@@ -1415,7 +1423,8 @@ fn typed_feedback_guards_numeric_array_push_specialization() {
         vec![],
         array_ty.clone(),
         vec![
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: 1,
                 name: "xs".to_string(),
@@ -1502,7 +1511,8 @@ fn typed_feedback_inline_array_writes_note_numeric_downgrade() {
         Vec::new(),
         Type::Any,
         vec![
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: 2,
                 name: "xs".to_string(),

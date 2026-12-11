@@ -714,7 +714,7 @@ fn nounwind_comes_from_the_table_and_memory_from_the_contracts() {
          js_nanbox_string\tAllocOnly\tno\n\
          js_string_compare_value\tReenters\tyes\n\
          js_object_get_field_slow\tReenters\tyes\n\
-         js_write_barrier_root_nanbox\tLeaf\tno\n",
+         js_stack_overflow\tLeaf\tno\n",
     );
     m.declare_function("js_nanbox_get_pointer", I64, &[DOUBLE]);
     m.declare_function("js_is_truthy", I32, &[DOUBLE]);
@@ -722,7 +722,7 @@ fn nounwind_comes_from_the_table_and_memory_from_the_contracts() {
     m.declare_function("js_string_compare_value", I32, &[DOUBLE, DOUBLE]);
     m.declare_function("js_nanbox_string", DOUBLE, &[I64]);
     m.declare_function("js_object_get_field_slow", DOUBLE, &[I64, I64]);
-    m.declare_function("js_write_barrier_root_nanbox", VOID, &[DOUBLE]);
+    m.declare_function("js_stack_overflow", VOID, &[]);
     m.declare_function("not_in_the_table", VOID, &[]);
     let f = m.define_function("main", I32, vec![]);
     f.create_block("entry").ret(I32, "0");
@@ -737,7 +737,7 @@ fn nounwind_comes_from_the_table_and_memory_from_the_contracts() {
         "declare double @js_nanbox_string(i64) nounwind\n",
         "declare i32 @js_string_compare_value(double, double)\n",
         "declare double @js_object_get_field_slow(i64, i64) cold\n",
-        "declare void @js_write_barrier_root_nanbox(double) nounwind cold\n",
+        "declare void @js_stack_overflow() nounwind cold\n",
         // No row proves nothing.
         "declare void @not_in_the_table()\n",
     ] {
@@ -749,7 +749,8 @@ fn nounwind_comes_from_the_table_and_memory_from_the_contracts() {
 #[test]
 fn the_all_unsafe_table_makes_nothing_nounwind() {
     // No archive, Geisterhand and UI-lib runtimes compile under the
-    // all-unsafe table: every helper may unwind, memory contracts stay.
+    // all-unsafe table: every helper may unwind and may collect, so no
+    // memory contract either.
     let mut m = LlModule::new("arm64-apple-macosx15.0.0");
     m.set_gc_effects(std::sync::Arc::new(
         crate::gc_call_effects::GcEffects::all_unsafe(),
@@ -761,8 +762,9 @@ fn the_all_unsafe_table_makes_nothing_nounwind() {
     f.create_block("entry").ret(I32, "0");
     let ir = m.to_ir();
     assert!(!ir.contains("nounwind"), "{ir}");
-    assert!(ir.contains("declare i64 @js_nanbox_get_pointer(double) willreturn readnone\n"));
-    assert!(ir.contains("declare i32 @js_is_truthy(double) willreturn readonly\n"));
+    // A memory contract needs the table's `Leaf` too (`helper_decl_attrs`).
+    assert!(ir.contains("declare i64 @js_nanbox_get_pointer(double)\n"), "{ir}");
+    assert!(ir.contains("declare i32 @js_is_truthy(double)\n"), "{ir}");
     assert!(ir.contains("declare double @js_nanbox_string(i64)\n"));
 }
 
@@ -1144,6 +1146,8 @@ fn cold_arm_helpers_follow_the_cold_path_switch() {
         "js_gc_loop_safepoint",
         "perry_array_read_cold_shared",
         "js_array_note_numeric_write_value",
+        "js_array_live_head",
+        "js_array_forwarded_head",
     ] {
         assert!(is_cold_helper(name, true), "{name}");
         assert!(!is_cold_helper(name, false), "{name} with the switch off");

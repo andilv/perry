@@ -30,6 +30,7 @@ mod proto_first;
 mod shared_closures;
 mod view;
 mod walk;
+pub(crate) mod webs;
 pub(crate) mod zero_sign;
 pub(crate) use walk::variant_name;
 
@@ -338,6 +339,13 @@ pub struct Gen<'a> {
     /// The (module, local, value node, `Fx::guard`) of the last local
     /// write walked (`narrow::Gen::narrow_assigned`).
     pub(crate) last_local_set: Option<(u32, u32, NodeId, Option<(NodeId, u8)>)>,
+    /// Rule STMT-COMMA: the comma expression that is the whole expression
+    /// of the statement being walked (`Gen::stmts`), and how many local
+    /// versions its leading elements pushed for the statements after it.
+    pub(crate) stmt_seq: Option<*const perry_hir::Expr>,
+    pub(crate) stmt_seq_kept: usize,
+    /// The def-use web of `last_local_set`'s write (rule WEB).
+    pub(crate) last_local_set_web: Option<u32>,
     /// Rule CU: the `charCodeAt` call being generated reads a code unit
     /// (`Gen::code_unit_read`), decided before its arguments are walked.
     pub(crate) code_unit_arg: bool,
@@ -346,6 +354,9 @@ pub struct Gen<'a> {
     /// Rule DA collectors of the `if`/`switch` statements being walked
     /// (module, local, function body, node): `narrow::Gen::def_assign_begin`.
     pub(crate) def_collect: Vec<(u32, u32, FnIdx, NodeId)>,
+    /// Beside `def_collect`: the def-use web of each collector's writes
+    /// (rule WEB).
+    pub(crate) def_collect_web: Vec<Option<u32>>,
     /// The one argument of the `new Array(x)` being walked is never a
     /// Number (`Gen::expr_construct`, `never_number`): taken by
     /// `new_builtin`.
@@ -355,6 +366,13 @@ pub struct Gen<'a> {
     /// The function body being walked and its locals a guard may narrow
     /// (`narrow::scope_locals`).
     pub(crate) narrow_scope: Option<(FnIdx, crate::pts::FxHashSet<u32>)>,
+    /// The parameters of the body being walked that a sloppy mapped
+    /// `arguments` aliases (ECMA-262 10.4.4.7): a write of `arguments[i]`
+    /// writes one at no write of it in the text (rule FOR-ASSIGN).
+    pub(crate) mapped_params: Option<(FnIdx, crate::pts::FxHashSet<u32>)>,
+    /// Rule WEB (`gen/webs.rs`): the def-use webs of the body being walked
+    /// and their nodes; `None` with `PERRY_FACTS_WEBS=0`.
+    pub(crate) webs: Option<Box<webs::WebsCount>>,
     /// The `const` bindings the bodies being walked declare
     /// (`narrow::Consts`): a body a closure creates may narrow the ones it
     /// captures.
@@ -482,6 +500,9 @@ pub struct Gen<'a> {
     /// Guards narrow locals by presence: a truthy or non-nullish test
     /// filters out `null`/`undefined` (`FactsConfig::no_guard_presence`).
     pub guard_presence: bool,
+    /// Rule ALIAS-GUARD: the `(v, x)` pairs of `let v = x` right before
+    /// the early-exit guard being narrowed (`narrow::guard_aliases`).
+    pub(crate) guard_aliases: Vec<(u32, u32)>,
     /// A name-keyed fold (`Expr::WeakRefDeref`, the FinalizationRegistry
     /// pair) is also the ordinary method call its helper makes on a
     /// receiver of another kind (`reach::name_folds`).
@@ -549,10 +570,17 @@ pub struct Gen<'a> {
     pub cell_locals: crate::pts::FxHashSet<(u32, u32)>,
     /// Literal birth templates by expression (compiler data, `new_lit`).
     pub(crate) lit_births: FxHashMap<usize, (TmplId, Tok)>,
+    /// Rule SYM-ID: the key atom of each `Symbol(desc)` expression
+    /// (`Gen::site_symbol`), by the expression, as `lit_births`.
+    pub(crate) sym_sites: FxHashMap<usize, Atom>,
     /// A defaulted parameter's argument node by (module, local): what the
     /// calls pass, before the default replaces `undefined` (compiler data,
     /// `params_inner`).
     pub(crate) default_args: FxHashMap<(u32, u32), NodeId>,
+    /// Rule PARAM-ENTRY: a parameter the body writes, by (module, local):
+    /// its argument node, what the calls pass (`register_fn`); the body's
+    /// reads before its first write see it (`narrow_enter`).
+    pub(crate) entry_args: FxHashMap<(u32, u32), NodeId>,
     /// The constant first argument of the call `call_expr` is lowering,
     /// taken by `call_with` (`Model::call_lit`).
     pub(crate) call_lit_arg: Option<Atom>,
@@ -591,6 +619,9 @@ pub struct Gen<'a> {
     /// Outlined key loops: module, loop variable, key parameter and, for
     /// for-in, the local holding the object evaluated at the loop head.
     pub(crate) for_in_key: Vec<(u32, u32, NodeId, Option<u32>)>,
+    /// The locals each body of `for_in_key` writes, closures in it included
+    /// (`Gen::same_key_copy`).
+    pub(crate) for_in_body_writes: Vec<crate::pts::FxHashSet<u32>>,
     /// ENUM1: the for-in loops being walked, outlined or not, whose key and
     /// iterated binding are never written: (module, loop variable, the
     /// local `__forin_obj` copies) (`Gen::enum_read`).
@@ -602,6 +633,9 @@ pub struct Gen<'a> {
     pub(crate) local_copies: FxHashMap<(u32, u32), u32>,
     /// Per module: locals written anywhere (`=`, `++`).
     pub(crate) written: FxHashMap<u32, crate::pts::FxHashSet<u32>>,
+    /// ENUM-HEAD: per module, the locals a closure captures (read or
+    /// written) (`Gen::enum_src_held`).
+    pub(crate) closure_captured: FxHashMap<u32, crate::pts::FxHashSet<u32>>,
     /// SKINROOT11: `const v = S[k]` lowered so far: (module, v) -> (k, S,
     /// the function that holds the binding).
     pub(crate) same_key_reads: FxHashMap<(u32, u32), (u32, perry_hir::Expr, FnIdx)>,
@@ -610,6 +644,9 @@ pub struct Gen<'a> {
     pub(crate) const_inits: FxHashMap<(u32, bool, u32), define_keys::ConstInit>,
     /// Per module: locals written or captured anywhere (`Gen::for_in_of`).
     pub(crate) unstable: FxHashMap<u32, crate::pts::FxHashSet<u32>>,
+    /// Per module: locals written other than by a for-in head binding
+    /// (`Gen::rebound_locals`).
+    pub(crate) rebound: FxHashMap<u32, crate::pts::FxHashSet<u32>>,
     /// Per module: its call-only functions' parameters and calls
     /// (`Gen::key_shape_of`).
     pub(crate) param_calls: FxHashMap<u32, param_key::ParamCalls<'a>>,
@@ -721,6 +758,14 @@ impl<'a> Gen<'a> {
         let mut m = Model::default();
         m.finite_fallback = finite_fallback;
         m.widened = finite_fallback;
+        m.fb_recv =
+            finite_fallback && std::env::var("PERRY_FACTS_FBRECV").ok().as_deref() != Some("0");
+        m.fb_bind =
+            finite_fallback && std::env::var("PERRY_FACTS_FBBIND").ok().as_deref() != Some("0");
+        m.fb_one_run =
+            finite_fallback && std::env::var("PERRY_FACTS_FBONERUN").ok().as_deref() != Some("0");
+        m.fb_walk =
+            finite_fallback && std::env::var("PERRY_FACTS_FBWALK").ok().as_deref() != Some("0");
         m.cur_fn = NO_FN;
         m.explain = explain;
         if crate::hold_ledger::on() {
@@ -790,6 +835,8 @@ impl<'a> Gen<'a> {
         let rterr = m.runtime_error();
         m.add_tok(thrown, rterr);
         m.thrown = thrown;
+        m.caught = thrown;
+        m.extent_last = (u32::MAX, u32::MAX);
         let esc = m.node_l("ESCRAISE");
         let r = m.reason("thrown into unknown code");
         m.sink_node(esc, r);
@@ -893,12 +940,18 @@ impl<'a> Gen<'a> {
             record_locals: Default::default(),
             record_sources: Default::default(),
             last_local_set: None,
+            stmt_seq: None,
+            stmt_seq_kept: 0,
+            last_local_set_web: None,
             code_unit_arg: false,
             narrow: Vec::new(),
             def_collect: Vec::new(),
+            def_collect_web: Vec::new(),
             new_array_elem: false,
             in_bounds: Default::default(),
             narrow_scope: None,
+            mapped_params: None,
+            webs: webs::WebsCount::from_env(),
             narrow_consts: Default::default(),
             call_args_at: Vec::new(),
             call_results_at: Vec::new(),
@@ -950,6 +1003,7 @@ impl<'a> Gen<'a> {
             push_fill_new: None,
             guard_ranges: true,
             guard_presence: true,
+            guard_aliases: Vec::new(),
             name_folds: true,
             leaving_writes: true,
             zs_ok: false,
@@ -972,7 +1026,9 @@ impl<'a> Gen<'a> {
             chunk_objects: Vec::new(),
             cell_locals: Default::default(),
             lit_births: FxHashMap::default(),
+            sym_sites: FxHashMap::default(),
             default_args: FxHashMap::default(),
+            entry_args: FxHashMap::default(),
             call_lit_arg: None,
             pair_args: None,
             expr_seq: 0,
@@ -984,13 +1040,16 @@ impl<'a> Gen<'a> {
             sf_pair_generic: FxHashMap::default(),
             last_ns_generic: None,
             for_in_key: Vec::new(),
+            for_in_body_writes: Vec::new(),
             for_in_reads: Vec::new(),
             local_copies: FxHashMap::default(),
             for_in_paths: FxHashMap::default(),
             written: FxHashMap::default(),
+            closure_captured: FxHashMap::default(),
             same_key_reads: FxHashMap::default(),
             const_inits: FxHashMap::default(),
             unstable: FxHashMap::default(),
+            rebound: FxHashMap::default(),
             param_calls: FxHashMap::default(),
         }
     }
@@ -1027,7 +1086,8 @@ impl<'a> Gen<'a> {
                     self.modules[mi as usize].1,
                     f,
                 ));
-                let fx = self.register_fn(mi, f.id, &f.name, &f.params, false, false, kind);
+                let fx =
+                    self.register_fn(mi, f.id, &f.name, &f.params, &f.body, false, false, kind);
                 let suspends = f.is_async || f.is_generator || f.was_plain_async;
                 self.m.funcs[fx as usize].ret_param =
                     ret_param::ret_param(&f.params, &f.body, suspends);
@@ -1303,6 +1363,7 @@ impl<'a> Gen<'a> {
         id: u32,
         name: &str,
         params: &[perry_hir::Param],
+        body: &[Stmt],
         lexical_this: bool,
         is_closure: bool,
         proto: Option<perry_hir::fn_proto::FnProtoKind>,
@@ -1345,6 +1406,7 @@ impl<'a> Gen<'a> {
         let mut args_tm = None;
         // DEADFN15 C3 (c): `this` and the parameters but the rest one.
         self.m.rest_front_watch(this, fx);
+        let entry = narrow::entry_params(params, body);
         for (pi, p) in params.iter().enumerate() {
             let n = self.local(mi, p.id);
             if self.m.prov.is_some() {
@@ -1396,8 +1458,11 @@ impl<'a> Gen<'a> {
                     // through it reach them (E24). The synthetic parameter
                     // may come before the named ones, so the edges are added
                     // once every parameter is known.
-                    if p.arguments_object.as_ref().is_some_and(|a| !a.strict) {
-                        mapped = Some((fa, self.m.all_fields(at)));
+                    // Only the parameters 10.4.4.7 maps: none for a
+                    // non-simple parameter list (10.4.4.6 unmapped object).
+                    if !ao.strict && ao.simple_parameters {
+                        let ids: Vec<_> = ao.mapped_parameter_ids.iter().map(|&(_, l)| l).collect();
+                        mapped = Some((fa, self.m.all_fields(at), ids));
                     }
                 }
                 if p.is_rest {
@@ -1424,6 +1489,15 @@ impl<'a> Gen<'a> {
                     self.m.own(a);
                     self.default_args.insert((mi, p.id), a);
                     ps.push(a);
+                } else if entry.contains(&p.id) {
+                    // Rule PARAM-ENTRY: a parameter the body writes. The
+                    // calls pass to its own argument node; the local holds
+                    // it and every write (`narrow_enter`).
+                    let a = self.m.node_named("arg", || format!("arg({name})"));
+                    self.m.own(a);
+                    self.m.edge(a, n);
+                    self.entry_args.insert((mi, p.id), a);
+                    ps.push(a);
                 } else {
                     ps.push(n);
                 }
@@ -1439,14 +1513,15 @@ impl<'a> Gen<'a> {
                 self.m.args_exact_tmpls.insert(tm);
             }
         }
-        if let Some((fa, all)) = mapped {
+        if let Some((fa, all, ids)) = mapped {
             // Both directions: a write to `arguments[i]` reaches the
             // parameter, and an assignment to the parameter is read back
             // through `arguments[i]`. A write under a constant index lands
             // in that index's field, so the write direction reads every
             // field of the arguments object; the read direction feeds the
             // any-field node, which reaches every named field.
-            for &q in &ps {
+            for l in ids {
+                let q = self.local(mi, l);
                 self.m.edge(all, q);
                 self.m.edge(q, fa);
             }
@@ -1586,6 +1661,7 @@ impl<'a> Gen<'a> {
             ctor: None,
             native_parent: c.native_extends.clone(),
             accessor_keys: accessor_keys.clone(),
+            named_writes: false,
             has_computed_members: named
                 .iter()
                 .zip(&method_named)
@@ -1610,7 +1686,16 @@ impl<'a> Gen<'a> {
         }
         // Functions of the class.
         if let Some(ctor) = &c.constructor {
-            let f = self.register_fn(mi, ctor.id, &ctor.name, &ctor.params, false, false, None);
+            let f = self.register_fn(
+                mi,
+                ctor.id,
+                &ctor.name,
+                &ctor.params,
+                &ctor.body,
+                false,
+                false,
+                None,
+            );
             self.m.funcs[f as usize].ctor_of = Some(tm);
             self.m.funcs[f as usize].forwards_super = forwards_super(ctor);
             self.m.tmpls[tm as usize].ctor = Some(f);
@@ -1658,6 +1743,7 @@ impl<'a> Gen<'a> {
                 meth.id,
                 &name,
                 &meth.params,
+                &meth.body,
                 false,
                 false,
                 Some(perry_hir::fn_proto::FnProtoKind::of_function(module, meth)),
@@ -1677,6 +1763,7 @@ impl<'a> Gen<'a> {
                 meth.id,
                 &name,
                 &meth.params,
+                &meth.body,
                 false,
                 false,
                 Some(perry_hir::fn_proto::FnProtoKind::of_function(module, meth)),
@@ -1695,6 +1782,7 @@ impl<'a> Gen<'a> {
                 g.id,
                 &fname,
                 &g.params,
+                &g.body,
                 false,
                 false,
                 Some(perry_hir::fn_proto::FnProtoKind::of_function(module, g)),
@@ -1721,6 +1809,7 @@ impl<'a> Gen<'a> {
                 s.id,
                 &fname,
                 &s.params,
+                &s.body,
                 false,
                 false,
                 Some(perry_hir::fn_proto::FnProtoKind::of_function(module, s)),
@@ -1746,6 +1835,7 @@ impl<'a> Gen<'a> {
                 cm.function.id,
                 &format!("{}::{}#{}", c.name, cm.function.name, cm.function.id),
                 &cm.function.params,
+                &cm.function.body,
                 false,
                 false,
                 Some(perry_hir::fn_proto::FnProtoKind::of_function(
@@ -1808,6 +1898,9 @@ impl<'a> Gen<'a> {
         let fi = self.synthetic_fn(mi, &format!("{}::<fields>", c.name));
         self.field_init_fn.insert(tm, fi);
         self.m.tmpls[tm as usize].field_init = Some(fi);
+        if !c.fields.is_empty() {
+            self.m.fielded_tmpls.insert(tm);
+        }
         let si = self.synthetic_fn(mi, &format!("{}::<static>", c.name));
         let sthis = self.m.funcs[si as usize].this;
         self.m.add_tok(sthis, cobj);
@@ -2427,6 +2520,7 @@ impl<'a> Gen<'a> {
             native_parent: None,
             accessor_keys: vec![],
             has_computed_members: false,
+            named_writes: false,
             field_init: None,
             proto_members: vec![],
             parent_value: None,
@@ -2480,6 +2574,7 @@ impl<'a> Gen<'a> {
             native_parent: None,
             accessor_keys: vec![],
             has_computed_members: false,
+            named_writes: false,
             field_init: None,
             proto_members: vec![],
             parent_value: None,
@@ -2525,6 +2620,21 @@ pub fn short_path(p: &str) -> String {
     // name twice, and its readers saw one owner's contract and the other's
     // at the end of every round (opencode: 13 units solved in every round).
     p.to_string()
+}
+
+/// Rule LIT-ACC-KEY (ECMA-262 13.2.5.5 PropertyDefinitionEvaluation, 15.4.4
+/// MethodDefinitionEvaluation of `get [k]() {}` in an object literal:
+/// DefinePropertyOrThrow of the object under ToPropertyKey of `k`): a computed key that names one
+/// property key (a well-known symbol, a constant; `Gen::accessor_key`)
+/// installs the accessor under that key alone, as a class's
+/// `get [k]()` does, not under a key not known (`STAR_KEY`), which every
+/// named [[Get]] of the object and its heirs would run. pino's
+/// `get [Symbol.toStringTag]() { return 'Pino' }` gave
+/// `this[serializersSym]` the String 'Pino'. `PERRY_FACTS_LITACCKEY=0`:
+/// off (every computed literal accessor under `STAR_KEY`, as before).
+pub(crate) fn lit_acc_key_rule() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_LITACCKEY").as_deref() != Ok("0"))
 }
 
 pub(crate) fn push_unique(v: &mut Vec<Atom>, a: Atom) {

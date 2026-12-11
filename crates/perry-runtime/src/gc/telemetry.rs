@@ -41,6 +41,19 @@ pub(super) fn note_old_reclaim_why(why: &'static str) {
     OLD_RECLAIM_WHY.with(|c| c.set(why));
 }
 
+crate::perry_thread_local! {
+    /// The assists (R-ASSIST-QUANTUM) the budgeted full now finishing took, for
+    /// its done line; `usize::MAX` when none is finishing.
+    #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__perry_gcdiag"))]
+    static FULL_ASSISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+pub(super) fn note_full_assists(assists: usize) {
+    if gc_log_enabled() {
+        let _ = FULL_ASSISTS.try_with(|c| c.set(assists));
+    }
+}
+
 /// Compiled-code temp roots held right now (WASI only; other targets root
 /// compiled temporaries on the native stack).
 fn temp_root_depth() -> usize {
@@ -64,8 +77,20 @@ pub(super) fn log_collection(
         return;
     }
     let why = OLD_RECLAIM_WHY.with(|c| c.replace(""));
+    // Only a full's line takes the note: a minor's line between the note and
+    // the full's done line must leave it there.
+    let assists = if full {
+        FULL_ASSISTS.try_with(|c| c.replace(usize::MAX)).unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
+    let assists = if assists != usize::MAX {
+        format!(" assists={assists}")
+    } else {
+        String::new()
+    };
     eprintln!(
-        "[gc-log] kind={} trigger={:?} why={} pause_us={} freed={} old={} ext={} handles={} temps={}{}",
+        "[gc-log] kind={} trigger={:?} why={} pause_us={} freed={} old={} ext={} handles={} temps={}{}{}",
         if full { "full" } else { "minor" },
         trigger,
         if full && !why.is_empty() { why } else { "-" },
@@ -75,6 +100,7 @@ pub(super) fn log_collection(
         super::policy::external_side_live_bytes(),
         super::runtime_handle_stack_len(),
         temp_root_depth(),
+        assists,
         memory_suffix(),
     );
 }
@@ -767,11 +793,6 @@ pub(super) enum BarrierTraceCounter {
     RememberedSetInsertAttempts,
     NewInserts,
     DirtyPageMarkAttempts,
-    /// #7187 Phase B: a `mark_dirty_old_page` call the "already dirty" cache
-    /// answered without touching the modbuf or the arena page metadata. Bumps
-    /// `dirty_page_mark_attempts` as well, so that counter keeps meaning
-    /// "calls" and stays comparable with pre-Phase-B measurements.
-    DirtyPageCacheHits,
     NewDirtyPages,
     ConservativeParentSpanMarks,
     /// #7187: a barrier call whose child WAS a heap pointer but which exited
@@ -1114,8 +1135,6 @@ impl GcCycleTrace {
             "live_object_count": self.old_pages.live_object_count,
             "dead_object_count": self.old_pages.dead_object_count,
             "pinned_object_count": self.old_pages.pinned_object_count,
-            "dirty_pages": self.old_pages.dirty_pages,
-            "dirty_slots": self.old_pages.dirty_slots,
             "fragmented_pages": self.old_pages.fragmented_pages,
             "evacuation_eligible_pages": self.old_pages.evacuation_eligible_pages,
         });
@@ -1438,7 +1457,9 @@ pub(super) fn pause_step_json(step: GcPauseStepTrace) -> serde_json::Value {
             "configured_work_budget": progress_budget.work_units,
             "soft_pause_target_us": progress_budget.pause_us,
             "ordinary_budgeted": step.progress_kind.is_budgeted(),
-            "ordinary_pause_stats_include": step.progress_kind.is_budgeted(),
+            // The snapshot and the minor fallback's mark are atomic slices
+            // (no work budget): reported, not counted as ordinary steps.
+            "ordinary_pause_stats_include": step.progress_kind.is_budgeted() && step.work_units.is_some(),
             "within_soft_pause_target": within_soft_pause_target,
         },
     })

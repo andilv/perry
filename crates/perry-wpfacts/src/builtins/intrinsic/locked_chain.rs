@@ -25,6 +25,13 @@ pub(crate) fn object_proto_lacks(name: &str) -> bool {
     members::member(members::Family::Object, name).is_none()
 }
 
+/// OHOP: `%Object.prototype%`'s intrinsic description holds `name` as a
+/// method (`hasOwnProperty`, `toString`, ...; `constructor` and the
+/// `__proto__` accessor are none): `derive::object_proto_member`.
+pub(crate) fn object_proto_method(name: &str) -> bool {
+    members::object_proto_methods().any(|k| k == name)
+}
+
 /// `%Array.prototype%`'s intrinsic description lacks `name`, and so does
 /// `%Object.prototype%`'s, which follows it on an array's chain
 /// (`derive::array_absent`).
@@ -72,7 +79,10 @@ pub(in crate::builtins) fn native_chain_start(
 ) -> Option<&'static perry_hir::realm_manifest::RealmEntry> {
     loads::view_chain(Some(holder)).or_else(|| match holder.ends_with(".prototype") {
         true => members::realm_entry(holder),
-        false => members::realm_entry(&format!("{holder}.prototype")),
+        // An exact prototype name such as `process.stdio.<prototype>` first.
+        false => members::realm_entry(holder)
+            .filter(|e| e.kind == perry_hir::realm_manifest::RealmKind::Prototype)
+            .or_else(|| members::realm_entry(&format!("{holder}.prototype"))),
     })
 }
 

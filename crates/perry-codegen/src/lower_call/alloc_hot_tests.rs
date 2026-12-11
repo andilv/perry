@@ -84,6 +84,7 @@ fn ir_opts() -> CompileOptions {
         imported_func_has_rest: std::collections::HashSet::new(),
         imported_func_synthetic_arguments: std::collections::HashSet::new(),
         imported_func_rest_and_arguments: std::collections::HashSet::new(),
+        imported_func_receivers: std::collections::HashMap::new(),
         imported_func_return_types: std::collections::HashMap::new(),
         imported_vars: std::collections::HashSet::new(),
         output_type: "executable".to_string(),
@@ -112,6 +113,7 @@ fn ir_opts() -> CompileOptions {
         module_deferred_init_deps: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
+        program_may_register_loader_hooks: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -275,6 +277,7 @@ fn walk_module(recurse: bool) -> Module {
                 }],
                 type_args: Vec::new(),
                 byte_offset: 0,
+                callee_text: None,
             })],
             else_branch: None,
         });
@@ -325,6 +328,7 @@ fn walk_module(recurse: bool) -> Module {
         args: vec![Expr::Number(8.0)],
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     })];
     m.init_kind = ModuleInitKind::Eager;
     m
@@ -390,6 +394,7 @@ fn indirect_closure_module(site_count: u32, call_in_loop: bool) -> Module {
         args: Vec::new(),
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     });
     if call_in_loop {
         m.init.push(Stmt::While {
@@ -470,6 +475,7 @@ fn the_hot_cache_read_is_marked_gc_leaf_in_bodies_without_root_slots() {
                 args: Vec::new(),
                 type_args: Vec::new(),
                 byte_offset: 0,
+                callee_text: None,
             }),
             0,
         )],
@@ -591,41 +597,8 @@ fn every_inline_birth_ir() -> String {
 
 #[cfg(not(feature = "native-frontend-host"))]
 #[test]
-fn every_inline_birth_uses_live_flags_and_seeds_initialized_slots() {
+fn every_inline_birth_is_a_plain_bump_with_a_constant_header() {
     inline_birth_invariant::check(&every_inline_birth_ir());
-}
-
-#[cfg(not(feature = "native-frontend-host"))]
-#[test]
-#[should_panic(expected = "header must depend on a LIVE birth flag load")]
-fn a_scalar_birth_header_without_its_live_color_is_refused() {
-    let ir = every_inline_birth_ir();
-    inline_birth_invariant::check(&inline_birth_invariant::sabotaged(
-        &ir,
-        inline_birth_invariant::Sabotage::HeaderColor { vector: false },
-    ));
-}
-
-#[cfg(not(feature = "native-frontend-host"))]
-#[test]
-#[should_panic(expected = "missing %color = shl i64 %wide_flags, 8")]
-fn a_vector_birth_header_without_its_live_color_is_refused() {
-    let ir = every_inline_birth_ir();
-    inline_birth_invariant::check(&inline_birth_invariant::sabotaged(
-        &ir,
-        inline_birth_invariant::Sabotage::HeaderColor { vector: true },
-    ));
-}
-
-#[cfg(not(feature = "native-frontend-host"))]
-#[test]
-#[should_panic(expected = "seed before ALL slots/header metadata initialized")]
-fn a_birth_seed_before_initialization_is_refused() {
-    let ir = every_inline_birth_ir();
-    inline_birth_invariant::check(&inline_birth_invariant::sabotaged(
-        &ir,
-        inline_birth_invariant::Sabotage::SeedBeforeInitialization,
-    ));
 }
 
 #[path = "inline_birth_invariant.rs"]
@@ -672,7 +645,6 @@ fn birth_initialization_is_shared_and_fast_calls_cannot_collect() {
         "color belongs in the shared routine for non-complete constructors"
     );
     assert!(!caller.contains("call ptr @js_inline_arena_slow_alloc("));
-    assert!(!caller.contains("call void @js_gc_note_black_birth("));
 }
 
 /// #8591: the public entry resolves the thread's stable arena state once, and

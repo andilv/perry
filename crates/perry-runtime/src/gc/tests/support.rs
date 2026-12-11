@@ -54,7 +54,7 @@ pub(super) fn assert_marked_user_ptr(ptr: usize, label: &str) {
     unsafe {
         let header = header_from_user_ptr(ptr as *const u8);
         assert_ne!(
-            (*header).gc_flags & GC_FLAG_MARKED,
+            u8::from(crate::gc::mark_state::is_marked(header)),
             0,
             "{label} should be marked"
         );
@@ -187,6 +187,9 @@ pub(super) fn complete_budgeted_gc_cycle() -> JsGcStepResult {
 /// to a known-empty state.
 pub(super) fn reset_remembered_set() {
     remembered_set_clear();
+    // Recorded old slots persist across `remembered_set_clear` (it empties the
+    // owner form only); a fixture that starts from nothing drops them too.
+    crate::arena::remembered_clear_all();
     // The old-page index describes retained heap objects, not roots. Clearing
     // it strands old key-list children when a second fixture collects.
 }
@@ -881,10 +884,41 @@ pub(super) unsafe fn assert_string_bytes(ptr: *const crate::StringHeader, expect
     assert_eq!(bytes, expected);
 }
 
-pub(super) fn old_page_dirty_for(page: usize) -> bool {
-    crate::arena::old_page_meta_for_tests(page)
-        .map(|meta| meta.dirty)
-        .unwrap_or(false)
+/// Pages holding a recorded old slot, sorted. The remembered set is per
+/// word; page-granular fixtures ask which pages its recorded slots touch.
+pub(super) fn recorded_old_slot_pages() -> Vec<usize> {
+    let mut cursor = crate::arena::RememberedSlotCursor::new();
+    let mut pages = Vec::new();
+    while let Some(slot) = cursor.next() {
+        pages.push(crate::arena::generation_page_for_addr(slot));
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
+/// Pages the remembered set covers: a recorded slot (bit) or an owner entry
+/// (`EXTERNAL_DIRTY_SLOT_PAGES`, e.g. the opaque barrier's parent span).
+pub(super) fn remembered_coverage_pages() -> Vec<usize> {
+    let mut pages = recorded_old_slot_pages();
+    EXTERNAL_DIRTY_SLOT_PAGES.with(|s| pages.extend(s.borrow().keys().copied()));
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
+pub(super) fn remembered_coverage_page_count() -> usize {
+    remembered_coverage_pages().len()
+}
+
+/// Is `page` covered by a recorded slot or an owner entry?
+pub(super) fn old_page_has_recorded_slot(page: usize) -> bool {
+    remembered_coverage_pages().contains(&page)
+}
+
+/// Drop the recorded slots of one page (a fixture premise: nothing covers it).
+pub(super) fn clear_recorded_slots_on_page(page: usize) {
+    crate::arena::remembered_range_clear(page << 12, crate::arena::GENERATION_PAGE_SIZE);
 }
 
 pub(super) extern "C" fn test_no_capture_singleton_func(
@@ -1250,5 +1284,23 @@ impl PreciseRootVerificationOff {
 impl Drop for PreciseRootVerificationOff {
     fn drop(&mut self) {
         PRECISE_ROOT_VERIFICATION.with(|on| on.set(self.0));
+    }
+}
+
+/// Run the native releases a test's collection queued, as the precise
+/// safepoint after a collection does (a collection never runs them itself).
+pub(super) fn run_owed_releases() {
+    while crate::native_handle::drain_deferred_releases() {}
+}
+
+/// Move every live young object out of the young space (tenuring age 1, then
+/// minors until no survivor stays young). A budgeted full leaves the young
+/// space to the minor (TRIGFULL1, R-YOUNG-OUT), so a fixture whose subject
+/// must be judged by the full's own marks makes it old with this first.
+/// Raw young addresses are stale afterwards: read them back from their roots.
+pub(super) fn promote_young_space_for_tests() {
+    let _age = crate::gc::tenuring::set_survivals_for_test(1);
+    for _ in 0..4 {
+        let _ = gc_collect_minor();
     }
 }

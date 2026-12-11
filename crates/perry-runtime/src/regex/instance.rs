@@ -6,10 +6,6 @@ use crate::gc::RuntimeHandleScope;
 use crate::value::js_nanbox_pointer;
 use std::cell::Cell;
 
-static PROTOTYPE_READ: crate::object::IntrinsicPrivateReadSite =
-    crate::object::IntrinsicPrivateReadSite::new(
-        &crate::object::runtime_layouts::intrinsic_private_atoms::REGEXP_PROTOTYPE,
-    );
 crate::perry_thread_local! {
     static BIRTH_SHAPE: Cell<u32> = const { Cell::new(0) };
 }
@@ -23,7 +19,8 @@ pub(super) fn new(data: impl FnOnce() -> *const RegExpData) -> *mut RegExpHeader
     if crate::gc::host_active() {
         let scope = RuntimeHandleScope::new();
         let data = scope.root_raw_const_ptr(data());
-        let receiver = scope.root_raw_mut_ptr(crate::object::object_alloc_plain_born(2, LayoutWord(0)).0);
+        let receiver =
+            scope.root_raw_mut_ptr(crate::object::object_alloc_plain_born(2, LayoutWord(0)).0);
         let owner = receiver.with_const_ptr::<RegExpHeader, _>(|r| js_nanbox_pointer(r as i64));
         let prototype = scope.root_nanbox_f64(
             crate::object::global_this::host_regexp_intrinsics::owner_prototype(owner, 28),
@@ -120,7 +117,8 @@ pub(crate) fn new_with_prototype(
 ) -> *mut RegExpHeader {
     let scope = RuntimeHandleScope::new();
     let prototype = scope.root_nanbox_f64(prototype);
-    let receiver = scope.root_raw_mut_ptr(crate::object::object_alloc_plain_born(2, LayoutWord(0)).0);
+    let receiver =
+        scope.root_raw_mut_ptr(crate::object::object_alloc_plain_born(2, LayoutWord(0)).0);
     initialize_native(&receiver, data, prototype.get_nanbox_f64())
 }
 
@@ -130,7 +128,7 @@ fn initialize_native(
     data: &crate::gc::RuntimeHandle<'_>,
     prototype: f64,
 ) -> *mut RegExpHeader {
-    let receiver = prepare_shape_for(receiver.get_raw_mut_ptr(), prototype, false);
+    let receiver = receiver.with_mut_ptr(|r| prepare_shape_for(r, prototype, false));
     unsafe {
         crate::object::store_object_field_slot_layout_deferred(
             receiver,
@@ -330,14 +328,13 @@ pub(crate) unsafe fn birth_set_last_index(receiver: *mut RegExpHeader, n: f64) {
     *slot(receiver, 1) = n.to_bits();
 }
 
-// Read the realm intrinsic through the same private slot machinery as matcher
-// data. Neither this read nor BIRTH_SHAPE retains a managed pointer.
-// Inlined into its one caller (`prepare_shape`), as it always was.
+// The realm's %RegExp.prototype%, from its family cell (births the family
+// on the first ask). Neither this read nor BIRTH_SHAPE retains a managed
+// pointer. Inlined into its one caller (`prepare_shape`), as it always was.
 #[inline(always)]
 pub(crate) fn intrinsic_prototype() -> f64 {
-    // `RegExp` is a phase-A family: the realm's core holds its private slot.
-    let global = crate::object::realm_core();
-    PROTOTYPE_READ
-        .read(global)
-        .expect("realm has installed the RegExp intrinsic")
+    let proto =
+        crate::array::intrinsic_prototype_addr(crate::object::BuiltinConstructorIdentity::RegExp);
+    assert_ne!(proto, 0, "realm has no RegExp intrinsic");
+    js_nanbox_pointer(proto as i64)
 }

@@ -239,7 +239,6 @@ pub extern "C" fn js_array_concat(
             } else {
                 source_value
             };
-            crate::string::js_string_addref_if_heap_string(value);
             let index = (*result).length as usize;
             // GC_STORE_AUDIT(BARRIERED): note_array_slot records layout and
             // emits the write barrier before the slot becomes reachable.
@@ -294,7 +293,10 @@ pub extern "C" fn js_array_reverse(arr: *mut ArrayHeader) -> *mut ArrayHeader {
     // pointer (reverse returns its receiver).
     if crate::array::plain_object_value(arr).is_some() {
         let recv = f64::from_bits(crate::value::JSValue::pointer(arr as *const u8).bits());
-        crate::array::js_array_reverse_value(recv);
+        // Accessors on the receiver may collect: return it from its root (#15217).
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let receiver = scope.root_raw_mut_ptr(arr);
+        let (_, arr) = receiver.across_mut(|| crate::array::js_array_reverse_value(recv));
         return arr;
     }
     // #3148/#2879: TypedArray receiver — reverse over element-typed storage.
@@ -314,7 +316,10 @@ pub extern "C" fn js_array_reverse(arr: *mut ArrayHeader) -> *mut ArrayHeader {
         // A frozen, sealed or non-extensible Array, or a read-only `length`:
         // the spec steps (`generic_object::restricted_array_value`).
         if let Some(recv) = crate::array::restricted_array_value(arr) {
-            crate::array::generic_object_reverse(recv);
+            // Accessors on the receiver may collect: return it from its root (#15217).
+            let scope = crate::gc::RuntimeHandleScope::new();
+            let receiver = scope.root_raw_mut_ptr(arr);
+            let (_, arr) = receiver.across_mut(|| crate::array::generic_object_reverse(recv));
             return arr;
         }
         // A raw slot swap is only equivalent to Reverse when every index is
@@ -451,46 +456,72 @@ pub extern "C" fn js_array_reverse_value(receiver: f64) -> f64 {
         }
     }
 
-    let object = crate::object::js_object_coerce(receiver);
-    let len = reverse_length_of_array_like(object);
-    if reverse_is_boxed_string(object) && len > 1 {
+    // The `length` getter and the element accessors may collect: read the
+    // object and the two moving values back from roots.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let object_handle = scope.root_nanbox_f64(crate::object::js_object_coerce(receiver));
+    let object = || object_handle.get_nanbox_f64();
+    let handle = || object().to_bits() as i64;
+    let len = reverse_length_of_array_like(object());
+    if reverse_is_boxed_string(object()) && len > 1 {
         reverse_throw_type_error(b"Cannot assign to read only property");
     }
     if len <= 1 {
-        return object;
+        return object();
     }
 
-    let handle = object.to_bits() as i64;
     let object_ptr =
-        crate::value::js_nanbox_get_pointer(object) as *mut crate::object::ObjectHeader;
+        || crate::value::js_nanbox_get_pointer(object()) as *mut crate::object::ObjectHeader;
+    let undefined = || f64::from_bits(crate::value::TAG_UNDEFINED);
     let mut lower = 0u64;
     let mut upper = len - 1;
     while lower < upper {
-        let lower_exists = reverse_has_own_index(object, lower);
-        let upper_exists = reverse_has_own_index(object, upper);
-        let lower_value = if lower_exists {
-            crate::object::js_object_get_index_polymorphic(handle, lower as f64)
+        let lower_exists = reverse_has_own_index(object(), lower);
+        let upper_exists = reverse_has_own_index(object(), upper);
+        let pair = crate::gc::RuntimeHandleScope::new();
+        let lower_value = pair.root_nanbox_f64(if lower_exists {
+            crate::object::js_object_get_index_polymorphic(handle(), lower as f64)
         } else {
-            f64::from_bits(crate::value::TAG_UNDEFINED)
-        };
-        let upper_value = if upper_exists {
-            crate::object::js_object_get_index_polymorphic(handle, upper as f64)
+            undefined()
+        });
+        let upper_value = pair.root_nanbox_f64(if upper_exists {
+            crate::object::js_object_get_index_polymorphic(handle(), upper as f64)
         } else {
-            f64::from_bits(crate::value::TAG_UNDEFINED)
-        };
+            undefined()
+        });
+        let (lower_value, upper_value) = (
+            || lower_value.get_nanbox_f64(),
+            || upper_value.get_nanbox_f64(),
+        );
 
         match (lower_exists, upper_exists) {
             (true, true) => {
-                crate::object::js_object_set_index_polymorphic(handle, lower as f64, upper_value);
-                crate::object::js_object_set_index_polymorphic(handle, upper as f64, lower_value);
+                crate::object::js_object_set_index_polymorphic(
+                    handle(),
+                    lower as f64,
+                    upper_value(),
+                );
+                crate::object::js_object_set_index_polymorphic(
+                    handle(),
+                    upper as f64,
+                    lower_value(),
+                );
             }
             (false, true) => {
-                crate::object::js_object_set_index_polymorphic(handle, lower as f64, upper_value);
-                reverse_delete_index(object_ptr, upper);
+                crate::object::js_object_set_index_polymorphic(
+                    handle(),
+                    lower as f64,
+                    upper_value(),
+                );
+                reverse_delete_index(object_ptr(), upper);
             }
             (true, false) => {
-                reverse_delete_index(object_ptr, lower);
-                crate::object::js_object_set_index_polymorphic(handle, upper as f64, lower_value);
+                reverse_delete_index(object_ptr(), lower);
+                crate::object::js_object_set_index_polymorphic(
+                    handle(),
+                    upper as f64,
+                    lower_value(),
+                );
             }
             (false, false) => {}
         }
@@ -498,7 +529,7 @@ pub extern "C" fn js_array_reverse_value(receiver: f64) -> f64 {
         lower += 1;
         upper -= 1;
     }
-    object
+    object()
 }
 
 fn reverse_length_of_array_like(object: f64) -> u64 {
@@ -573,11 +604,6 @@ unsafe fn fill_through_set(
 /// `value`. Returns the same array pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_fill(arr: *mut ArrayHeader, value: f64) -> *mut ArrayHeader {
-    // #5552: `fill` writes the same source into every slot — a uniquely-owned
-    // (refcount==1) string would alias the source AND every filled slot to each
-    // other, so a later `s += x` corrupts them all. Demote once to shared (no-op
-    // for SSO / non-string; mirrors `js_array_push_f64`, #5548).
-    crate::string::js_string_addref_if_heap_string(value);
     // #3148/#2879: TypedArray receiver — fill the whole array, element-typed.
     // Asked BEFORE `clean_arr_ptr_mut`, which rejects a `TypedArrayHeader`
     // outright (see `typed_array_receiver`); as a post-clean branch this was
@@ -672,9 +698,6 @@ pub extern "C" fn js_array_fill_range(
     start: f64,
     end: f64,
 ) -> *mut ArrayHeader {
-    // #5552: demote a uniquely-owned source string once before it fills the
-    // range (no-op for SSO / non-string). See `js_array_fill`.
-    crate::string::js_string_addref_if_heap_string(value);
     // #3148/#2879: TypedArray receiver — fill [start, end) over element-typed
     // storage. Pre-clean for the reason `typed_array_receiver` documents.
     if let Some(ta) = typed_array_receiver(arr) {
@@ -780,11 +803,6 @@ pub extern "C" fn js_array_fill_generic(
     has_end: i32,
     end: f64,
 ) -> f64 {
-    // #5552: demote a uniquely-owned source string once before any slot write.
-    // The array receiver delegates to `js_array_fill`/`_range` (which also
-    // demote — idempotent), but the generic object-receiver loop below writes
-    // `value` into every index directly, so the demote must happen here too.
-    crate::string::js_string_addref_if_heap_string(value);
     let receiver_value = JSValue::from_bits(receiver.to_bits());
     if receiver_value.is_null() || receiver_value.is_undefined() {
         throw_fill_nullish_receiver();

@@ -52,16 +52,21 @@ mod finalizer_storage {
             cell.value_addr()
         })
     }
-    pub(super) static KEY: crate::tls_hot::HotKey<Value> = crate::tls_hot::HotKey::new(
-        crate::tls_hot::SlotId::named(concat!(
+    /// This key's resolver: the hook slot the installer fills.
+    pub(super) enum Resolve {}
+    impl crate::tls_hot::HotResolve for Resolve {
+        fn resolve(idx: u32) -> Result<*mut u8, crate::tls_hot::AccessError> {
+            crate::native_finalizer_hook::resolve_finalizer_storage(idx)
+        }
+    }
+    pub(super) static KEY: crate::tls_hot::HotKey<Value, Resolve> =
+        crate::tls_hot::HotKey::new(crate::tls_hot::SlotId::named(concat!(
             module_path!(),
             "::PENDING_FINALIZERS@",
             line!(),
             ":",
             column!()
-        )),
-        crate::native_finalizer_hook::resolve_finalizer_storage,
-    );
+        )));
 }
 use finalizer_storage::KEY as PENDING_FINALIZERS;
 
@@ -306,9 +311,6 @@ pub unsafe extern "C" fn napi_add_finalizer(
         }
         let live_owner = value_bits(env, object).ok().and_then(owner_from_bits);
         let link = live_owner.and_then(owned::weak_link);
-        if let Some(bits) = link {
-            crate::gc::runtime_write_barrier_root_nanbox(bits);
-        }
         with_env_mut(env, |env| {
             if let Some(reference) = env.reference_mut(*result) {
                 reference.finalizer_link = link.map(|link| (link, finalizer_id));

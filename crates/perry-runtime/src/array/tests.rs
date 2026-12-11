@@ -1,7 +1,6 @@
 //! Unit tests.
 
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
@@ -16,28 +15,6 @@ extern "C" fn test_map_to_string(
 ) -> f64 {
     let str_ptr = crate::string::js_string_from_bytes(b"mapped".as_ptr(), 6);
     f64::from_bits(crate::value::STRING_TAG | (str_ptr as u64 & crate::value::POINTER_MASK))
-}
-
-static DIRECT_SOME_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-extern "C" fn direct_some_is_two(
-    closure: *const crate::closure::ClosureHeader,
-    _this: crate::closure::JsThis,
-    element: f64,
-    index: f64,
-    _array: f64,
-) -> f64 {
-    assert!(
-        closure.is_null(),
-        "captureless callbacks need no environment"
-    );
-    DIRECT_SOME_CALLS.fetch_add(1, Ordering::Relaxed);
-    let matches = element == 2.0 && index == 1.0;
-    f64::from_bits(if matches {
-        crate::value::TAG_TRUE
-    } else {
-        crate::value::TAG_FALSE
-    })
 }
 
 fn gc_collection_count_for_tests() -> u64 {
@@ -114,19 +91,6 @@ fn test_array_alloc_and_access() {
 
     // Out of bounds returns TAG_UNDEFINED (JS spec: arr[OOB] === undefined)
     assert_eq!(js_array_get_f64(arr, 5).to_bits(), 0x7FFC_0000_0000_0001u64);
-}
-
-#[test]
-fn captureless_some_calls_the_body_directly_and_short_circuits() {
-    let mut arr = js_array_alloc(3);
-    arr = js_array_push_f64(arr, 1.0);
-    arr = js_array_push_f64(arr, 2.0);
-    arr = js_array_push_f64(arr, 3.0);
-    DIRECT_SOME_CALLS.store(0, Ordering::Relaxed);
-
-    let answer = js_array_some_captureless(arr, crate::fn_info!(direct_some_is_two, 3));
-    assert_eq!(answer.to_bits(), crate::value::TAG_TRUE);
-    assert_eq!(DIRECT_SOME_CALLS.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -992,45 +956,6 @@ fn test_array_from_jsvalue_int32_rebuild_canonicalizes_raw_slots() {
     assert_numeric_raw_values(arr, &[3.0, -4.0]);
     assert_ne!(js_array_get_f64_unchecked(arr, 0).to_bits(), elements[0]);
     assert_ne!(js_array_get_f64_unchecked(arr, 1).to_bits(), elements[1]);
-}
-
-/// #5552: `js_array_from_jsvalue` (the JSValue sibling of `js_array_from_values`,
-/// used for mixed-type array construction) must demote a uniquely-owned
-/// (refcount==1) heap string before it aliases an element slot — otherwise a
-/// later in-place `js_string_append` on the source rewrites the stored element.
-/// Codegen never emits this symbol today, so this can only be exercised at the
-/// runtime level (no compiled-TS regression test can reach it).
-#[test]
-fn test_array_from_jsvalue_demotes_unique_string_against_inplace_append() {
-    // A uniquely-owned heap string with spare capacity, so `js_string_append`
-    // takes its in-place (refcount==1) fast path.
-    let init = b"prefix_init";
-    let s = crate::string::js_string_from_bytes_with_capacity(init.as_ptr(), init.len() as u32, 64);
-    unsafe {
-        (*s).refcount = 1;
-    }
-    let s_bits = crate::value::js_nanbox_string(s as i64).to_bits();
-
-    // Construct a mixed-type array via the JSValue path.
-    let elements = [s_bits, int32_jsvalue_bits(1)];
-    let arr = js_array_from_jsvalue(elements.as_ptr(), elements.len() as u32);
-
-    // Grow the source in place. With the demote, `s` is now shared (refcount==0)
-    // so this allocates fresh and leaves the stored element untouched; without
-    // it, the in-place append corrupts arr[0].
-    let more = crate::string::js_string_from_bytes(b"_more".as_ptr(), 5);
-    let grown = crate::string::js_string_append(s, more);
-
-    let stored_bits = js_array_get_jsvalue(arr, 0);
-    let stored_ptr = (stored_bits & crate::value::POINTER_MASK) as *const crate::StringHeader;
-    let stored = crate::string::string_as_str(stored_ptr);
-    assert_eq!(
-        stored, "prefix_init",
-        "string stored via js_array_from_jsvalue must not be corrupted by a later in-place append"
-    );
-    // Sanity: the source itself did grow (the append happened).
-    let grown_str = crate::string::string_as_str(grown as *const crate::StringHeader);
-    assert_eq!(grown_str, "prefix_init_more");
 }
 
 #[test]

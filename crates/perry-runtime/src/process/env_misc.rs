@@ -814,9 +814,9 @@ pub extern "C" fn js_process_emit_warning(warning: f64, type_name: f64, code: f6
     schedule_warning(warning_value, &label, &raw_code, &msg, &detail);
 }
 
-/// process.availableMemory() -> number. Free system memory available to
-/// the process in bytes. Delegates to `js_os_freemem`'s host-statistics
-/// path on macOS/iOS, sysinfo on Linux, GlobalMemoryStatusEx on Windows.
+// process.availableMemory() -> number. Free system memory available to
+// the process in bytes. Delegates to `js_os_freemem`'s host-statistics
+// path on macOS/iOS, sysinfo on Linux, GlobalMemoryStatusEx on Windows.
 // `process.availableMemory` (dispatch ("process", "availableMemory")): reads the host memory statistics;
 // no argument and no `this` is read, nothing is thrown.
 crate::realm_decl! { "node:process.availableMemory", effects = { returns(prim(num)) } }
@@ -825,11 +825,11 @@ pub extern "C" fn js_process_available_memory() -> f64 {
     crate::os::js_os_freemem()
 }
 
-/// process.constrainedMemory() -> number. The memory limit imposed by the
-/// OS (cgroups v2 on Linux containers), in bytes. Returns 0 when no
-/// effective limit applies — Node also returns 0 in that case. macOS and
-/// Windows have no per-process equivalent we read here, so they always
-/// return 0.
+// process.constrainedMemory() -> number. The memory limit imposed by the
+// OS (cgroups v2 on Linux containers), in bytes. Returns 0 when no
+// effective limit applies — Node also returns 0 in that case. macOS and
+// Windows have no per-process equivalent we read here, so they always
+// return 0.
 // `process.constrainedMemory` (dispatch ("process", "constrainedMemory")): reads the cgroup limit files;
 // no argument and no `this` is read, nothing is thrown.
 crate::realm_decl! { "node:process.constrainedMemory", effects = { returns(prim(num)) } }
@@ -1657,14 +1657,8 @@ pub extern "C" fn js_process_memory_usage() -> f64 {
     obj.set(0, JSValue::from_bits((rss as f64).to_bits()));
     obj.set(1, JSValue::from_bits((heap_total as f64).to_bits()));
     obj.set(2, JSValue::from_bits((heap_used as f64).to_bits()));
-    obj.set(
-        3,
-        JSValue::from_bits((external as f64).to_bits()),
-    );
-    obj.set(
-        4,
-        JSValue::from_bits((array_buffers as f64).to_bits()),
-    );
+    obj.set(3, JSValue::from_bits((external as f64).to_bits()));
+    obj.set(4, JSValue::from_bits((array_buffers as f64).to_bits()));
 
     // Return as NaN-boxed pointer (convert bits to f64)
     f64::from_bits(JSValue::pointer(obj.finish() as *const u8).bits())

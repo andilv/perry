@@ -1,12 +1,24 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One usable block per aligned Linux region. Other backends keep their
-/// existing geometry until their OS reservation implementation is validated.
-#[cfg(target_os = "linux")]
-pub(crate) const BLOCK_SIZE: usize = super::region::ALIGN;
-#[cfg(not(target_os = "linux"))]
-pub(crate) const BLOCK_SIZE: usize = 1024 * 1024;
+/// Usable bytes of one block: one aligned region (2 MiB Linux, 1 MiB
+/// elsewhere) less its in-band metadata (`region::META`).
+pub(crate) const BLOCK_SIZE: usize = super::region::ALIGN - super::region::META;
+
+/// The bump bound of a block of `size` usable bytes: the block itself, or
+/// for an oversized extent its first region. Every header must lie in the
+/// first region of its extent, where its in-band mark bitmap is
+/// (`MarkBits::of`); a bump that ends by this bound starts nothing past it.
+/// The one cell an oversized extent exists for is placed whole at offset 0
+/// (`ArenaBlock::alloc`'s refusal branch), so it needs no larger bound.
+#[inline]
+pub(crate) const fn bump_end_for(size: usize) -> usize {
+    if size < BLOCK_SIZE {
+        size
+    } else {
+        BLOCK_SIZE
+    }
+}
 pub(crate) const FRESH_GENERAL_BLOCK_MIN_USED_BYTES: usize = 256 * 1024;
 
 /// Create a block of at least the given size (for oversized allocations)
@@ -15,8 +27,9 @@ fn block_size_for(min_size: usize) -> usize {
     if min_size <= BLOCK_SIZE {
         BLOCK_SIZE
     } else {
-        // Round up to next multiple of BLOCK_SIZE
-        min_size.div_ceil(BLOCK_SIZE) * BLOCK_SIZE
+        // Whole regions, the in-band metadata included.
+        use super::region::{ALIGN, META};
+        (min_size + META).div_ceil(ALIGN) * ALIGN - META
     }
 }
 
@@ -77,9 +90,10 @@ unsafe fn release_block_pages(data: *mut u8, size: usize) -> usize {
     {
         super::region::release(data, size)
     }
+    // The in-band metadata goes too: whoever reuses the block clears it.
     #[cfg(not(any(target_vendor = "apple", windows)))]
     {
-        decommit::release(data, size)
+        decommit::release(data.sub(super::region::META), size + super::region::META)
     }
 }
 
@@ -264,6 +278,8 @@ pub(super) fn block_pool_take(size: usize) -> Option<*mut u8> {
         // A pooled block may have been released by its reuse window or as an
         // idle Eden block before it was pooled; reactivate on every handoff.
         unsafe { super::region::reuse(block.data, block.size) };
+        // Its in-band marks are stale or, after a release, undefined.
+        unsafe { super::MarkBits::of(block.data as usize).clear_block() };
         Some(block.data)
     })?;
     let charge = super::region::backing_len(size);
@@ -395,6 +411,7 @@ fn try_alloc_block(
             extent_kind: kind,
             data,
             size,
+            bump_end: crate::arena::bump_end_for(size),
             offset: 0,
             object_starts: new_object_start_bitmap(size),
             dead_cycles: 0,
@@ -411,6 +428,7 @@ fn try_alloc_block(
         extent_kind: kind,
         data,
         size,
+        bump_end: crate::arena::bump_end_for(size),
         offset: 0,
         object_starts: new_object_start_bitmap(size),
         dead_cycles: 0,
@@ -425,8 +443,14 @@ fn try_alloc_block(
 pub(crate) const OBJECT_START_SHIFT: usize = 3;
 const OBJECT_START_BYTES_PER_WORD: usize = 64 << OBJECT_START_SHIFT;
 
-pub(crate) fn new_object_start_bitmap(size: usize) -> Box<[u64]> {
-    vec![0; size.div_ceil(OBJECT_START_BYTES_PER_WORD)].into_boxed_slice()
+/// The block metadata: the exact object-start bitmap. The slot remembered set
+/// is mapped only when the block becomes old (`arena::remembered_slots`).
+pub(crate) fn new_object_start_bitmap(size: usize) -> super::BlockMeta {
+    debug_assert_eq!(
+        super::remembered_slots::bitmap_words(size),
+        size.div_ceil(OBJECT_START_BYTES_PER_WORD)
+    );
+    super::BlockMeta::new(size)
 }
 
 /// Reserve a block, running one emergency full collection if the OS refuses
@@ -483,10 +507,13 @@ pub(crate) struct ArenaBlock {
     pub(crate) data: *mut u8,
     pub(crate) size: usize,
     pub(crate) offset: usize,
-    /// Exact GC-object header starts in this block, one bit per 8-byte slot.
-    /// The boxed allocation stays stable when this struct moves in a `Vec`;
-    /// page metadata caches its raw pointer.
-    pub(crate) object_starts: Box<[u64]>,
+    /// Where bumping stops: `bump_end_for(size)`. Fixed for the block's life.
+    pub(crate) bump_end: usize,
+    /// Block metadata: exact GC-object header starts, one bit per 8-byte
+    /// slot, and the slot remembered set while the block is old
+    /// (`arena::remembered_slots`). The boxed allocation stays stable when
+    /// this struct moves in a `Vec`; page metadata caches its raw pointer.
+    pub(crate) object_starts: super::BlockMeta,
     /// Issue #73: number of consecutive GC cycles this block has been
     /// observed with zero live objects. Reset requires TWO consecutive
     /// dead observations so a block can't be reclaimed on the same
@@ -525,7 +552,13 @@ impl ArenaBlock {
 
     #[inline]
     pub(crate) fn object_starts_ptr(&self) -> *mut u64 {
-        self.object_starts.as_ptr() as *mut u64
+        self.object_starts.starts_ptr()
+    }
+
+    /// The exact object-start words (without the remembered set).
+    #[inline]
+    pub(crate) fn object_start_words(&self) -> &[u64] {
+        self.object_starts.starts()
     }
 
     /// May the bump allocator use this block? Never a tombstone, and never a
@@ -538,12 +571,14 @@ impl ArenaBlock {
     }
 
     /// Reactivate released pages before the block is handed out. Idle discard
-    /// never touches the current block, and every block becomes current
-    /// before any of its bytes are written, so this is off the bump path.
+    /// never touches the current block, and every bump target becomes current
+    /// before any of its bytes are written, so this is off the bump path. A
+    /// large extent is written only while freshly installed, with no discard.
     #[inline]
     fn prepare_reuse(&mut self) {
         #[cfg(target_vendor = "apple")]
         if self.idle_pages_discarded {
+            debug_assert!(!self.data.is_null(), "a tombstone carries discard state");
             unsafe { super::region::reuse(self.data, self.size) };
             self.idle_pages_discarded = false;
         }
@@ -557,7 +592,19 @@ impl ArenaBlock {
         if self.offset != 0 {
             self.idle_pages_discarded = false;
         }
-        self.object_starts.fill(0);
+        // The block is emptied: its remembered slots go with its objects.
+        let starts = self.object_starts_ptr();
+        if starts.is_null() {
+            return;
+        }
+        if let Some(bits) = unsafe {
+            super::remembered_slots::RememberedBits::from_starts(self.data as usize, starts)
+        } {
+            unsafe { bits.clear_all() };
+        }
+        self.object_starts.starts_mut().fill(0);
+        // Its marks and its mark-start offset go with them too.
+        unsafe { super::MarkBits::of(self.data as usize).clear_block() };
     }
 
     /// Try to allocate within this block, respecting alignment
@@ -586,15 +633,45 @@ impl ArenaBlock {
         // out-of-bounds region.
         let aligned_offset = self.offset.checked_add(pad - 1)? & !(pad - 1);
         let bumped = aligned_offset.checked_add(size)?;
-        if bumped > self.size {
-            return None;
+        if bumped > self.bump_end {
+            return self.alloc_whole_extent(size);
         }
+        // `bump_end <= BLOCK_SIZE`: no bumped header leaves the first region.
+        debug_assert!(aligned_offset < BLOCK_SIZE);
 
         let ptr = unsafe { self.data.add(aligned_offset) };
         let next = bumped.checked_add(pad - 1)? & !(pad - 1);
         self.offset = next;
         crate::snap_census::birth(ptr, size);
         Some(ptr)
+    }
+
+    /// Turn this block into a tombstone: no extent, and a bump bound that
+    /// fits nothing, so an allocation that reaches it refuses as before.
+    #[inline]
+    pub(crate) fn retire_extent(&mut self) {
+        self.data = std::ptr::null_mut();
+        self.size = 0;
+        self.bump_end = 0;
+        // No pages to reactivate: `prepare_reuse` must never advise a null extent.
+        self.idle_pages_discarded = false;
+    }
+
+    /// The refusal branch of [`Self::alloc`]: a request past the bump bound
+    /// fits only as the one cell of an empty extent large enough for it (an
+    /// oversized block, or a dedicated large extent), placed at offset 0 —
+    /// region-aligned, so every alignment the bump honours. Its header is the
+    /// extent's first; what follows it starts nothing, since the offset is
+    /// then past `bump_end`.
+    #[cold]
+    #[inline(never)]
+    fn alloc_whole_extent(&mut self, size: usize) -> Option<*mut u8> {
+        if self.offset != 0 || size > self.size {
+            return None;
+        }
+        self.offset = size.checked_add(7)? & !7;
+        crate::snap_census::birth(self.data, size);
+        Some(self.data)
     }
 
     #[inline]
@@ -605,7 +682,8 @@ impl ArenaBlock {
         let pad = align.max(8);
         let aligned_offset = (self.offset + pad - 1) & !(pad - 1);
         let bumped = aligned_offset.checked_add(size)?;
-        if bumped > self.size {
+        // As in `alloc`: a bump up to `bump_end`, or the whole-extent cell.
+        if bumped > self.bump_end && (self.offset != 0 || size > self.size) {
             return None;
         }
         (self.data as usize).checked_add(aligned_offset)
@@ -805,8 +883,9 @@ impl ArenaCell {
                 extent_kind: super::region::Kind::NurseryBlock,
                 data: std::ptr::null_mut(),
                 size: 0,
+                bump_end: 0,
                 offset: 0,
-                object_starts: Box::new([]),
+                object_starts: super::BlockMeta::default(),
                 dead_cycles: 0,
                 old_free_holes: false,
                 pinned_summary: false,
@@ -879,7 +958,7 @@ impl Arena {
                 && !b.data.is_null()
                 && ((b.offset + align - 1) & !(align - 1))
                     .checked_add(size)
-                    .is_some_and(|n| n <= b.size)
+                    .is_some_and(|n| n <= b.bump_end)
         })?;
         let before = self.blocks[idx].offset;
         let ptr = self.blocks[idx].alloc(size, align)?;
@@ -937,19 +1016,30 @@ impl Arena {
                 let block = &self.blocks[self.current];
                 inline.data = block.data;
                 inline.offset = block.offset;
-                inline.size = super::inline::allocation_limit(block.offset, block.size);
+                inline.size =
+                    super::inline::allocation_limit(block.data, block.offset, block.bump_end);
             }
         });
     }
 
     /// Reserve **and** install a block. Never collects — see
     /// [`alloc_block_no_gc`] for why.
-    pub(crate) fn install_fresh_block(&mut self, size: usize) {
-        self.install_reserved_block(alloc_block_no_gc(size, self.generation));
+    pub(crate) fn install_fresh_block(&mut self, size: usize) -> usize {
+        self.install_reserved_block(alloc_block_no_gc(size, self.generation))
     }
 
-    /// Install a block that was reserved with no arena borrow live (#7022).
-    pub(crate) fn install_reserved_block(&mut self, fresh: ArenaBlock) {
+    /// Install a block that was reserved with no arena borrow live (#7022)
+    /// and return its index.
+    ///
+    /// An ordinary block becomes the bump target. A dedicated large extent
+    /// (an old birth larger than `BLOCK_SIZE`, see `region::kind_for`) never
+    /// does: the walkers, the sweep and the young-large release treat it as
+    /// the storage of the one object born at its start, so a small object
+    /// bumped into its slack is invisible to them and is overwritten once
+    /// that object's extent is reused. Its single object is allocated by
+    /// index, and `current` stays on an ordinary block.
+    pub(crate) fn install_reserved_block(&mut self, fresh: ArenaBlock) -> usize {
+        let bump_target = fresh.bump_target();
         let fresh_size = fresh.size;
         let fresh_base = fresh.data as usize;
         register_block_space_with_object_starts(
@@ -961,7 +1051,8 @@ impl Arena {
         );
         let mut tomb_idx: Option<usize> = None;
         for i in 0..self.blocks.len() {
-            if self.blocks[i].data.is_null() {
+            // A large extent must not take `current`'s slot either.
+            if self.blocks[i].data.is_null() && (bump_target || i != self.current) {
                 tomb_idx = Some(i);
                 break;
             }
@@ -976,13 +1067,16 @@ impl Arena {
                 self.blocks.len() - 1
             }
         };
-        self.set_current(new_idx);
+        if bump_target {
+            self.set_current(new_idx);
+        }
         ARENA_TOTAL_BYTES.with(|t| t.set(t.get() + fresh_size));
+        new_idx
     }
 
     fn alloc_fresh_block(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.install_fresh_block(size);
-        self.try_block_alloc(self.current, size, align)
+        let idx = self.install_fresh_block(size);
+        self.try_block_alloc(idx, size, align)
             .expect("Fresh block should have space")
     }
 
@@ -993,9 +1087,9 @@ impl Arena {
         excluded_pages: &crate::fast_hash::PtrHashSet<usize>,
     ) -> *mut u8 {
         loop {
-            self.install_fresh_block(size);
+            let idx = self.install_fresh_block(size);
             if let Some(ptr) =
-                self.try_block_alloc_excluding_pages(self.current, size, align, excluded_pages)
+                self.try_block_alloc_excluding_pages(idx, size, align, excluded_pages)
             {
                 return ptr;
             }
@@ -1220,9 +1314,9 @@ pub(crate) unsafe fn arena_cell_alloc(arena: *mut Arena, size: usize, align: usi
     let fresh = reserve_arena_block_for(size, (*arena).generation);
 
     let _borrow = ArenaBorrowGuard::new();
-    (*arena).install_reserved_block(fresh);
+    let idx = (*arena).install_reserved_block(fresh);
     (*arena)
-        .try_alloc_current(size, align)
+        .try_block_alloc(idx, size, align)
         .expect("freshly installed block should have space")
 }
 
@@ -1445,8 +1539,6 @@ pub(crate) static PERRY_INLINE_ARENA_STATE: InlineStateCell =
         data: std::ptr::null_mut(),
         offset: 0,
         size: 0,
-        birth_flags: std::ptr::null(),
-        birth_seeds: std::ptr::null_mut(),
     }));
 
 pub(crate) use PERRY_INLINE_ARENA_STATE as INLINE_STATE;

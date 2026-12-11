@@ -189,7 +189,6 @@ pub(crate) fn execute_owned(
         );
     }
     require_object(receiver.get_nanbox_f64())?;
-    input.with_mut_ptr::<StringHeader, _>(|input| crate::string::js_string_addref(input));
     let scope = RuntimeHandleScope::new();
     #[cfg(test)]
     EXEC_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
@@ -227,6 +226,8 @@ fn builtin(
     reuse: Option<&api::Reuse<'_, '_>>,
     owner: Option<&RuntimeHandle<'_>>,
 ) -> Result<Option<ExecResult>, EngineError> {
+    #[cfg(not(feature = "native-host-objects"))]
+    let _ = owner;
     let output = if materialize {
         api::ExecOutput::Object
     } else {
@@ -298,7 +299,6 @@ pub(crate) fn primitive_string(value: f64) -> Option<*mut StringHeader> {
         return None;
     }
     let string = crate::value::js_get_string_pointer_unified(value) as *mut StringHeader;
-    crate::string::js_string_addref(string);
     Some(string)
 }
 
@@ -321,7 +321,6 @@ pub(crate) fn to_string(value: &RuntimeHandle<'_>) -> Result<*mut StringHeader, 
     }
     let string =
         api::caught(|| crate::value::js_jsvalue_to_string_coerce(primitive.get_nanbox_f64()))?;
-    crate::string::js_string_addref(string);
     Ok(string)
 }
 

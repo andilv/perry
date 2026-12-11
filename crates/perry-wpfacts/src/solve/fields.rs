@@ -274,8 +274,17 @@ impl Model {
                 || self.elems_apart(t) && !self.is_num_atom(a);
             let any = match named {
                 true => self.named_any(t),
-                false => self.field_any(t),
+                // Rule LIT-POS: a read under a canonical array index name
+                // (the `Get(entry, "1")` of a Map constructor or of
+                // `Object.fromEntries`) of an object with that index slot
+                // reads the slot (`exact_index_slot`); a merged slot holds
+                // the elements.
+                false => match self.named_index_slot(t, a) {
+                    Some(s) => s,
+                    None => self.field_any(t),
+                },
             };
+            let exact = !named && any != self.field_any(t);
             if !self.final_class_proto(t, a) {
                 self.edge(any, n);
             }
@@ -294,7 +303,12 @@ impl Model {
             // A Number-valued key can name this field, including NaN,
             // Infinity and exponent forms. Other named fields never read
             // numeric-only writes. The range is a value fact, not a type.
-            if self.is_num_atom(a) && self.atoms[a as usize] != NUM_KEY {
+            // Rule LIT-POS: an element array's exact slot already holds
+            // what its numeric field adds: the elements once the slots
+            // merge, and every numeric write merges them
+            // (`index_slots_merge`).
+            let exact = exact && self.is_elem_array(t);
+            if !exact && self.is_num_atom(a) && self.atoms[a as usize] != NUM_KEY {
                 let numeric = self.numeric_field(t);
                 self.edge(numeric, n);
             }
@@ -380,20 +394,21 @@ impl Model {
         // U8: an `Object.assign` copy writes each own key by Set(d, key, v,
         // true) (20.1.2.1 step 3.a.iii.2.b): a computed own key of `s` that
         // may be `"__proto__"` runs the setter (B.2.2.1.2) on `d`
-        // (`Cons::ProtoKeySet`). A spread / rest copy defines (13.2.5.5).
-        if s != TOP && d != TOP && self.stores.get(site as usize).is_some_and(|x| x.assign) {
-            let e = self.assign_into.entry(s).or_default();
-            if !e.contains(&(d, site)) {
-                e.push((d, site));
-                for (k, v) in self.own_computed.get(&s).cloned().unwrap_or_default() {
-                    self.cons(
-                        k,
-                        Cons::ProtoKeySet {
-                            target: d,
-                            val: v,
-                            site,
-                        },
-                    );
+        // (`Model::own_proto_value`). A spread / rest copy defines (13.2.5.5).
+        let assign = self.stores.get(site as usize).is_some_and(|x| x.assign);
+        // U8-OWN: a spread / rest copy (CopyDataProperties, 7.3.25) makes
+        // each own computed key of `s` an own key of `d` (`Model::own_copy`).
+        if !assign && d != TOP {
+            self.own_copy(s, OwnCopy::Into(d));
+        }
+        if s != TOP && d != TOP && assign {
+            self.charge_step(1);
+            if self.assign_into.entry(s).or_default().insert((d, site)) {
+                self.own_getters_read(s);
+                let held = self.own_computed.get(&s).and_then(|e| e.proto);
+                if let (false, Some(pn)) = (self.assign_pairs_sabotage, held) {
+                    let pk = Key::Named(self.atom("__proto__"));
+                    self.store_into(d, pk, pn, site);
                 }
             }
         }
@@ -518,9 +533,19 @@ impl Model {
 
     /// The program-owned own keys of source `s` a copy into `d` takes
     /// (`spread_into`; `fa_d`: `d`'s any-key field), now and later.
-    fn spread_fields(&mut self, s: Tok, d: Tok, site: SiteId, fa_d: NodeId, px: bool, opaque: bool) {
+    fn spread_fields(
+        &mut self,
+        s: Tok,
+        d: Tok,
+        site: SiteId,
+        fa_d: NodeId,
+        px: bool,
+        opaque: bool,
+    ) {
         self.spread_to.entry(s).or_default().push((d, site));
-        for a in self.field_keys.get(&s).cloned().unwrap_or_default() {
+        let keys = self.field_keys.get(&s).cloned().unwrap_or_default();
+        self.charge_step(keys.len() as u64 + 1);
+        for a in keys {
             if self.is_private_atom(a) || self.is_internal_atom(a) {
                 continue;
             }
@@ -536,7 +561,9 @@ impl Model {
         // is stored apart from its any-key field (`key_store_node`): the copy
         // stores it under that shape on the target, meeting the setters it
         // can name. Later ones replay from `key_store_node`.
-        for (sh, n, store) in self.shaped_of.get(&s).cloned().unwrap_or_default() {
+        let shaped = self.shaped_of.get(&s).cloned().unwrap_or_default();
+        self.charge_step(shaped.len() as u64);
+        for (sh, n, store) in shaped {
             if store {
                 self.store_into(d, Key::Any(sh), n, site);
             }
@@ -567,7 +594,10 @@ impl Model {
         // Getters of `s` (own and on the chain) run; their results have no
         // known key here.
         let act = ChainAct::Load(fa_d, self.thrown);
-        self.any_walk_holders.entry(s).or_default().push((s, Key::any(), act));
+        self.any_walk_holders
+            .entry(s)
+            .or_default()
+            .push((s, Key::any(), act));
         self.accessor_hit(s, s, Key::any(), act);
     }
 
@@ -814,6 +844,8 @@ impl Model {
     /// (`builtins::wrapper_may_wrap_string`; the copy adds them).
     /// The core error (`Model::runtime_error`) owns its fields: the realm
     /// declares every non-primitive value a producer gives it.
+    /// An Error born here owns, as enumerable properties, what the program
+    /// stored on it (rule ERR-OWN, `builtins::error_own_props_are_stores`).
     /// Every other builtin object
     /// (Date, collections, markers …), a host
     /// namespace, a builtin function, a native prototype and ⊤ hold own
@@ -835,6 +867,15 @@ impl Model {
             TokKind::BuiltinFn(Native::Member { identity, .. }) => {
                 builtins::realm_function_own_props_unenumerable(identity)
             }
+            // Rule R-FAM: the summary's own properties are each member's.
+            TokKind::BuiltinFn(Native::Family(_)) => {
+                builtins::summary_natives(self, t).iter().all(|n| match n {
+                    Native::Member { identity, .. } => {
+                        builtins::realm_function_own_props_unenumerable(identity)
+                    }
+                    _ => false,
+                })
+            }
             TokKind::Top | TokKind::BuiltinFn(_) | TokKind::NativeProto(..) => false,
             TokKind::Obj(tm, _) => match self.tmpls[*tm as usize].kind {
                 TmplKind::BObj { what, site, .. } => {
@@ -843,6 +884,7 @@ impl Model {
                         || (site != u32::MAX && builtins::realm_born_without_own_props(what))
                         || (site != u32::MAX && self.typed_array_elements(t))
                         || (site != u32::MAX && builtins::wrapper_own_props_are_stores(what))
+                        || (site != u32::MAX && builtins::error_own_props_are_stores(what))
                 }
                 _ => true,
             },
@@ -897,13 +939,16 @@ impl Model {
             let p = self.typed_array_elem_prim(t);
             self.add_prim(dst, p);
         }
-        self.builtin_field_use(t, Key::any(), ChainAct::Load(dst, self.thrown));
+        self.builtin_field_use(t, Key::any(), ChainAct::Load(dst, self.read_region()));
         let fields = self.all_fields(t);
         self.edge(fields, dst);
-        let act = ChainAct::Load(dst, self.thrown);
+        let act = ChainAct::Load(dst, self.read_region());
         // Any-key lookups subscribe through the holder relation;
         // named-key replay in `visits` does not cover them.
-        self.any_walk_holders.entry(t).or_default().push((t, Key::any(), act));
+        self.any_walk_holders
+            .entry(t)
+            .or_default()
+            .push((t, Key::any(), act));
         self.accessor_hit(t, t, Key::any(), act);
     }
 
@@ -1076,7 +1121,10 @@ impl Model {
         self.num_fields.insert(t, n);
         // Rule W10-IDX: the global object's Number-key stores
         // (`builtins::global_num_field`).
-        if let Some(g) = self.global_num_field.filter(|_| builtins::global_object(self, t)) {
+        if let Some(g) = self
+            .global_num_field
+            .filter(|_| builtins::global_object(self, t))
+        {
             self.edge(g, n);
         }
         let fa = self.field_any(t);
@@ -1177,13 +1225,110 @@ impl Model {
     /// slot only (`exact_index_slot`).
     pub(crate) fn index_slot(&mut self, t: Tok, i: u32) -> NodeId {
         let a = self.internal_atom(&format!("[[Index{i}]]"));
+        let fresh = !self.fields.contains_key(&(t, a));
         let s = self.field(t, a);
         let fa = self.field_any(t);
         self.edge(s, fa);
         if self.index_merged.contains(&t) {
             self.edge(fa, s);
         }
+        // Rule R-FROM-ARGS: slot `i` of an `Array.from(arguments)` copy
+        // holds what slot `i` of its run's `arguments` object holds.
+        if fresh {
+            if let Some(src) = self.args_copy_source(t) {
+                let from = self.index_slot(src, i);
+                self.edge(from, s);
+            }
+        }
         s
+    }
+
+    /// Rule R-FROM-ARGS: the `arguments` token whose run made copy `t`
+    /// (`Model::args_copies`): the token of the copy's own context, born
+    /// in the same run beside it (R-ARGS-BIRTH: both are births of the run,
+    /// `born_per_run`). With none (a context no run of that function
+    /// made), the copy is no longer index-exact: every slot holds every
+    /// element and a `shift` reads any (sound: the elements hold all that
+    /// the iteration of the source yields).
+    pub(crate) fn args_copy_source(&mut self, t: Tok) -> Option<Tok> {
+        let TokKind::Obj(tm, c) = self.toks[t as usize] else { return None };
+        let &atm = self.args_copies.get(&tm)?;
+        if let Some(&src) = self.args_copy_pairs.get(&t) {
+            return Some(src);
+        }
+        // The run's own `arguments` token (R-ARGS-RUN: born beside the copy
+        // in the same context), else the template token: a run whose
+        // summary births no `arguments` object reads the template token,
+        // the body's object of every call (each call binds its arguments
+        // into its index slots), so slot `i` holds every run's index `i`.
+        let own = self.tok_index.get(&TokKind::Obj(atm, c)).copied();
+        match own.or_else(|| self.tok_index.get(&TokKind::Obj(atm, crate::model::NO_CTX)).copied()) {
+            Some(src) => {
+                self.args_copy_pairs.insert(t, src);
+                Some(src)
+            }
+            None => {
+                self.args_copy_lost(t);
+                None
+            }
+        }
+    }
+
+    /// Rule R-FROM-ARGS withdrawn for copy `t`: it reads as an array whose
+    /// index may hold any element (monotone).
+    #[track_caller]
+    fn args_copy_lost(&mut self, t: Tok) {
+        self.index_slots_merge(t);
+        self.rest_front_widen(t);
+    }
+
+    /// Rule R-FROM-ARGS holds while the source iterates as its intrinsic
+    /// %Array.prototype.values% does (`iterates_intrinsically`: no own or
+    /// inherited `@@iterator` and no `%ArrayIteratorPrototype%` member was
+    /// written, the object reached no unknown code). Checked once the
+    /// worklist is empty, since a later write may end it: then the copy is
+    /// what the protocol yields, its elements (`args_copy_lost`).
+    pub(crate) fn settle_args_copies(&mut self) -> bool {
+        if self.args_copy_pairs.is_empty() {
+            return false;
+        }
+        let mut lost: Vec<Tok> = self
+            .args_copy_pairs
+            .iter()
+            .filter(|&(&t, &src)| {
+                !(self.index_merged.contains(&t) && self.rest_front_open.contains(&t))
+                    && (!self.iterates_intrinsically(src)
+                        // A copy runs read (not born per run, so no
+                        // observation token) paired with an `arguments`
+                        // template that runs birth afresh: that template
+                        // only observes, no run's write through its own
+                        // object reaches it (R-OBS-BIRTH).
+                        || (!self.obs_toks.contains(&t) && self.obs_toks.contains(&src)))
+            })
+            .map(|(&t, _)| t)
+            .collect();
+        lost.sort_unstable();
+        for t in lost {
+            self.args_copy_lost(t);
+        }
+        !self.wl.is_empty()
+    }
+
+    /// Rule LIT-POS: the index slot of `t` that a read under the named key
+    /// `a` reads, when `a` is a canonical array index `i` (ECMA-262 7.1.21
+    /// CanonicalNumericIndexString, an integer below 2^32 - 1) and `t` has
+    /// slot `i`.
+    pub(crate) fn named_index_slot(&self, t: Tok, a: Atom) -> Option<NodeId> {
+        if self.litpos_off {
+            return None;
+        }
+        let s = &self.atoms[a as usize];
+        let i = s
+            .parse::<u32>()
+            .ok()
+            .filter(|i| *i != u32::MAX && i.to_string() == *s)?;
+        let slot = *self.internal_atoms.get(&format!("[[Index{i}]]"))?;
+        self.fields.get(&(t, slot)).copied()
     }
 
     /// The index of slot atom `a` (`[[Index i]]`).
@@ -1269,7 +1414,32 @@ impl Model {
     /// it is index-exact (`index_slot`) until a write that does not name one
     /// fixed index (`index_slots_merge`).
     pub(crate) fn is_rest_arr(&self, t: Tok) -> bool {
-        matches!(self.toks[t as usize], TokKind::Obj(tm, _) if self.rest_param_tmpls.contains(&tm))
+        matches!(self.toks[t as usize], TokKind::Obj(tm, _)
+            if self.rest_param_tmpls.contains(&tm) || self.args_copies.contains_key(&tm))
+    }
+
+    /// A template each run of its function makes afresh and keeps apart from
+    /// every other run (R-RUN-IMAGE never images it): a call-filled one
+    /// (`call_filled`), and an `Array.from(arguments)` copy (rule
+    /// R-FROM-ARGS), which pairs with its run's `arguments` object by the
+    /// run's context (`args_copy_source`).
+    pub(crate) fn born_per_run(&self, tm: crate::model::TmplId) -> bool {
+        self.call_filled(tm) || self.args_copies.contains_key(&tm)
+    }
+
+    /// A template whose contents the call's binding writes, not its birth:
+    /// a rest parameter's array (10.2.11 step 26, CreateArrayFromList 8.6.3)
+    /// and a function's `arguments` object (rule R-ARGS-BIRTH: 10.2.11 step
+    /// 22 creates it per call; 10.4.4.6 step 6 / 10.4.4.7 step 17 put every
+    /// element of the call's argumentsList at its index). Each run of the
+    /// function has its own, so R-RUN-IMAGE never images it.
+    pub(crate) fn call_filled(&self, tm: crate::model::TmplId) -> bool {
+        self.rest_param_tmpls.contains(&tm)
+            || (!self.argsbirth_off
+                && matches!(
+                    self.tmpls[tm as usize].kind,
+                    crate::model::TmplKind::Args { .. }
+                ))
     }
 
     /// Rule ARGS-POS: an `arguments` object born index-exact
@@ -1304,6 +1474,12 @@ impl Model {
         }
         let n = self.node_named("rest-front", || format!("rest-front({t})"));
         self.rest_fronts.insert(t, n);
+        // Rule R-FROM-ARGS: the front of a copy is what index 0 of its run's
+        // `arguments` object held (the copy's own slot 0 merges at a shift).
+        if let Some(src) = self.args_copy_source(t) {
+            let from = self.index_slot(src, 0);
+            self.edge(from, n);
+        }
         n
     }
 

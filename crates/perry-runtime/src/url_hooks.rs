@@ -172,6 +172,13 @@ pub extern "C" fn url_href_if_url(value: f64) -> f64 {
 }
 
 static JS_URL_LEGACY_PARSE: Hook<extern "C" fn(f64, f64, f64) -> f64> = Hook::empty();
+// node lib/url.js `urlParse(url, parseQueryString, slashesDenoteHost)`: a
+// non-String `url` is a TypeError (ERR_INVALID_ARG_TYPE, whose message
+// inspects it); the other two are read by ToBoolean only. The result is a
+// fresh ordinary object of Strings / null (`slashes`: true or null); its
+// `query` is the raw String or null, or with `parseQueryString` the
+// null-prototype object `legacy_query_object` makes.
+crate::realm_decl! { "node:url.parse", effects = { coerce(arg(0), ShallowInspect); throws(fresh(TypeError.prototype)); stores(fresh); returns(fresh(Object.prototype, fields = {protocol: prim(str | null), slashes: prim(bool | null), auth: prim(str | null), host: prim(str | null), port: prim(str | null), hostname: prim(str | null), hash: prim(str | null), search: prim(str | null), query: prim(str | null) | fresh(null, elems = [prim(str), fresh(Array.prototype, elems = [prim(str)])]), pathname: prim(str | null), path: prim(str | null), href: prim(str)})) } }
 #[inline]
 pub extern "C" fn url_legacy_parse(
     input: f64,
@@ -255,6 +262,11 @@ pub extern "C" fn url_parse_with_base(
 }
 
 static JS_URL_PATH_TO_FILE_URL: Hook<extern "C" fn(f64, f64) -> f64> = Hook::empty();
+// `url.pathToFileURL(path, options)` (dispatch ("url", "pathToFileURL") and ("bun", "pathToFileURL")):
+// url/node_compat.rs js_url_path_to_file_url: a path that is no string throws; the `windows` option is read by
+// [[Get]] and tested by ToBoolean; the result is a new URL object (`href::new_url_object`), the object
+// `new URL(href)` makes.
+crate::realm_decl! { "node:url.pathToFileURL", effects = { reads(field(arg(1), windows)); returns(fresh(URL.prototype)) } }
 #[inline]
 pub extern "C" fn url_path_to_file_url(path_f64: f64, options_f64: f64) -> f64 {
     JS_URL_PATH_TO_FILE_URL.get().map_or_else(

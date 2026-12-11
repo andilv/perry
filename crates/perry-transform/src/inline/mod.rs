@@ -20,6 +20,7 @@ mod extern_imports;
 mod factory_specialize;
 mod imul;
 mod numeric_loop;
+mod operand_order;
 mod substitute;
 mod super_detect;
 // Public re-exports (explicit named — globs don't propagate transitively
@@ -1139,7 +1140,8 @@ mod tests {
     fn cross_module_inlined_candidate_adds_its_import() {
         let mut module = Module::new("dest");
         module.init = vec![
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: 1,
                 name: "p".to_string(),
@@ -1154,7 +1156,8 @@ mod tests {
                     cap_args_appended: 0,
                 }),
             },
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: 2,
                 name: "r".to_string(),
@@ -1171,6 +1174,7 @@ mod tests {
                     args: Vec::new(),
                     type_args: Vec::new(),
                     byte_offset: 0,
+                    callee_text: None,
                 }),
             },
         ];
@@ -1303,7 +1307,8 @@ mod tests {
                 byte_offset: 0,
             });
             module.functions.push(factory);
-            module.init.push(Stmt::Let { lexical: false,
+            module.init.push(Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: 11,
                 name: "Result".into(),
@@ -1315,6 +1320,7 @@ mod tests {
                     type_args: Vec::new(),
                     byte_offset: 0,
                     byte_end: 0,
+                    callee_text: None,
                 }),
             });
             module
@@ -1365,6 +1371,7 @@ mod tests {
                     args: Vec::new(),
                     type_args: Vec::new(),
                     byte_offset: 0,
+                    callee_text: None,
                 }),
                 0,
             )],
@@ -1378,6 +1385,7 @@ mod tests {
                     args: Vec::new(),
                     type_args: Vec::new(),
                     byte_offset: 0,
+                    callee_text: None,
                 }),
                 0,
             )],
@@ -1437,7 +1445,8 @@ mod tests {
             is_deferred_require: false,
             is_adopted_require: false,
         });
-        let call = Stmt::Let { lexical: false,
+        let call = Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id: 1,
             name: "result".to_string(),
@@ -1453,6 +1462,7 @@ mod tests {
                 args: Vec::new(),
                 type_args: Vec::new(),
                 byte_offset: 0,
+                callee_text: None,
             }),
         };
         let mut caller_body = vec![Stmt::Expr(Expr::Integer(0)); MAX_INLINE_STMTS];
@@ -1548,6 +1558,7 @@ mod tests {
                     args: Vec::new(),
                     type_args: Vec::new(),
                     byte_offset: 0,
+                    callee_text: None,
                 }),
                 0,
             )]
@@ -1594,6 +1605,7 @@ mod tests {
                     args: vec![Expr::Undefined],
                     type_args: Vec::new(),
                     byte_offset: 0,
+                    callee_text: None,
                 }),
                 0,
             )],
@@ -1832,6 +1844,7 @@ mod tests {
                     args: Vec::new(),
                     type_args: Vec::new(),
                     byte_offset: 0,
+                    callee_text: None,
                 }),
                 0,
             )],
@@ -1949,12 +1962,14 @@ mod tests {
                     args: Vec::new(),
                     type_args: Vec::new(),
                     byte_offset: 0,
+                    callee_text: None,
                 },
                 Expr::Number(10.0),
             ],
         };
         let mut method_body = vec![Stmt::Expr(Expr::Integer(0)); MAX_INLINE_STMTS + 1];
-        method_body.push(Stmt::Let { lexical: false,
+        method_body.push(Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id: 1,
             name: "__destruct_1".to_string(),
@@ -2010,7 +2025,8 @@ mod tests {
         let mut method = function(
             2,
             vec![
-                Stmt::Let { lexical: false,
+                Stmt::Let {
+                    lexical: false,
                     byte_offset: 0,
                     id: 10,
                     name: "result".to_string(),
@@ -2022,6 +2038,7 @@ mod tests {
                         args: Vec::new(),
                         type_args: Vec::new(),
                         byte_offset: 0,
+                        callee_text: None,
                     }),
                 },
                 Stmt::Return(
@@ -2062,7 +2079,8 @@ mod tests {
         let original_id = 7;
         let span = perry_hir::LocalSourceSpan { start: 30, end: 35 };
         let body = vec![
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: original_id,
                 name: "boxed".into(),
@@ -2080,6 +2098,7 @@ mod tests {
             args: Vec::new(),
             type_args: Vec::new(),
             byte_offset: 0,
+            callee_text: None,
         }));
         module.local_source_spans.insert(original_id, span);
 

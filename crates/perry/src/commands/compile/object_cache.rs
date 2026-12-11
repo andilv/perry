@@ -428,7 +428,10 @@ fn compute_object_cache_key_with_env(
     // Object model step 3: method calls bind the prototype constants the
     // whole program's write census proves.
     h.field("proto_census", &perry_codegen::program_proto_census_key());
-    h.field("array_chain", &perry_codegen::program_array_chain_facts_key());
+    h.field(
+        "array_chain",
+        &perry_codegen::program_array_chain_facts_key(),
+    );
     h.field("shadow_writes", &perry_codegen::program_shadow_writes_key());
     h.field("proto_exports", &perry_codegen::program_proto_exports_key());
     // A module's native-module namespaces and wrapper calls lower differently
@@ -589,6 +592,14 @@ fn compute_object_cache_key_with_env(
     h.field(
         "async_graph",
         if opts.module_graph_has_tla { "1" } else { "0" },
+    );
+    h.field(
+        "loader_hooks",
+        if opts.program_may_register_loader_hooks {
+            "1"
+        } else {
+            "0"
+        },
     );
     // Issue #842: side-effect-only dynamic-import targets emit a
     // `@__perry_ns_<prefix>` global + populator regardless of
@@ -1092,6 +1103,16 @@ fn compute_object_cache_key_with_env(
             "imported_rest_and_arguments",
             &v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","),
         );
+    }
+    {
+        let mut v: Vec<_> = opts.imported_func_receivers.iter().collect();
+        v.sort_by_key(|(name, _)| *name);
+        let s = v
+            .iter()
+            .map(|(name, receiver)| format!("{name}={receiver:?}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        h.field("imported_receivers", &s);
     }
 
     // Imported return types (HashMap — MUST sort). Type can contain nested

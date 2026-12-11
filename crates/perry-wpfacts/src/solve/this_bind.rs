@@ -76,7 +76,10 @@ impl Model {
                 if self.past_work_bound() {
                     break;
                 }
-                if self.per_receiver_callee(t) {
+                // R-TOP-ARM: the replay for a new site of a callee holding
+                // ⊤ (or of a call whose receiver held ⊤) makes no native
+                // model either.
+                if self.per_receiver_callee(t) && !self.top_arm_skips(callee, t, call) {
                     self.call_tok(call, t, Some(origin));
                 }
             }
@@ -156,6 +159,28 @@ impl Model {
                 }
             }
         }
+    }
+
+    /// FB-RECV-BIND: receiver `origin` of function value `t` found by a
+    /// method lookup joins `t`'s lookup node, the `this` input of every
+    /// run a lookup's call binds (`fb_bind_run`).
+    pub(super) fn fb_lookup_recv(&mut self, t: Tok, origin: Tok) {
+        if let TokKind::Func(f, _) = self.toks[t as usize] {
+            if !self.funcs[f as usize].lexical_this {
+                let n = self.fb_lookup_node(t);
+                self.add_tok(n, origin);
+            }
+        }
+    }
+
+    /// FB-RECV-BIND: the lookup node of function value `t`.
+    pub(crate) fn fb_lookup_node(&mut self, t: Tok) -> NodeId {
+        if let Some(&n) = self.fb_lookup_this.get(&t) {
+            return n;
+        }
+        let n = self.node_l("fb-lookup-this");
+        self.fb_lookup_this.insert(t, n);
+        n
     }
 
     /// The argument half of `call_tok(call, t, Some(_))` (builtin namespace

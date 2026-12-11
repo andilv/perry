@@ -81,6 +81,7 @@ pub(crate) fn realm_own_props_unenumerable(ns: BuiltinNs) -> bool {
         | BuiltinNs::Set
         | BuiltinNs::WeakMap
         | BuiltinNs::WeakSet
+        | BuiltinNs::Iterator
         | BuiltinNs::ObjectProtoMethod
         | BuiltinNs::ObjectProtoOwn(_) => true,
         BuiltinNs::Error
@@ -172,6 +173,25 @@ pub(crate) fn realm_born_without_own_props(what: &str) -> bool {
             // (`native_payload::alloc_with_prototype(.., &[], proto)`).
             | "Headers.prototype"
     )
+}
+
+/// Rule ERR-OWN: are the enumerable own properties of a builtin object of
+/// kind `what` (an Error of any kind: the template does not keep it) what
+/// the program stored on it? An Error is born with own `message` (ECMA-262
+/// 20.5.1.1 step 3.c), `cause` (20.5.8.1 InstallErrorCause) and, for an
+/// AggregateError, `errors` (20.5.7.1.1), each made by
+/// CreateNonEnumerableDataPropertyOrThrow; Node's `stack` is an own
+/// non-enumerable data property too, and so are those of an Error that
+/// StructuredDeserialize makes (HTML 2.7.6). A `[[Set]]` of an existing own
+/// data property keeps its attributes (10.1.9.2 step 2.d.iv), so the
+/// enumerable own keys are those the program created (`e.code = ..`). A copy
+/// (CopyDataProperties 7.3.25, `Object.assign` 20.1.2.1) reads its fields:
+/// those stores and the birth fields, never an unknown value. Only for a
+/// birth of this unit's code. `PERRY_FACTS_ERROR_OWN=0` turns it off.
+pub(crate) fn error_own_props_are_stores(what: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    what == "Error"
+        && *ON.get_or_init(|| std::env::var("PERRY_FACTS_ERROR_OWN").as_deref() != Ok("0"))
 }
 
 /// Is a builtin object of kind `what` a primitive's wrapper

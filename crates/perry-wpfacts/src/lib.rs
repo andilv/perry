@@ -19,7 +19,6 @@
 pub mod bindings;
 mod booleans;
 mod born_with;
-mod k3_census;
 mod builtins;
 pub mod call_kinds;
 pub mod canonical_numbers;
@@ -37,6 +36,7 @@ mod element_keys;
 pub mod family_reach;
 pub mod field_read_calls;
 mod fill_births;
+pub mod frame_closures;
 mod r#gen;
 mod gen_call;
 mod gen_cjs;
@@ -48,9 +48,9 @@ mod gen_sources;
 mod held_lengths;
 mod hold_ledger;
 pub mod host;
+mod k3_census;
 mod ledger;
 pub mod list_caps;
-mod literal_strings;
 mod member_ops;
 mod method_sites;
 pub mod model;
@@ -82,7 +82,10 @@ pub use bindings::{
     ArrRep, BindingFacts, BodyRef, ElemRep, ElementRead, Enc, ModuleBindings, RecRep, Rep,
 };
 pub use derive::dispatch::{elide_enabled, MethodCallCertificate};
-pub use derive::native_calls::{native_member_calls_of, url_getter_reads_of};
+pub use derive::native_calls::{
+    has_own_calls_of, has_own_methods_of, native_member_calls_of, pure_reads_of,
+    url_getter_reads_of,
+};
 pub use derive::{
     Access, DispatchObligation, ElementFacts, ElementKey, ElementOp, FieldFacts, KindFact,
     ReceiverValue, SiteFacts, TemplateFacts, Verdict,
@@ -215,6 +218,9 @@ pub struct FactsConfig {
     /// (`readonly:T.f`, `prefix_stable:T`, `fixed_layout:T`,
     /// `kind:T.f=num|str|bool|obj`, `definite:T.f`).
     pub sabotage: Option<String>,
+    /// The worklist order (test-only, `tests::order_independence`); `None`:
+    /// `PERRY_FACTS_ORDER` (`fifo` when unset).
+    pub wl_order: Option<crate::model::WlOrder>,
     /// Wall-clock budget (seconds) on generation and solve; past it the
     /// program gets no facts.
     pub budget_secs: Option<u64>,
@@ -405,6 +411,16 @@ pub struct ProgramFacts {
     /// DECISIONS 225: escaped functions of the final solve whose body was
     /// not walked (`Model::escaped_inactive`); must be 0.
     pub escaped_inactive: Option<usize>,
+    /// DECISIONS 225: transfers of the final solve that reached a body the
+    /// activation pass left inactive (`Act::missed`); must be 0. Above 0 the
+    /// body reach is incomplete and the solve claims nothing (`stats.aborted`).
+    pub activation_missed: Option<usize>,
+    /// R-ACT-CLOSE-ITER: the solves over the fixed set (1 when the first
+    /// closed; 0 per unit and in the D2 fallback).
+    pub activation_rounds: usize,
+    /// Transfers outside the set counted by precise solves given up past
+    /// their bound (their D2 fallback cannot miss).
+    pub missed_abandoned: usize,
     /// Diagnostic-only export of the activation pass's seen body classifications.
     pub verification_bodies: Option<std::collections::BTreeMap<(String, u32, String), bool>>,
     /// Completed whole-program reach, or an incomplete conservative view
@@ -502,6 +518,9 @@ pub struct ProgramFacts {
     /// reads. Empty when the solve aborted.
     pub shadow_writes: std::collections::BTreeMap<u32, ShadowWrites>,
     module_digests: Vec<u64>,
+    /// FRAMECL S0: the closure literals passed as arguments, judged by the
+    /// whole-program parameter fates (`frame_closures`). Census only.
+    pub frame_closures: frame_closures::FrameClosures,
 }
 
 /// Run the analysis over every module (paths must be the keys the caller
@@ -518,6 +537,7 @@ pub fn compute_with(
     given: Option<Activation>,
 ) -> ProgramFacts {
     let mut pf = compute_act(modules, cfg, None, None, Some(given));
+    pf.frame_closures = frame_closures::solve(&pf, modules);
     if cfg.diagnostics {
         let mut sorted: Vec<(&str, &Module)> =
             modules.iter().map(|(p, m)| (p.as_str(), *m)).collect();
@@ -613,11 +633,46 @@ fn generate<'a>(
         }
     }
     g.m.range_sabotage = cfg.sabotage.as_deref() == Some("range");
+    g.m.rerun_sabotage = cfg.sabotage.as_deref() == Some("rerunlists");
+    g.m.wl_order = cfg.wl_order.unwrap_or_else(crate::model::WlOrder::from_env);
     g.m.arr_len_sabotage = cfg.sabotage.as_deref() == Some("arrlen");
+    g.m.work_sabotage = cfg.sabotage.as_deref() == Some("work");
+    g.m.assign_pairs_sabotage = cfg.sabotage.as_deref() == Some("assignpairs");
     g.m.elem_undef = !cfg.no_elem_undef;
     g.m.elem_undef_sabotage = cfg.sabotage.as_deref() == Some("arrundef");
     g.m.copy_len_sabotage = cfg.sabotage.as_deref() == Some("copylen");
+    g.m.symfor_sabotage = cfg.sabotage.as_deref() == Some("symfor");
+    g.m.spread_key_sabotage = cfg.sabotage.as_deref() == Some("spreadkey");
+    g.m.rfam_off = cfg.sabotage.as_deref() == Some("fam")
+        || std::env::var("PERRY_FACTS_RFAM").is_ok_and(|v| v == "0");
     g.m.forin_arr_sabotage = cfg.sabotage.as_deref() == Some("forinarr");
+    g.m.freshroot_off = matches!(cfg.sabotage.as_deref(), Some("freshroot" | "births"));
+    g.m.runimage_off = matches!(cfg.sabotage.as_deref(), Some("runimage" | "births"));
+    g.m.argsbirth_off = cfg.sabotage.as_deref() == Some("argsbirth")
+        || std::env::var("PERRY_FACTS_ARGSBIRTH").is_ok_and(|v| v == "0");
+    g.m.fromargs_off = cfg.sabotage.as_deref() == Some("fromargs")
+        || std::env::var("PERRY_FACTS_FROMARGS").is_ok_and(|v| v == "0");
+    g.m.spawn_off = cfg.sabotage.as_deref() == Some("spawn")
+        || std::env::var("PERRY_FACTS_SPAWN").is_ok_and(|v| v == "0");
+    g.m.fnbirth_off = cfg.sabotage.as_deref() == Some("fnbirth")
+        || std::env::var("PERRY_FACTS_FNBIRTH").is_ok_and(|v| v == "0");
+    g.m.argsrun_off = cfg.sabotage.as_deref() == Some("argsrun")
+        || std::env::var("PERRY_FACTS_ARGSRUN").is_ok_and(|v| v == "0");
+    g.m.argskey_off = cfg.sabotage.as_deref() == Some("argskey")
+        || std::env::var("PERRY_FACTS_ARGSKEY").is_ok_and(|v| v == "0");
+    g.m.constsrc_off = cfg.sabotage.as_deref() == Some("constsrc")
+        || std::env::var("PERRY_FACTS_CONSTSRC").is_ok_and(|v| v == "0");
+    g.m.lazydst_off = cfg.sabotage.as_deref() == Some("lazydst")
+        || std::env::var("PERRY_FACTS_LAZYDST").is_ok_and(|v| v == "0");
+    g.m.topcallee_off = cfg.sabotage.as_deref() == Some("topcallee")
+        || std::env::var("PERRY_FACTS_TOPCALLEE").is_ok_and(|v| v == "0");
+    g.m.litpos_off = cfg.sabotage.as_deref() == Some("litpos")
+        || std::env::var("PERRY_FACTS_LITPOS").is_ok_and(|v| v == "0");
+    g.m.obsbirth_off = matches!(cfg.sabotage.as_deref(), Some("obsbirth" | "sharedalone"))
+        || std::env::var("PERRY_FACTS_OBS_BIRTH").is_ok_and(|v| v == "0");
+    g.m.mixed_key_sabotage = cfg.sabotage.as_deref() == Some("mixedkey");
+    g.m.acc_bfn_sabotage = cfg.sabotage.as_deref() == Some("accbfn");
+    g.m.groups_arg_sabotage = cfg.sabotage.as_deref() == Some("groupsarg");
     g.m.copy_holes_sabotage = cfg.sabotage.as_deref() == Some("copyholes");
     g.m.number_call_sabotage = cfg.sabotage.as_deref() == Some("numbercall");
     g.m.const_numbers = !cfg.no_const_numbers;
@@ -656,18 +711,17 @@ fn generate<'a>(
     g.m.inbounds_sabotage = cfg.sabotage.as_deref() == Some("inbounds");
     r#gen::in_bounds::configure_read(&mut g.m, cfg.sabotage.as_deref());
     g.m.no_hole_sabotage = cfg.sabotage.as_deref() == Some("nohole");
+    g.m.declined_sabotage = cfg.sabotage.as_deref() == Some("declined");
     g.m.feed_core_error_own(cfg.sabotage.as_deref() == Some("ceown"));
     g.m.chan_sabotage = cfg.sabotage.as_deref() == Some("nochan");
     g.m.slice_birth_sabotage = cfg.sabotage.as_deref() == Some("slicebirth");
     g.m.wide_key_sabotage = cfg.sabotage.as_deref() == Some("widekey");
     g.m.held_lengths = held_lengths::enabled() && !cfg.unit;
-    g.m.instance_nodes =
-        bindings::instance_nodes_enabled() && cfg.sabotage.as_deref() != Some("instlit");
+    g.m.instance_nodes = bindings::instance_nodes_enabled()
+        && !matches!(cfg.sabotage.as_deref(), Some("instlit" | "sharedalone"));
     g.m.named_lengths = named_lengths::enabled() && !cfg.unit;
     g.m.map_values = solve::map_vals::enabled();
     g.m.map_values_sabotage = cfg.sabotage.as_deref() == Some("mapvals");
-    g.m.literal_strings = literal_strings::enabled();
-    g.m.literal_strings_sabotage = cfg.sabotage.as_deref() == Some("litstr");
     booleans::configure(&mut g.m, cfg.sabotage.as_deref());
     g.m.rest_lane_sabotage = cfg.sabotage.as_deref() == Some("restlane");
     g.m.exact_rules = !cfg.no_exact_rules && !finite_fallback;
@@ -732,8 +786,25 @@ fn generate<'a>(
     // interpreted at no site: from the start. Per unit another unit's solve
     // can be any of those, so the link decision stands for it.
     g.m.interp_linked = cfg.dynamic_code.is_some() || cfg.dynamic_code_reach.globals;
+    g.m.dyn_src = dyn_src_on() && cfg.sabotage.as_deref() != Some("dynsrc");
     if cfg.data_url_import || (cfg.unit && cfg.dynamic_code.is_some()) {
         g.m.interp_linked = true;
+    }
+    // Rule THROW-EXTENT (`Model::extent_region`): with the interpreter
+    // linked, the program's catches read CAUGHT, which `thrown` feeds; the
+    // throws attributed to a region stay out of `thrown`. Per unit another
+    // unit's catch reads the published `thrown` cell: off.
+    if g.m.interp_linked
+        && !cfg.unit
+        && throw_extent_on()
+        && cfg.sabotage.as_deref() != Some("throwext")
+    {
+        let c = g.m.node_l("CAUGHT");
+        let t = g.m.thrown;
+        g.m.edge(t, c);
+        g.m.caught = c;
+    }
+    if cfg.data_url_import || (cfg.unit && cfg.dynamic_code.is_some()) {
         builtins::interpreted_code_runs(&mut g.m);
     }
     g.register_all();
@@ -788,6 +859,43 @@ fn generate<'a>(
         // the sound coarser analysis, enough to say which bodies can run.
         for f in g.m.funcs.iter_mut() {
             f.no_summary = true;
+        }
+    } else if !loud
+        && !cfg
+            .sabotage
+            .as_deref()
+            .and_then(|s| s.strip_prefix("activation:"))
+            .is_some_and(|s| s.split('+').any(|p| p == "fallback-summaries"))
+    {
+        // R-FB-WALK-SUM: the finite fallback's activation pass summarizes only
+        // the bodies generation walked. A body not walked yet would be summarized
+        // as an empty snapshot: its slice nodes are observation nodes that apply
+        // no rule (`Model::sum_skip`), so what its walk later attaches to them
+        // (the `super()` of a derived constructor on its `this`, a call on `this`
+        // or on a parameter) would run in no run. Such a body has one body for
+        // every call, as in the precise pass. So has every lexical ancestor of
+        // such a body: the late walk records the closure's captures of their
+        // variables (its writes and reads of them) only then, after their
+        // summaries would be built. The negative control
+        // `activation:fallback-summaries` summarizes them again.
+        let mut refuse = crate::pts::FxHashSet::default();
+        let mut stack: Vec<model::FnIdx> = g.pending_walk.keys().copied().collect();
+        for w in g.pending_walk.values().flatten() {
+            match w {
+                r#gen::PendingWalk::Closure(fx, _) => stack.push(fx.f),
+                #[cfg(test)]
+                r#gen::PendingWalk::OwnedClosure(fx, _) => stack.push(fx.f),
+                _ => {}
+            }
+        }
+        while let Some(f) = stack.pop() {
+            if f == model::NO_FN || !refuse.insert(f) {
+                continue;
+            }
+            if let Some(fi) = g.m.funcs.get_mut(f as usize) {
+                fi.no_summary = true;
+                stack.push(fi.parent);
+            }
         }
     }
     // An unwalked body is no evidence, even if its token reached a guard.
@@ -910,7 +1018,7 @@ pub fn activation(modules: &[(String, &Module)], cfg: &FactsConfig) -> Activatio
     sorted.sort_by(|a, b| a.0.cmp(b.0));
     let t0 = std::time::Instant::now();
     let mut finite_fallback = false;
-    let result = activation_pass(&sorted, cfg, t0, &mut finite_fallback);
+    let result = activation_pass(&sorted, cfg, t0, &mut finite_fallback, Default::default());
     let (act, live) = match result {
         Some((a, seen)) => (
             Some(a),
@@ -935,6 +1043,8 @@ fn activation_pass<'a>(
     cfg: &FactsConfig,
     t0: std::time::Instant,
     finite_fallback: &mut bool,
+    // R-FB-SEED: the set of the stopped precise pass (empty for that pass).
+    seed: crate::pts::FxHashSet<(u32, u32, String)>,
 ) -> Option<(model::Act, crate::pts::FxHashSet<(u32, String)>)> {
     let sabotage = cfg
         .sabotage
@@ -943,9 +1053,19 @@ fn activation_pass<'a>(
         .map(str::to_string);
     let act = model::Act {
         sabotage,
+        on: seed,
         ..Default::default()
     };
-    let (mut g, _, _) = generate(sorted, cfg, None, None, Some(act), Hold::Midway, *finite_fallback, t0);
+    let (mut g, _, _) = generate(
+        sorted,
+        cfg,
+        None,
+        None,
+        Some(act),
+        Hold::Midway,
+        *finite_fallback,
+        t0,
+    );
     crate::diagnostics::keysnap_plan(&mut g);
     g.m.solve();
     while !g.m.aborted && g.walk_activated() {
@@ -985,9 +1105,21 @@ fn activation_pass<'a>(
         }
     }
     if g.m.work_exceeded() {
+        eprintln!(
+            "perry: wpfacts activation pass past its bound: {} ({:.0} ms); regenerating in the finite fallback",
+            g.m.bound_reason(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        // R-FB-SEED: the fallback pass starts from the stopped precise pass's
+        // set. Every body in it was reached by a transfer of that sound
+        // over-approximation, so starting from it never misses a body that
+        // runs; generation walks those bodies before the summaries are built,
+        // so they keep theirs (R-FB-WALK-SUM refuses the unwalked bodies and
+        // their lexical ancestors).
+        let seed = g.m.act.take().map(|a| a.on).unwrap_or_default();
         drop(g);
         *finite_fallback = true;
-        return activation_pass(sorted, cfg, t0, finite_fallback);
+        return activation_pass(sorted, cfg, t0, finite_fallback, seed);
     }
     if g.m.aborted {
         return None;
@@ -1018,14 +1150,20 @@ fn compute_act<'a>(
     // DECISIONS 225 (the whole program): the facts are over the bodies that
     // can run. Per unit every body runs (its published functions are called
     // by units it cannot see).
-    let new_act = || Some(model::Act {
-        inert: true,
-        sabotage: cfg.sabotage.as_deref()
-            .and_then(|s| s.strip_prefix("activation:"))
-            .map(str::to_string),
-        ..Default::default()
-    });
-    let mut finite_fallback = gate.as_ref().and_then(Option::as_ref)
+    let new_act = || {
+        Some(model::Act {
+            inert: true,
+            sabotage: cfg
+                .sabotage
+                .as_deref()
+                .and_then(|s| s.strip_prefix("activation:"))
+                .map(str::to_string),
+            ..Default::default()
+        })
+    };
+    let mut finite_fallback = gate
+        .as_ref()
+        .and_then(Option::as_ref)
         .is_some_and(|given| given.finite_fallback);
     let whole = gate.is_some();
     let mut act = match gate {
@@ -1033,12 +1171,28 @@ fn compute_act<'a>(
         Some(Some(given)) => given.over(&sorted),
         Some(None) => new_act(),
     };
+    // R-ACT-CLOSE-ITER: the rounds solved over a fixed set, and the misses
+    // of precise solves given up past their bound (the D2 fallback that
+    // replaces them generates every body: it cannot miss).
+    let mut rounds = 0usize;
+    let mut missed_abandoned = 0usize;
     let (mut g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms) = loop {
         let activation = act.as_ref().map(|a| a.on.len());
         let again = act.clone();
-        let (mut g, mut gen_ms, mut t1) = generate(&sorted, cfg, published, view, act.take(), Hold::Once, finite_fallback, t0);
+        rounds += act.as_ref().is_some_and(|a| a.fixed) as usize;
+        let (mut g, mut gen_ms, mut t1) = generate(
+            &sorted,
+            cfg,
+            published,
+            view,
+            act.take(),
+            Hold::Once,
+            finite_fallback,
+            t0,
+        );
         crate::diagnostics::keysnap_plan(&mut g);
-        let activation = activation.map(|n| format!("active={n} functions={}", g.m.funcs.len()));
+        let activation =
+            activation.map(|n| format!("active={n} functions={} rounds={rounds}", g.m.funcs.len()));
         // The whole program: a hold met in generation or the solve restarts the
         // analysis with the realm held from the seed (`Model::restart_on_hold`).
         // Provenance runs (they trace the first hold) keep the one analysis.
@@ -1047,7 +1201,16 @@ fn compute_act<'a>(
             let why = g.m.hold_why.take();
             drop(g);
             let t2 = std::time::Instant::now();
-            let (g2, _, t3) = generate(&sorted, cfg, published, view, again, Hold::Seeded(why), finite_fallback, t2);
+            let (g2, _, t3) = generate(
+                &sorted,
+                cfg,
+                published,
+                view,
+                again.clone(),
+                Hold::Seeded(why),
+                finite_fallback,
+                t2,
+            );
             g = g2;
             gen_ms += t3.duration_since(t2).as_secs_f64() * 1000.0;
             t1 = t3;
@@ -1068,8 +1231,59 @@ fn compute_act<'a>(
             g.m.solve();
         }
         let checks_ms = t1.elapsed().as_secs_f64() * 1000.0 - first_solve_ms;
+        // R-ACT-CLOSE-ITER: a solve over a fixed set that reached bodies the
+        // set left inactive solves again with them active, until it reaches
+        // none. Only keys in `seen` (the finite set of functions the
+        // activation pass classified) and not in `on` are missed, so each
+        // round adds at least one of finitely many keys: the rounds end. A
+        // solve past its bound is not repeated: the D2 fallback below
+        // replaces it. A miss after the last round (`missed`) still withholds
+        // every fact (R-ACT-CLOSED, below).
+        let missed = g.m.act.as_mut().map(|a| std::mem::take(&mut a.missed_keys));
+        if let (false, Some(keys), Some(mut next)) = (g.m.work_exceeded(), missed, again) {
+            // The negative control `activation:close-iter` stops after the
+            // first round (R-ACT-CLOSED alone).
+            let off = cfg
+                .sabotage
+                .as_deref()
+                .and_then(|s| s.strip_prefix("activation:"))
+                .is_some_and(|s| s.split('+').any(|p| p == "close-iter"));
+            if !keys.is_empty() && next.fixed && !off {
+                let n = keys.len();
+                next.on.extend(keys);
+                eprintln!(
+                    "perry: wpfacts: activation set not closed: the solve reached {n} bodies outside it; solving again with them active (round {}, {} active, {:.0} ms)",
+                    rounds + 1,
+                    next.on.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                drop(g);
+                act = Some(next);
+                continue;
+            }
+        }
         if !g.m.work_exceeded() {
             break (g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms);
+        }
+        let missed = g.m.act.as_ref().map_or(0, |a| a.missed);
+        if missed > 0 {
+            // Its misses go with it: the fallback recomputes the set (D2,
+            // every body generated, an inactive one inert until it runs).
+            missed_abandoned += missed;
+            eprintln!(
+                "perry: wpfacts: the precise solve that reached {missed} transfers outside the activation set is past its bound; the finite fallback recomputes the set"
+            );
+        }
+        eprintln!(
+            "perry: wpfacts precise solve past its bound: {} ({:.0} ms); regenerating in the finite fallback",
+            g.m.bound_reason(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        if cfg.profile {
+            // What the stopped pass spent its work on (the profile of a
+            // finished solve prints after it; this pass does not finish).
+            g.m.prof_mark(crate::model::NO_NODE, "past the bound");
+            g.m.prof_report();
         }
         // Regenerate every slot and every pending notification. Activation
         // is recomputed from roots, even if an earlier pass fixed its set.
@@ -1088,7 +1302,9 @@ fn compute_act<'a>(
             .filter(|&f| a.state.get(f as usize) != Some(&model::FN_INERT))
             .collect();
         let walked = live.into_iter().map(|f| g.m.act_key(f)).collect();
-        let seen = (0..g.m.funcs.len() as u32).map(|f| g.m.act_key(f)).collect();
+        let seen = (0..g.m.funcs.len() as u32)
+            .map(|f| g.m.act_key(f))
+            .collect();
         // An inert body's sites get no verdict (generic code), as an
         // unwalked body's never had one.
         let inert = |m: &model::Model, f: model::FnIdx| m.fn_inert(f);
@@ -1192,6 +1408,7 @@ fn compute_act<'a>(
         }
     }
     g.m.dump_meta();
+    g.webs_report();
     // Whether the analysis runs beside code it does not see
     // (`Model::foreign_code`): every rule that keeps a whole-program premise
     // reads it.
@@ -1215,6 +1432,10 @@ fn compute_act<'a>(
     tests::box_computed_read::record(&g.m);
     #[cfg(test)]
     tests::described_holder_computed_read::record(&g.m);
+    #[cfg(test)]
+    tests::family_summary::record(&g.m);
+    #[cfg(test)]
+    tests::fb_rules::record(&g.m);
     if g.m.explain && !g.m.bf_mints.is_empty() {
         let mut v: Vec<(&str, u32)> = g.m.bf_mints.iter().map(|(k, n)| (*k, *n)).collect();
         v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
@@ -1249,6 +1470,12 @@ fn compute_act<'a>(
             .unwrap_or_default();
         interp = Some(format!("E14 dynamic_code_reach: {first}"));
     }
+    // R-ACT-CLOSED: the final solve reached a body the activation pass left
+    // inactive (`Act::missed`), so it solved without what that body does: no
+    // fact holds. Claim nothing, as past the budget (sound: generic code).
+    if g.m.act.as_ref().is_some_and(|a| a.missed > 0) {
+        g.m.aborted = true;
+    }
     let t2 = std::time::Instant::now();
     g.resolve_param_guards();
     // I32 at rest (PR A): a field's representation (`FieldFacts::rep`, a
@@ -1277,12 +1504,7 @@ fn compute_act<'a>(
     // Value records: a verdict per literal template, after
     // the templates and sites, before any representation reads them.
     g.m.record_array_join_sabotage = cfg.sabotage.as_deref() == Some("vrarrjoin");
-    let record_arrays = records::derive(
-        &g,
-        &mut templates,
-        &sites,
-        cfg.sabotage.as_deref(),
-    );
+    let record_arrays = records::derive(&g, &mut templates, &sites, cfg.sabotage.as_deref());
     g.m.records = templates
         .iter()
         .filter(|t| t.record.is_ok())
@@ -1341,7 +1563,6 @@ fn compute_act<'a>(
         let mut p = bindings::rep_probe(&g);
         p.extend(rest_lanes);
         p.extend(std::mem::take(&mut trunc_probe));
-        p.extend(literal_strings::probe(&g, &templates));
         p.extend(booleans::probe(&g, &templates));
         if g.m.zero_sign {
             p.push(format!("# zero-sign tolerated={zero_sign_tolerated}"));
@@ -1468,8 +1689,14 @@ fn compute_act<'a>(
         composed: g.m.sum.ncomposed as u64,
         solver_calls: g.m.solver_made,
         contexts: g.m.sum.ctx_nodes.len() as u64,
-        num_runs: g.m.sum.insts.iter().filter(|i| g.m.num_run_of(i.f, i.val).is_some()).count() as u64,
-        work: g.m.work.get(),
+        num_runs: g
+            .m
+            .sum
+            .insts
+            .iter()
+            .filter(|i| g.m.num_run_of(i.f, i.val).is_some())
+            .count() as u64,
+        work: g.m.work_total(),
         aborted: g.m.aborted,
         widened: g.m.widened,
         widened_stop: g.m.widened_stop,
@@ -1629,10 +1856,15 @@ fn compute_act<'a>(
                     .collect()
             })
             .unwrap_or_default();
+    // R-ACT-CLOSED: the set is a superset of what runs only if no transfer
+    // of this solve reached a body the activation pass left inactive (a miss
+    // also aborted the facts above).
+    let activation_missed = g.m.act.as_ref().map(|a| a.missed);
+    let activation_rounds = rounds;
     let body_reach = BodyReach {
         bodies,
         seen,
-        complete: g.m.act.is_some() && !stats.aborted,
+        complete: activation_missed == Some(0) && !stats.aborted,
     };
     let fnproto_borrow_written = if stats.aborted {
         Some("solve aborted".to_string())
@@ -1670,6 +1902,9 @@ fn compute_act<'a>(
         diagnostic_sites,
         activation,
         escaped_inactive,
+        activation_missed,
+        activation_rounds,
+        missed_abandoned,
         body_reach,
         super_unrelinked,
         fnproto_bind_written,
@@ -1700,6 +1935,7 @@ fn compute_act<'a>(
         bindings,
         indexed_metadata_unwritten: !g.m.aborted && g.m.native_writes.is_empty(),
         module_digests: Vec::new(),
+        frame_closures: Default::default(),
     };
     derive::dispatch::certify(&mut pf, &g, cfg);
     pf.module_digests = dump::module_digests(&pf);
@@ -1766,4 +2002,16 @@ pub(crate) fn fn_contract_name(g: &r#gen::Gen, f: model::FnIdx) -> (String, Opti
         _ => fi.name.clone(),
     };
     (name, closed)
+}
+
+/// Rule DYN-SRC is on unless `PERRY_FACTS_DYNSRC=0` (its A/B arm).
+fn dyn_src_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_DYNSRC").map_or(true, |v| v != "0"))
+}
+
+/// Rule THROW-EXTENT is on unless `PERRY_FACTS_THROWEXT=0` (its A/B arm).
+fn throw_extent_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_THROWEXT").map_or(true, |v| v != "0"))
 }

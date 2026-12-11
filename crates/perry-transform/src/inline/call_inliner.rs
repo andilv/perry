@@ -3,6 +3,7 @@ use perry_hir::{Expr, Function, Param, Stmt};
 use std::collections::{HashMap, HashSet};
 
 use super::discarded_result::discard_inlined_returns;
+use super::operand_order::{operand_order, EarlierOperands};
 use super::*;
 
 pub fn stmt_contains_return(s: &Stmt) -> bool {
@@ -534,7 +535,8 @@ pub fn inline_calls_in_stmts(
                             if let Some(last) = inlined_stmts.last_mut() {
                                 if let Stmt::Return(Some(ret_expr), _) = last {
                                     let e = std::mem::replace(ret_expr, Expr::Undefined);
-                                    *last = Stmt::Let { lexical: false,
+                                    *last = Stmt::Let {
+                                        lexical: false,
                                         byte_offset: 0, /*HPOS*/
                                         id: let_id,
                                         name: let_name.clone(),
@@ -554,7 +556,8 @@ pub fn inline_calls_in_stmts(
                             // body then writes the result via LocalSet.
                             convert_returns_in_stmts(&mut inlined_stmts, let_id);
                             let mut wrapped: Vec<Stmt> = Vec::with_capacity(2);
-                            wrapped.push(Stmt::Let { lexical: false,
+                            wrapped.push(Stmt::Let {
+                                lexical: false,
                                 byte_offset: 0, /*HPOS*/
                                 id: let_id,
                                 name: let_name.clone(),
@@ -1421,97 +1424,6 @@ pub fn inline_calls_in_expr(
     }
     hoisted
 }
-/// How an operand that runs before a later sibling can interact with that
-/// sibling's inline setup when the setup is moved in front of it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OperandOrder {
-    /// Produces the same value wherever it runs, and does nothing.
-    Constant,
-    /// Does nothing, but reads state that an effect could change.
-    Read,
-    /// May do something (write, call, throw, run a getter).
-    Effect,
-}
-
-fn operand_order(operand: &Expr) -> OperandOrder {
-    match operand {
-        Expr::Integer(_)
-        | Expr::Number(_)
-        | Expr::Bool(_)
-        | Expr::String(_)
-        | Expr::WtfString(_)
-        | Expr::BigInt(_)
-        | Expr::Null
-        | Expr::Undefined
-        | Expr::FuncRef(_)
-        | Expr::ClassMethodHome { .. }
-        | Expr::ClassRef(_)
-        // Creating a closure has no effect, and what it captures does not
-        // depend on when it is created: a fresh setup local is never captured,
-        // and a mutable capture is shared by reference.
-        | Expr::Closure { .. } => OperandOrder::Constant,
-        Expr::LocalGet(_) | Expr::GlobalGet(_) | Expr::This => OperandOrder::Read,
-        _ => OperandOrder::Effect,
-    }
-}
-
-/// The operands of one expression already evaluated, left to right, before
-/// the operand being inlined.
-///
-/// Inlining an operand can produce setup statements (the callee's parameter
-/// bindings, `let p = <arg>`), and those are spliced in front of the whole
-/// enclosing statement, ahead of every operand before this one. The move is
-/// unobservable only when no earlier operand does anything the setup could
-/// see (`f(x = g(), zp(x))` would bind `zp`'s parameter before the store to
-/// `x`), and the setup does nothing an earlier operand could see.
-#[derive(Clone, Copy, Default)]
-struct EarlierOperands {
-    reads: bool,
-    effects: bool,
-}
-
-impl EarlierOperands {
-    /// The operands a call evaluates before its arguments. A member call
-    /// evaluates its receiver first; the member itself is looked up by the
-    /// dispatch, after the arguments.
-    fn before_arguments_of(callee: &Expr) -> Self {
-        let mut earlier = Self::default();
-        match callee {
-            Expr::PropertyGet { object, .. } => earlier.note(operand_order(object)),
-            other => earlier.note(operand_order(other)),
-        }
-        earlier
-    }
-
-    fn note(&mut self, order: OperandOrder) {
-        match order {
-            OperandOrder::Constant => {}
-            OperandOrder::Read => self.reads = true,
-            OperandOrder::Effect => self.effects = true,
-        }
-    }
-
-    fn note_effect(&mut self) {
-        self.effects = true;
-    }
-
-    fn is_empty(&self) -> bool {
-        !self.reads && !self.effects
-    }
-
-    fn admits(&self, setup: &[Stmt]) -> bool {
-        setup.is_empty() || (!self.effects && (!self.reads || setup.iter().all(setup_only_reads)))
-    }
-}
-
-/// A setup statement that binds a fresh local to a value read without effect.
-fn setup_only_reads(stmt: &Stmt) -> bool {
-    matches!(
-        stmt,
-        Stmt::Let { init: Some(init), .. } if operand_order(init) != OperandOrder::Effect
-    )
-}
-
 /// Inline the calls in `operand`, which runs after the operands summarized by
 /// `earlier`. Its setup is kept only when `earlier` admits moving it in front
 /// of them; otherwise the operand keeps its original calls (always correct,
@@ -1615,7 +1527,8 @@ pub fn build_inline_arg_bindings(
             } else {
                 let fresh = *next_local_id;
                 *next_local_id += 1;
-                setup.push(Stmt::Let { lexical: false,
+                setup.push(Stmt::Let {
+                    lexical: false,
                     byte_offset: 0, /*HPOS*/
                     id: fresh,
                     name: param.name.clone(),
@@ -1628,7 +1541,8 @@ pub fn build_inline_arg_bindings(
         } else {
             let fresh = *next_local_id;
             *next_local_id += 1;
-            setup.push(Stmt::Let { lexical: false,
+            setup.push(Stmt::Let {
+                lexical: false,
                 byte_offset: 0, /*HPOS*/
                 id: fresh,
                 name: param.name.clone(),
@@ -1800,7 +1714,8 @@ pub fn try_inline_simple_call(
                                         };
                                     let mut new_init = init_expr.clone();
                                     substitute_locals(&mut new_init, &param_map, next_local_id);
-                                    setup.push(Stmt::Let { lexical: false,
+                                    setup.push(Stmt::Let {
+                                        lexical: false,
                                         byte_offset: 0, /*HPOS*/
                                         id: new_id,
                                         name: name.clone(),
@@ -2449,6 +2364,7 @@ mod tests {
             args,
             type_args: Vec::new(),
             byte_offset: 0,
+            callee_text: None,
         }
     }
 

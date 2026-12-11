@@ -128,8 +128,8 @@ mod constfn_key_add;
 pub(crate) mod field_rep;
 pub(crate) mod field_rep_store;
 pub(crate) mod key_attrs;
-pub mod slot_value;
 pub(crate) mod key_view;
+pub mod slot_value;
 pub(crate) use census::object_tables_census;
 #[cfg(test)]
 mod bound_method_receiver_tests;
@@ -174,9 +174,9 @@ pub(crate) use global_this::{
 mod builtin_method;
 pub(crate) mod builtin_namespace;
 pub mod builtin_proto;
+mod builtin_proto_entries;
 #[cfg(feature = "native-host-objects")]
 pub mod builtin_proto_host;
-mod builtin_proto_entries;
 pub(crate) mod chain_desc;
 pub mod handle_expando;
 pub(crate) mod http_handle_prototype;
@@ -244,7 +244,8 @@ mod nm_namespace_hooks;
 pub(crate) use native_module::class_ref_id;
 #[cfg(feature = "native-host-objects")]
 pub use native_module::host_method::{
-    existing_class_method_body_code_v2, runtime_function_body_code_v1,
+    bound_method_authored_code_v1, existing_class_method_body_code_v2,
+    runtime_function_body_code_v1,
 };
 pub(crate) use native_module::install_native_module_vtable;
 pub(crate) use native_module::{class_instance_has_method, class_method_value_target};
@@ -493,13 +494,15 @@ pub use to_string_tag::{js_object_to_string, object_prototype_to_string};
 /// call sites while making it impossible to publish one arena's raw pointer to
 /// another realm (#8002/#8003).
 pub(crate) struct RealmAtomicI64 {
-    slot: &'static crate::tls_hot::HotKey<AtomicI64>,
+    slot: crate::tls_hot::HotRef<AtomicI64>,
 }
 impl RealmAtomicI64 {
     // `pub(crate)` so a family that owns its own prototype singletons can
     // declare them in its own module (`timer.rs`) instead of parking them here.
-    pub(crate) const fn new(slot: &'static crate::tls_hot::HotKey<AtomicI64>) -> Self {
-        Self { slot }
+    pub(crate) const fn new<R: crate::tls_hot::HotResolve>(
+        slot: &'static crate::tls_hot::HotKey<AtomicI64, R>,
+    ) -> Self {
+        Self { slot: slot.erase() }
     }
     #[inline(always)]
     pub(crate) fn load(&self, ordering: Ordering) -> i64 {
@@ -522,11 +525,13 @@ impl RealmAtomicI64 {
 }
 /// `u64` twin of [`RealmAtomicI64`] for NaN-boxed root words.
 pub(crate) struct RealmAtomicU64 {
-    slot: &'static crate::tls_hot::HotKey<AtomicU64>,
+    slot: crate::tls_hot::HotRef<AtomicU64>,
 }
 impl RealmAtomicU64 {
-    const fn new(slot: &'static crate::tls_hot::HotKey<AtomicU64>) -> Self {
-        Self { slot }
+    const fn new<R: crate::tls_hot::HotResolve>(
+        slot: &'static crate::tls_hot::HotKey<AtomicU64, R>,
+    ) -> Self {
+        Self { slot: slot.erase() }
     }
 
     #[inline(always)]
@@ -786,9 +791,9 @@ pub(crate) mod dynamic_key_read;
 pub(crate) mod read_stub;
 pub(crate) use keys_lookup::*;
 
-pub(crate) mod array_tail_transition;
 #[cfg(test)]
 mod a1_death_tests;
+pub(crate) mod array_tail_transition;
 pub(crate) mod header;
 pub(crate) use header::*;
 mod meta_accessors;
@@ -939,7 +944,6 @@ fn shape_cache_insert(
         .shape_cache_overflow
         .borrow_mut()
         .insert(shape_id, (keys_array, runtime_shape_id.0, keys.count()));
-    crate::gc::runtime_write_barrier_root_raw_ptr(keys_array);
     shape_carriers::note_shape_id(runtime_shape_id);
     (live, keys)
 }
@@ -1695,7 +1699,6 @@ pub(crate) fn test_seed_shape_cache_root(shape_id: u32, keys_array: *mut ArrayHe
         let count = unsafe { ObjectKeys::owned(keys_array).count() };
         cache.insert(shape_id, (keys_array, 0, count));
     }
-    crate::gc::runtime_write_barrier_root_raw_ptr(keys_array);
 }
 
 // `is_valid_obj_ptr` moved to `value/addr_class.rs` (the centralized

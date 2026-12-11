@@ -38,8 +38,8 @@ pub mod fallback_diag;
 pub(crate) mod fn_info;
 pub(crate) mod fn_record;
 pub mod function;
-pub(crate) mod function_spool;
 pub mod function_order;
+pub(crate) mod function_spool;
 pub(crate) mod gc_call_effects;
 pub mod verify_facts;
 pub use gc_call_effects::GcEffects;
@@ -82,6 +82,8 @@ pub mod native_emit;
 /// for it to assert against.
 #[cfg(all(test, feature = "llvm-inprocess"))]
 mod native_root_coverage;
+#[cfg(all(test, feature = "llvm-inprocess"))]
+mod effect_discipline_tests;
 pub(crate) mod native_value;
 /// The runtime layout facts generated code bakes in (`perry-abi`).
 pub(crate) use perry_abi as runtime_abi;
@@ -139,7 +141,7 @@ pub use codegen::{
     namespace_member_class_key, namespace_member_func_key, namespace_member_var_key,
     resolve_target_triple, take_module_static_seeds, target_os_of, user_function_symbol,
     AccessorKind, AppMetadata, BirthProto, BirthShape, CompileOptions, ConstFnBirth,
-    ConstructorContracts, CtorAbi, DefinedClassShape, DirectAbi, ElisionFacts,
+    ConstructorContracts, CtorAbi, DefinedClassShape, DirectAbi, ElisionFacts, ExportReceiver,
     ExportedObjectLiteralCapability, FactsArrRep, FactsBody, FactsClass, FactsElemRep,
     FactsElementRead, FactsEnc, FactsField, FactsFieldReadCall, FactsIndexedOwner,
     FactsNumericExpr, FactsNumericFunction, FactsRecRep, FactsRecordBirth, FactsRecordFn,
@@ -148,6 +150,8 @@ pub use codegen::{
     NamespaceEntryKind, ObjectLiteralMethodCandidate, ProgramClassShapeIds, ProgramFactsView,
     ResolvedConstructorContracts, TypedMasks, STATIC_SEED_FORMAT, TARGET_NAMES,
 };
+// The `.next/server/**` predicate the driver and the entry seed share.
+pub use codegen::is_nextjs_runtime_module;
 // #10399: worker entries supplied by the driver before module codegen.
 pub use codegen::{set_worker_entries, worker_entries};
 pub use collectors::CjsPreambleCensus;
@@ -164,11 +168,11 @@ pub use collectors::segview::{
     segview_diag_enabled, segview_lowering_enabled, segview_rewrite_module, SegViewDiag,
 };
 // Object model step 3: the program-wide prototype-write census.
+pub use expr::array_proto_guard::{program_array_chain_facts_key, set_program_array_chain_facts};
 pub use layout_desc::create_families::{
     name_computed_class_fields, program_proto_exports, program_proto_exports_key,
     set_program_proto_exports,
 };
-pub use expr::array_proto_guard::{program_array_chain_facts_key, set_program_array_chain_facts};
 pub use proto_constants::{
     program_proto_census_key, program_shadow_writes_key, set_program_proto_census,
     set_program_shadow_writes, ClassShadowWrites,

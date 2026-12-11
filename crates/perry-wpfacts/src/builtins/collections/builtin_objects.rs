@@ -5,8 +5,7 @@ use super::arrays::array_method;
 use super::calls::{cb_call, cb_call_in, maybe_absent, method_call, to_prim};
 use super::iteration::{entry_pairs, iter_over, iterator_method, WK_ITERATOR};
 use super::species::{
-    capability_executor, promise_species, regexp_species, regexp_species_constructor,
-    then_finally,
+    capability_executor, promise_species, regexp_species, regexp_species_constructor, then_finally,
 };
 use crate::builtins::effects;
 use crate::builtins::*;
@@ -196,12 +195,12 @@ pub(in crate::builtins) fn bobj_method(
                 }
                 _ => ov,
             };
-            let exec = capability_executor(m, call, settled);
+            let caught = m.caught;
+            let exec = capability_executor(m, call, settled, caught);
             let sp = promise_species(m, t, call, exec);
             let mut fin_r = None;
-            let thrown = m.thrown;
             // R-JOBTHROW (27.2.5.4, 27.2.2.1 NewPromiseReactionJob): the
-            // rejection handler reads this promise's reason (and `thrown`,
+            // rejection handler reads this promise's reason (and `caught`,
             // the rejections no promise holds); a handler's abrupt
             // completion rejects the derived promise `out`.
             let tr = crate::builtins::promise_reason(m, t);
@@ -232,13 +231,14 @@ pub(in crate::builtins) fn bobj_method(
                         Cons::Load {
                             key: Key::Named(ra),
                             dst: or,
+                            region: m.thrown,
                         },
                     );
                 }
             }
             if let Some(f) = on_err {
                 let ej = m.node_l("rejection");
-                m.edge(thrown, ej);
+                m.edge(m.caught, ej);
                 m.edge(tr, ej);
                 let r = cb_call_in(m, call, f, ThisArg::Undef, vec![ej], or);
                 if name != Some("finally") {
@@ -253,7 +253,7 @@ pub(in crate::builtins) fn bobj_method(
             }
             if name == Some("finally") {
                 let ej = m.node_l("rejection");
-                m.edge(thrown, ej);
+                m.edge(m.caught, ej);
                 m.edge(tr, ej);
                 then_finally(m, call, sp, settled, fin_r, v, ej);
             }
@@ -325,6 +325,7 @@ pub(in crate::builtins) fn bobj_method(
                     site: nested,
                     region: m.calls[call as usize].region,
                     fwd_of: None,
+                    top_recv: false,
                 },
                 move |m, tg, nested| {
                     m.cons(
@@ -692,6 +693,7 @@ pub(in crate::builtins) fn worker_post_message(m: &mut Model, call: CallId) {
             Cons::Load {
                 key: Key::any(),
                 dst: inner,
+                region: m.thrown,
             },
         );
         let ta = m.atom("transfer");
@@ -700,6 +702,7 @@ pub(in crate::builtins) fn worker_post_message(m: &mut Model, call: CallId) {
             Cons::Load {
                 key: Key::Named(ta),
                 dst: inner,
+                region: m.thrown,
             },
         );
         let items = m.node_l("worker-transfer-item");
@@ -709,6 +712,7 @@ pub(in crate::builtins) fn worker_post_message(m: &mut Model, call: CallId) {
             Cons::Load {
                 key: Key::any(),
                 dst: items,
+                region: m.thrown,
             },
         );
         m.cons(

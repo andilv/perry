@@ -204,7 +204,8 @@ pub(crate) unsafe fn map_cursor_next_raw(
     cursor: u32,
     loop_epoch: u32,
 ) -> Option<u32> {
-    let mut idx = rebase_map_cursor(map, cursor, loop_epoch);
+    // R-ITER-FIRST-LIVE: everything below `first_live` is a hole.
+    let mut idx = rebase_map_cursor(map, cursor, loop_epoch).max((*map).first_live);
     let used = (*map).used;
     let entries = entries_ptr(map);
     while idx < used && ptr::read(entries.add(idx as usize * 2)).to_bits() == MAP_HOLE_KEY_BITS {
@@ -404,6 +405,11 @@ const DENSE_NUMERIC_MIN_KEYS: usize = 8;
 const DENSE_NUMERIC_SPAN_FACTOR: usize = 4;
 const DENSE_NUMERIC_MAX_SLOTS: usize = 1 << 20;
 
+/// A full Map/Set buffer is squeezed only when at least `capacity / 4` of its
+/// raw slots are tombstones; otherwise it doubles (R-MAP-COMPACT-FRACTION).
+/// The buffer then holds at most 4/3 of the live entries before it doubles.
+pub(crate) const MAP_COMPACT_TOMBSTONE_FRACTION: u32 = 4;
+
 struct DenseNumericIndex {
     base: u32,
     slots: Vec<u32>,
@@ -419,10 +425,20 @@ struct DenseNumericIndex {
 /// a run beginning at 1_000_000 costs the same as a run beginning at zero.
 /// Sparse, fractional, negative, tagged, and very wide key sets continue to
 /// use `hashed` without allocating a range proportional to their values.
+///
+/// Building the table is decided in O(1) per insert from the index's own
+/// integer hull `int_lo..=int_hi` (R-NUMIDX-HULL): a superset of the span of
+/// the integer keys in `hashed`, widened on every hashed integer insert, never
+/// narrowed by a remove (a stale-wide hull can only postpone a build, never
+/// admit a wrong one, because `rebuild_dense` copies the real keys), and exact
+/// again after `clear()` and every compaction rebuild. An empty hull is
+/// `int_lo > int_hi`.
 struct NumericIndex {
     hashed: crate::fast_hash::PtrHashMap<NumericKey, u32>,
     dense: Option<DenseNumericIndex>,
     dense_key_count: usize,
+    int_lo: u32,
+    int_hi: u32,
 }
 
 #[inline]
@@ -450,7 +466,21 @@ impl NumericIndex {
             hashed: crate::fast_hash::new_ptr_hash_map(),
             dense: None,
             dense_key_count: 0,
+            int_lo: u32::MAX,
+            int_hi: 0,
         }
+    }
+
+    #[inline]
+    fn widen_hull(&mut self, integer: u32) {
+        self.int_lo = self.int_lo.min(integer);
+        self.int_hi = self.int_hi.max(integer);
+    }
+
+    #[inline]
+    fn reset_hull(&mut self) {
+        self.int_lo = u32::MAX;
+        self.int_hi = 0;
     }
 
     #[inline]
@@ -504,6 +534,7 @@ impl NumericIndex {
         let Some(integer) = integer else {
             return;
         };
+        self.widen_hull(integer);
         if self.dense.is_some() {
             self.maybe_expand_dense(integer);
         } else {
@@ -532,6 +563,10 @@ impl NumericIndex {
         }
         if removed.is_some() && integer.is_some() {
             self.dense_key_count = self.dense_key_count.saturating_sub(1);
+            if self.dense_key_count == 0 {
+                // No integer key is left anywhere: the empty hull is exact.
+                self.reset_hull();
+            }
         }
         removed
     }
@@ -548,6 +583,7 @@ impl NumericIndex {
             dense.slots.fill(DENSE_NUMERIC_EMPTY);
         }
         self.dense_key_count = 0;
+        self.reset_hull();
     }
     fn allowed_dense_span(&self) -> usize {
         self.dense_key_count
@@ -560,14 +596,10 @@ impl NumericIndex {
             return;
         }
 
-        let mut min_key = u32::MAX;
-        let mut max_key = 0u32;
-        for &key in self.hashed.keys() {
-            let Some(integer) = dense_integer_key(key) else {
-                continue;
-            };
-            min_key = min_key.min(integer);
-            max_key = max_key.max(integer);
+        // O(1): the hull covers every integer key in `hashed` (no scan).
+        let (min_key, max_key) = (self.int_lo, self.int_hi);
+        if min_key > max_key {
+            return;
         }
         let span = max_key as u64 - min_key as u64 + 1;
         let allowed = self.allowed_dense_span();
@@ -640,6 +672,7 @@ impl NumericIndex {
                 // key must never be silently dropped): keep it in the hash.
                 self.hashed
                     .insert(NumericKey((integer as f64).to_bits()), entry_index);
+                self.widen_hull(integer as u32);
             }
         }
         self.dense = Some(DenseNumericIndex { base, slots });
@@ -705,28 +738,6 @@ fn string_content_hash(value_bits: u64) -> Option<u64> {
     Some(unsafe { string_key::map_content_hash(ptr, len) })
 }
 
-/// The content hash of a string key: FNV-1a over its bytes, the function
-/// `key_bytes_hash` computes and every property atom stores after its payload
-/// at birth. A property-atom key (a literal, a property name, a minted key)
-/// answers with that stored hash, its own fact, instead of hashing its text
-/// again on every `set` / `get` / `has`; any other string hashes its bytes.
-///
-/// # Safety
-/// `data[..len]` is readable; when `heap` is true it is the payload of a live
-/// heap `StringHeader` (`string_data(header)`).
-#[inline(always)]
-pub(crate) unsafe fn string_key_hash(data: *const u8, len: u32, heap: bool) -> u64 {
-    if heap {
-        let header = data.sub(std::mem::size_of::<StringHeader>()) as *const StringHeader;
-        if crate::string::is_property_atom(header) {
-            let hash = crate::string::property_atom_hash(header);
-            debug_assert_eq!(hash, crate::object::key_bytes_hash(data, len as usize));
-            return hash;
-        }
-    }
-    crate::object::key_bytes_hash(data, len as usize)
-}
-
 #[inline]
 fn boxed_heap_string_key(key: *const StringHeader) -> f64 {
     f64::from_bits(crate::value::STRING_TAG | ((key as u64) & crate::value::POINTER_MASK))
@@ -737,7 +748,7 @@ fn boxed_heap_string_key(key: *const StringHeader) -> f64 {
 /// raw-pointer encodings; the pointee's GC header must identify a real
 /// BigInt allocation before we ever read limbs through it.
 #[inline]
-fn bigint_ptr_from_bits(bits: u64) -> *const crate::bigint::BigIntHeader {
+pub(crate) fn bigint_ptr_from_bits(bits: u64) -> *const crate::bigint::BigIntHeader {
     let upper = bits >> 48;
     let addr = if upper == (crate::value::BIGINT_TAG >> 48) || upper == 0x7FFD {
         (bits & crate::value::POINTER_MASK) as usize
@@ -974,6 +985,15 @@ pub struct MapHeader {
     /// `map_cursor_next_raw`) instead of guessing. Appended last so every
     /// preceding offset is unchanged; fits in the padding after `used`.
     pub compaction_epoch: u32,
+    /// Every raw entry index below `first_live` is a tombstone
+    /// (R-ITER-FIRST-LIVE). Deleting the entry AT this index advances it over
+    /// the holes that follow; a squeeze or an extent discard resets it to 0;
+    /// appends never touch it. A raw-index walk starts at
+    /// `max(cursor, first_live)`, so delete-oldest churn
+    /// (`m.delete(m.keys().next().value)`) does not rescan the leading
+    /// tombstones on every step: O(1) amortized, independent of how many
+    /// tombstones the compaction fraction lets accumulate.
+    pub first_live: u32,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -984,7 +1004,8 @@ const _: () = {
     assert!(std::mem::offset_of!(MapHeader, meta) == 24);
     assert!(std::mem::offset_of!(MapHeader, used) == 32);
     assert!(std::mem::offset_of!(MapHeader, compaction_epoch) == 36);
-    assert!(std::mem::size_of::<MapHeader>() == 40);
+    assert!(std::mem::offset_of!(MapHeader, first_live) == 40);
+    assert!(std::mem::size_of::<MapHeader>() == 48);
 };
 
 // ILP32 (wasm32, arm64_32): the three pointer fields are 4 bytes. Codegen's
@@ -998,7 +1019,8 @@ const _: () = {
     assert!(std::mem::offset_of!(MapHeader, meta) == 16);
     assert!(std::mem::offset_of!(MapHeader, used) == 20);
     assert!(std::mem::offset_of!(MapHeader, compaction_epoch) == 24);
-    assert!(std::mem::size_of::<MapHeader>() == 28);
+    assert!(std::mem::offset_of!(MapHeader, first_live) == 28);
+    assert!(std::mem::size_of::<MapHeader>() == 32);
 };
 
 /// The tombstone a deleted entry's KEY slot takes. Never a legal stored key:
@@ -1230,6 +1252,7 @@ pub extern "C" fn js_map_alloc(capacity: u32) -> *mut MapHeader {
         *crate::object::cell_meta::map_cell_meta_slot(ptr) = ptr::null_mut();
         (*ptr).used = 0;
         (*ptr).compaction_epoch = 0;
+        (*ptr).first_live = 0;
         crate::gc::runtime_write_barrier_gc_slot(
             ptr as usize,
             std::ptr::addr_of!((*ptr).store) as usize,
@@ -1378,6 +1401,7 @@ unsafe fn compact_map_entries(map: *mut MapHeader) {
     }
     debug_assert_eq!(out as u32, (*map).size);
     (*map).used = out as u32;
+    (*map).first_live = 0;
     (*(*map).store).used = (*map).used as usize;
     if out > 0 {
         // GC_STORE_AUDIT(EXTERNAL_BARRIERED): compaction is followed by a dirty-span barrier for every surviving slot.
@@ -1913,10 +1937,17 @@ unsafe fn ensure_capacity(map: *mut MapHeader) -> bool {
     if (*map).used < (*map).capacity {
         return false;
     }
-    // Full by EXTENT. Squeeze tombstones out first — reclaiming holes is
-    // cheaper than doubling, and it keeps a delete-heavy map from growing on
-    // dead weight.
-    if (*map).size < (*map).used && !map_foreach_is_active(map) {
+    // Full by EXTENT. Squeeze tombstones out first when they are at least a
+    // fixed fraction of the buffer (R-MAP-COMPACT-FRACTION): each squeeze then
+    // frees a quarter of the capacity, so its O(capacity) cost (index rebuild,
+    // barrier replay) is amortized O(1) per insert whatever the size. Fewer
+    // tombstones than that: double instead, or a size just under a power of
+    // two would squeeze every `capacity - size` inserts.
+    let tombstones = (*map).used - (*map).size;
+    if tombstones > 0
+        && tombstones >= (*map).capacity / MAP_COMPACT_TOMBSTONE_FRACTION
+        && !map_foreach_is_active(map)
+    {
         compact_map_entries(map);
         if (*map).used < (*map).capacity {
             return false;
@@ -1995,8 +2026,7 @@ unsafe fn map_set_string_key_value(
     let scope = crate::gc::RuntimeHandleScope::new();
     let key_handle = scope.root_string_ptr(key);
     let value_handle = scope.root_nanbox_f64(value);
-    let grew = ensure_capacity(map);
-    let key = key_handle.get_raw_const_ptr::<StringHeader>();
+    let (grew, key) = key_handle.across_const::<StringHeader, _>(|| ensure_capacity(map));
     let value = value_handle.get_nanbox_f64();
     let size = (*map).size;
     let used = (*map).used;
@@ -2216,6 +2246,32 @@ unsafe fn map_read_entry_value(map: *const MapHeader, index: i32) -> f64 {
 crate::entry_contracts::kind_entry! {
     js_map_get_entry__Map, Map, fn(map: *const MapHeader, key: f64, slot_out: *mut u64) -> f64 {
         entry::get_with_slot_resolved(map, key, slot_out)
+    }
+}
+
+crate::entry_contracts::kind_entry! {
+    js_map_set__Map, Map, fn(map: *mut MapHeader, key: f64, value: f64) -> *mut MapHeader {
+        entry::set_resolved(map, key, value)
+    }
+}
+
+crate::entry_contracts::kind_entry! {
+    js_map_has__Map, Map, fn(map: *const MapHeader, key: f64) -> i32 {
+        // SAFETY: the kind contract: `map` is a live `GC_TYPE_MAP` cell.
+        i32::from(unsafe { entry::js_map_has_proven(map, key) })
+    }
+}
+
+crate::entry_contracts::kind_entry! {
+    js_map_delete__Map, Map, fn(map: *mut MapHeader, key: f64) -> i32 {
+        // SAFETY: as `js_map_has__Map`; `js_map_delete`'s plain-receiver arm.
+        unsafe {
+            let index = match entry::identical_entry(map, key) {
+                Some(index) => index,
+                None => entry::find_entry_after_identity_miss(map, key),
+            };
+            delete_entry_at_index(map, index)
+        }
     }
 }
 
@@ -2573,6 +2629,20 @@ unsafe fn delete_entry_at_index(map: *mut MapHeader, idx: i32) -> i32 {
 
     (*map).size = size - 1;
     forget_map_index_entry(map, deleted_key, idx as u32);
+    if idx as u32 == (*map).first_live {
+        // R-ITER-FIRST-LIVE: the first live entry died; step over it and
+        // the holes behind it. Each raw index is stepped over at most once
+        // between squeezes, so this is O(1) amortized per delete.
+        let used = (*map).used;
+        let entries = entries_ptr(map);
+        let mut first = idx as u32 + 1;
+        while first < used
+            && ptr::read(entries.add(first as usize * 2)).to_bits() == MAP_HOLE_KEY_BITS
+        {
+            first += 1;
+        }
+        (*map).first_live = first;
+    }
 
     let used = (*map).used;
     if used >= 16 && (*map).size < used / 2 && !map_foreach_is_active(map) {
@@ -2678,6 +2748,7 @@ pub extern "C" fn js_map_clear(map: *mut MapHeader) {
         if !map_foreach_is_active(map) && used > 0 {
             unsafe {
                 (*map).used = 0;
+                (*map).first_live = 0;
                 (*(*map).store).used = (*map).used as usize;
                 note_map_compaction(map, RemovedSlots::Prefix(used));
             }
@@ -2711,7 +2782,10 @@ pub extern "C" fn js_map_clear(map: *mut MapHeader) {
             // cursor must restart at 0 to see what is appended next (spec:
             // the [[MapData]] list is emptied in place, later adds are
             // visited), so record it as a squeeze of the whole extent.
+            // GCCONC slice 3 (SATB): the whole extent leaves the map.
+            crate::gc::satb_log_range(entries_ptr_mut(map) as *const u64, used as usize * 2);
             (*map).used = 0;
+            (*map).first_live = 0;
             (*(*map).store).used = (*map).used as usize;
             note_map_compaction(map, RemovedSlots::Prefix(used));
         }
@@ -2790,7 +2864,7 @@ unsafe fn live_index_to_raw(map: *const MapHeader, idx: u32) -> Option<u32> {
     let used = (*map).used;
     let entries = entries_ptr(map);
     let mut live = 0u32;
-    let mut raw = 0u32;
+    let mut raw = (*map).first_live;
     while raw < used {
         if ptr::read(entries.add(raw as usize * 2)).to_bits() != MAP_HOLE_KEY_BITS {
             if live == idx {
@@ -3315,8 +3389,9 @@ fn js_map_foreach_impl(
         // by callback-side deletes, while `size` is only the live count. Walk
         // the raw extent, skip holes, and re-read it each step so callback-side
         // appends are visited too. Bounding the walk by `size` exposed holes
-        // and truncated later entries (#9072).
-        let mut i = 0usize;
+        // and truncated later entries (#9072). Raw indices below
+        // `first_live` are holes (R-ITER-FIRST-LIVE): start past them.
+        let mut i = map_handle.with_const_ptr::<MapHeader, _>(|h| (*h).first_live) as usize;
         loop {
             let map = map_handle.get_raw_const_ptr::<MapHeader>();
             if i >= (*map).used as usize {

@@ -24,7 +24,8 @@ fn native_step_output_is_an_unknown_value_rooted_before_the_body() {
                 Expr::LocalSet(3, Box::new(marker)),
             ],
         };
-        let let_any = |id| Stmt::Let { lexical: false,
+        let let_any = |id| Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id,
             name: format!("step_{id}"),
@@ -77,7 +78,12 @@ fn native_step_output_is_an_unknown_value_rooted_before_the_body() {
             let bits = cast.trim().split(" = ").next().unwrap();
             let cast = ir
                 .lines()
-                .find(|line| line.contains(&format!("inttoptr i64 {bits} to ptr addrspace(1)")))
+                .find(|line| {
+                    line.trim()
+                        .split_once(" = ")
+                        .and_then(|(_, rhs)| crate::function::root_box_operand(rhs))
+                        == Some(bits)
+                })
                 .expect("native root carrier");
             let root = cast.trim().split(" = ").next().unwrap();
             ir.lines()

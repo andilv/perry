@@ -36,13 +36,15 @@ fn define_then(recv_decl: &str, recv: &str, key: &str, read: &str, value_call: b
     let define = match value_call {
         // A call of `Object.defineProperty` as a value (the dynamic call
         // lowering keeps): `Cons::DefineAnyKey` with `desc`.
-        true => "const dp = Object.defineProperty; dp(o, s, { configurable: true, value: Function });",
+        true => {
+            "const dp = Object.defineProperty; dp(o, s, { configurable: true, value: Function });"
+        }
         false => "Object.defineProperty(o, s, { configurable: true, value: Function });",
     };
     format!(
         "{recv_decl}\n\
          function def(o: any, x: string) {{ const s = {key}; {define} }}\n\
-         def({recv}, String(Date.now()));\n\
+         def({recv}, String(process.argv[2]));\n\
          const f = ({recv} as any){read};\n\
          if (typeof f === \"function\") console.log(f.apply({recv}, [\"return 1\"]));\n"
     )
@@ -62,7 +64,11 @@ fn a_define_under_a_shaped_key_never_reaches_a_named_read_outside_the_shape() {
         for value_call in [false, true] {
             let src = define_then(decl, recv, "`$p$${x}`", ".value", value_call);
             let s = stops(&src);
-            assert!(s.is_empty(), "{recv} value_call={value_call}\n{src}\n{}", s.join("\n"));
+            assert!(
+                s.is_empty(),
+                "{recv} value_call={value_call}\n{src}\n{}",
+                s.join("\n")
+            );
         }
     }
 }
@@ -73,10 +79,17 @@ fn a_define_under_a_shaped_key_never_reaches_a_named_read_outside_the_shape() {
 fn a_define_under_a_shaped_key_reaches_reads_its_shape_meets() {
     for (decl, recv) in [(CLASS, "K"), (LIT, "L")] {
         for value_call in [false, true] {
-            for read in ["[`$p$${String(Date.now())}`]", "[String(Date.now())]", "[\"$p$1\"]"] {
+            for read in [
+                "[`$p$${String(process.argv[2])}`]",
+                "[String(process.argv[2])]",
+                "[\"$p$1\"]",
+            ] {
                 let src = define_then(decl, recv, "`$p$${x}`", read, value_call);
                 let s = stops(&src);
-                assert!(!s.is_empty(), "{recv} {read} value_call={value_call}: no STOP\n{src}");
+                assert!(
+                    !s.is_empty(),
+                    "{recv} {read} value_call={value_call}: no STOP\n{src}"
+                );
             }
         }
     }
@@ -100,7 +113,8 @@ fn facts(src: &str) -> ProgramFacts {
 fn proven(pf: &ProgramFacts, key: &str) -> bool {
     let s: Vec<_> = pf.sites.iter().filter(|s| s.key == key).collect();
     assert!(!s.is_empty(), "no site .{key}");
-    s.iter().all(|s| matches!(s.verdict, Verdict::T0Mono | Verdict::T0Set))
+    s.iter()
+        .all(|s| matches!(s.verdict, Verdict::T0Mono | Verdict::T0Set))
 }
 
 /// `h` defined on `recv` under `` `$p$${x}` ``, then `recv<read>` stored
@@ -112,7 +126,7 @@ fn leak_program(recv_decl: &str, recv: &str, read: &str) -> String {
          const h = new H();\n\
          {recv_decl}\n\
          function def(o: any, x: string) {{ const s = `$p$${{x}}`; Object.defineProperty(o, s, {{ configurable: true, value: h }}); }}\n\
-         def({recv}, String(Date.now()));\n\
+         def({recv}, String(process.argv[2]));\n\
          (globalThis as any).g = ({recv} as any){read};\n\
          console.log(h.m);\n"
     ))
@@ -124,12 +138,22 @@ fn leak_program(recv_decl: &str, recv: &str, read: &str) -> String {
 #[test]
 fn a_shaped_define_leaks_through_the_reads_that_may_name_it_only() {
     for (decl, recv) in [(CLASS, "K"), (LIT, "L")] {
-        for read in ["[String(Date.now())]", "[`$p$${String(Date.now())}`]", "[\"$p$1\"]"] {
+        for read in [
+            "[String(process.argv[2])]",
+            "[`$p$${String(process.argv[2])}`]",
+            "[\"$p$1\"]",
+        ] {
             let src = leak_program(decl, recv, read);
-            assert!(!proven(&facts(&src), "m"), "{recv}{read}: h.m proven\n{src}");
+            assert!(
+                !proven(&facts(&src), "m"),
+                "{recv}{read}: h.m proven\n{src}"
+            );
         }
         let src = leak_program(decl, recv, ".value");
-        assert!(proven(&facts(&src), "m"), "{recv}.value: h.m not proven\n{src}");
+        assert!(
+            proven(&facts(&src), "m"),
+            "{recv}.value: h.m not proven\n{src}"
+        );
     }
 }
 
@@ -173,7 +197,13 @@ fn named_primitive_parts_of_a_concatenation_are_their_texts() {
         let s = stops(&src);
         assert!(s.is_empty(), "{read}\n{src}\n{}", s.join("\n"));
     }
-    for read in ["[\"$p$undefined\"]", "[\"$p$null\"]", "[\"$p$true\"]", "[\"$p$false\"]", "[\"$p$a\"]"] {
+    for read in [
+        "[\"$p$undefined\"]",
+        "[\"$p$null\"]",
+        "[\"$p$true\"]",
+        "[\"$p$false\"]",
+        "[\"$p$a\"]",
+    ] {
         let src = define_parts(&named, read);
         assert!(!stops(&src).is_empty(), "{read}: no STOP\n{src}");
     }
@@ -203,7 +233,7 @@ fn define_consts(read: &str) -> String {
 fn a_define_on_a_class_under_string_constants_defines_those_names() {
     let s = stops(&define_consts(".value"));
     assert!(s.is_empty(), "{}", s.join("\n"));
-    for read in ["[\"$p$a\"]", "[\"$p$b\"]", "[String(Date.now())]"] {
+    for read in ["[\"$p$a\"]", "[\"$p$b\"]", "[String(process.argv[2])]"] {
         assert!(!stops(&define_consts(read)).is_empty(), "{read}: no STOP");
     }
 }

@@ -46,7 +46,6 @@ thread_local! {
     static D_EXISTING: Cell<Option<Birth>> = const { Cell::new(None) };
     static T_EXISTING: Cell<Option<Birth>> = const { Cell::new(None) };
     static P_EXISTING: Cell<Option<Birth>> = const { Cell::new(None) };
-    static E_EXISTING: Cell<Option<Birth>> = const { Cell::new(None) };
 }
 /// Claim the shape word every birth memo names (full-trace recompute).
 pub(crate) fn note_birth_carriers() {
@@ -56,7 +55,6 @@ pub(crate) fn note_birth_carriers() {
         &D_EXISTING,
         &T_EXISTING,
         &P_EXISTING,
-        &E_EXISTING,
     ] {
         if let Some(b) = site.with(Cell::get) {
             crate::object::shape_carriers::note_shape_id(b.shape);
@@ -275,33 +273,6 @@ fn proven_data_value(
     }
     f64::from_bits(TAG_UNDEFINED)
 }
-/// Read the same proven ordinary data chain after a constructor has
-/// normalized options. Input rejects every accessor/write interception on
-/// these fields, so publication cannot run user code on a replayed birth.
-#[inline(never)]
-pub(crate) fn read_field(
-    stream: f64,
-    key: crate::runtime_state_key::NamedStateKey,
-    proof: Option<Input>,
-) -> f64 {
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let stream = scope.root_nanbox_f64(stream);
-    if let Some(proof) = proof {
-        let object = object_ptr_from_value(stream.get_nanbox_f64()).expect("stream receiver");
-        let proto = unsafe { crate::object::shapes::object_prototype_word(object) };
-        let proto = if proto == 0 {
-            crate::object::js_object_get_prototype_of(stream.get_nanbox_f64())
-        } else {
-            f64::from_bits(proto)
-        };
-        if walk_shapes(proto.to_bits(), None) == Some((proof.prototypes, proof.prototype_depth)) {
-            return proven_data_value(Some(stream.get_nanbox_f64()), proto, key);
-        }
-        key.read_value(stream.get_nanbox_f64())
-    } else {
-        key.read_value(stream.get_nanbox_f64())
-    }
-}
 fn remember(site: &'static std::thread::LocalKey<Cell<Option<Birth>>>, input: Input, stream: f64) {
     let obj = object_ptr_from_value(stream).unwrap();
     let shape = unsafe { crate::object::shapes::object_shape_stamp(obj) };
@@ -400,15 +371,6 @@ pub(super) fn finish_existing(stream: f64, proof: Option<Input>, kind: Kind) {
         remember(existing(kind), proof, stream);
     }
 }
-pub(super) fn begin_emitter(stream: f64, opts: f64) -> Option<Input> {
-    begin(&E_EXISTING, stream, opts)
-}
-pub(super) fn finish_emitter(stream: f64, proof: Option<Input>) {
-    if let Some(proof) = proof {
-        remember(&E_EXISTING, proof, stream);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,26 +436,32 @@ mod tests {
             for callable_first in [true, false] {
                 let scope = crate::gc::RuntimeHandleScope::new();
                 let opts = scope.root_raw_mut_ptr(crate::object::js_object_alloc_plain(1));
-                let getter = scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(get_read, 0), 1));
+                let getter =
+                    scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(get_read, 0), 1));
                 getter.with_mut_ptr(|g| {
-                    crate::closure::js_closure_set_capture_f64(g, 0, u8::from(callable_first) as f64)
+                    crate::closure::js_closure_set_capture_f64(
+                        g,
+                        0,
+                        u8::from(callable_first) as f64,
+                    )
                 });
                 crate::object::install_fresh_accessor_property(
                     opts.get_raw_mut_ptr::<crate::object::ObjectHeader>() as usize,
                     "read".to_owned(),
                     crate::object::AccessorDescriptor {
-                        get: box_pointer(getter.get_raw_mut_ptr::<ClosureHeader>().cast()).to_bits(),
+                        get: box_pointer(getter.get_raw_mut_ptr::<ClosureHeader>().cast())
+                            .to_bits(),
                         set: 0,
                     },
                     crate::object::PropertyAttrs::new(true, true, true),
                 );
                 GETS.with(|n| n.set(0));
-                let stream = new(opts.with_mut_ptr(|obj: *mut crate::object::ObjectHeader| {
-                    box_pointer(obj.cast())
-                }));
+                let stream = new(opts
+                    .with_mut_ptr(|obj: *mut crate::object::ObjectHeader| box_pointer(obj.cast())));
                 assert_eq!(GETS.with(Cell::get), if callable_first { 2 } else { 1 });
                 let stored = unsafe {
-                    crate::runtime_state_key!(b"_read").read_own(object_ptr_from_value(stream).unwrap())
+                    crate::runtime_state_key!(b"_read")
+                        .read_own(object_ptr_from_value(stream).unwrap())
                 };
                 assert_eq!(stored, callable_first.then_some(42.0));
             }

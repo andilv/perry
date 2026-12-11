@@ -171,7 +171,27 @@ pub(in crate::gc) fn moving_defer_within_slack(
 /// and nothing was due. A blocked safepoint consumes no schedule slot, so the
 /// caller must not charge it a pacing stride either.
 pub(crate) fn gc_safepoint_moving_minor() -> bool {
-    gc_safepoint_moving_minor_for(gc_budgeted_due_trigger)
+    gc_safepoint_moving_minor_for(safepoint_due_trigger)
+}
+
+/// The ladder a precise safepoint asks. R-PACE-OLD (TRIGFULL1): while a
+/// budgeted full that holds the young space outside itself is open, only its
+/// young rungs (not malloc count): the open full is the old reclaim.
+fn safepoint_due_trigger() -> Option<BudgetedGcTrigger> {
+    if gc_budgeted_full_holds_young_out() {
+        // Malloc-count pressure is the open full's: no minor for it.
+        gc_budgeted_young_due_probe()
+            .0
+            .filter(|due| !matches!(due, BudgetedGcTrigger::MallocCount))
+    } else {
+        gc_budgeted_due_trigger()
+    }
+}
+
+/// Fixtures: the precise safepoint with a chosen ladder answer.
+#[cfg(test)]
+pub(in crate::gc) fn test_safepoint_moving_minor_with(due: Option<BudgetedGcTrigger>) -> bool {
+    gc_safepoint_moving_minor_for(|| due)
 }
 
 /// The entry guards of [`gc_safepoint_moving_minor`] for a host-owned heap:
@@ -202,6 +222,22 @@ fn gc_safepoint_moving_minor_for(due: impl FnOnce() -> Option<BudgetedGcTrigger>
     if super::host_active() {
         return super::external::host_precise_safepoint();
     }
+    let handled = gc_safepoint_moving_minor_collect(due);
+    // The releases collections queued (`native_handle::finalize_native_handle_for_gc`)
+    // run here, after this safepoint's own collection: on the owning thread,
+    // outside every collection. The host arm above drains at the same point
+    // (`host_precise_safepoint`). Only mid-allocation blocks them: an open
+    // budgeted cycle, a root lock or an unsafe zone blocks a collection, not
+    // the program, and a drop is program work (blocking on the budgeted guard
+    // let a long cycle pile up thousands of owed drops).
+    if GC_FLAGS.with(Cell::get) & GC_FLAG_IN_ALLOC == 0 {
+        crate::native_handle::drain_deferred_releases();
+    }
+    handled
+}
+
+#[inline(always)]
+fn gc_safepoint_moving_minor_collect(due: impl FnOnce() -> Option<BudgetedGcTrigger>) -> bool {
     // Same start guards the budgeted collector uses, minus the (here
     // irrelevant) scanner block: never collect mid-allocation, inside a
     // runtime handle scope, in an unsafe FFI zone, or during a budgeted cycle.
@@ -209,7 +245,22 @@ fn gc_safepoint_moving_minor_for(due: impl FnOnce() -> Option<BudgetedGcTrigger>
     let in_alloc = flags & (GC_FLAG_IN_ALLOC | GC_FLAG_SUPPRESSED) != 0;
     let unsafe_zone = gc_blocked_by_unsafe_zone();
     let root_lock = GC_ROOT_LOCK_DEPTH.with(|depth| depth.get() != 0);
-    let budgeted = gc_budgeted_cycle_active();
+    // R-LIMIT-ASKED (b): the precise point the allocation points and external
+    // births deferred their limit ask to. Asked first, in any phase of the
+    // open full (one not yet holding the young space out blocks the minor
+    // below, not the drain): past the limit, the full is drained here.
+    if !in_alloc && !unsafe_zone && !root_lock && gc_budgeted_full_cycle_active() {
+        let _declared = DeclaredSafepointGuard::enter();
+        super::budgeted::ask_open_full_limit(super::budgeted::LimitAsk::Safepoint);
+    }
+    // R-PACE-OLD (TRIGFULL1): an open full that holds the young space outside
+    // itself does not block: the minor runs beside it (`minor_in_cycle`) and
+    // pays it one slice (`budgeted::pace_open_full_after_minor`). Any other
+    // open cycle still does.
+    let open_full = gc_budgeted_full_holds_young_out();
+    #[cfg(test)]
+    let open_full = open_full && !budgeted_test::SAFEPOINT_BLOCK_SABOTAGED.with(Cell::get);
+    let budgeted = gc_budgeted_cycle_active() && !open_full;
     if in_alloc || unsafe_zone || root_lock || budgeted {
         // Blocked right now — leave GC_SAFEPOINT_PENDING set so the next poll
         // retries; do not clear it here.
@@ -263,6 +314,9 @@ fn gc_safepoint_moving_minor_for(due: impl FnOnce() -> Option<BudgetedGcTrigger>
         && !crate::arena::young_large_containers_exist()
     {
         super::leaf_service::collect();
+        if open_full {
+            pace_open_full_after_minor();
+        }
         return true;
     }
     let kind = match due {
@@ -280,9 +334,30 @@ fn gc_safepoint_moving_minor_for(due: impl FnOnce() -> Option<BudgetedGcTrigger>
         // mark-sweep with `SkipDisabled` roots. The alloc-point arm keeps only
         // the bounded slack valve.
         Some(BudgetedGcTrigger::OldReclaim) => {
-            if GC_OLD_RECLAIM_IN_PROGRESS.with(Cell::get)
+            // An open full is the old reclaim (R-PACE-OLD).
+            if open_full
+                || GC_OLD_RECLAIM_IN_PROGRESS.with(Cell::get)
                 || super::schedule::budgeted_old_reclaim_forced()
             {
+                return true;
+            }
+            // R-ARM-OWNS (TRIGFULL1 v2, rows 1-3): open the budgeted full here
+            // for an arm that owes it ahead of its threshold (its opening minor
+            // runs at this precise point); else the synchronous full below. At
+            // the pump's outermost boundary the burst arms are asked too.
+            let mut owed = super::budgeted::FullOwed::now(
+                super::super::allocation_pacing::BurstBoundaryGuard::active(),
+            );
+            // An old reclaim an allocation point (or memory pressure) deferred
+            // here is owed NOW: it was due where it was deferred, so its arm
+            // is at its threshold (H = 0) and the synchronous full below runs
+            // (R-AT-THRESHOLD-IS-SYNC).
+            if GC_OLD_RECLAIM_PENDING.with(TriggerInput::get) {
+                owed.headroom = 0;
+            }
+            if super::budgeted::gc_safepoint_try_open_old_reclaim(owed) {
+                super::diagnostic_hooks::site_trigger_decision("safepoint", "OldReclaimOpen");
+                super::record_safepoint_drain(super::SafepointDrainKind::OldReclaim);
                 return true;
             }
             let _reentry = OldReclaimReentryGuard::enter();
@@ -322,20 +397,20 @@ fn gc_safepoint_moving_minor_for(due: impl FnOnce() -> Option<BudgetedGcTrigger>
             _ => "ArenaBytes",
         },
     );
-    // #10182: when this minor's promotion can bring the promoted cohort to its
-    // bound, its promotion walk records the census facts of the blocks it
-    // promotes for the cohort full that would follow at this safepoint.
+    // #10241: when this minor's promotion can bring the promoted cohort to its
+    // bound, its promotion walk records the blocks it promotes for the cohort
+    // full that would follow at this safepoint (its survival probe).
     let record_census = matches!(kind, GcTriggerKind::ArenaBytes)
         && super::promoted_cohort::promotion_may_reach_bound(
             crate::arena::copying_from_space_in_use_bytes(),
         );
     if record_census {
-        super::mark::adopt_census::begin_recording();
+        super::mark::promotion_record::begin_recording();
     }
     // No `force_full_scan`: roots are precise at this safepoint.
     let outcome = super::gc_collect_minor_with_trigger(GcTriggerSnapshot::capture(kind));
     if record_census {
-        super::mark::adopt_census::finish_recording();
+        super::mark::promotion_record::finish_recording();
     }
     match kind {
         GcTriggerKind::MallocCount => {
@@ -350,8 +425,11 @@ fn gc_safepoint_moving_minor_for(due: impl FnOnce() -> Option<BudgetedGcTrigger>
     // the precise collection that replaced it actually ran (CLAUDE.md, four
     // ways a gate cannot fail — #4, the gate runs but its subject never did).
     super::record_safepoint_drain(super::SafepointDrainKind::NurseryMinor);
+    if open_full {
+        pace_open_full_after_minor();
+    }
     run_promoted_cohort_full_if_due();
-    super::mark::adopt_census::discard();
+    super::mark::promotion_record::discard();
     true
 }
 
@@ -363,7 +441,11 @@ fn gc_safepoint_moving_minor_for(due: impl FnOnce() -> Option<BudgetedGcTrigger>
 /// so an in-place promotion has left no young object for the remembered-set
 /// rebuild to find. Returns whether a full ran.
 pub(in crate::gc) fn run_promoted_cohort_full_if_due() -> bool {
-    if !super::promoted_cohort::full_due() || GC_OLD_RECLAIM_IN_PROGRESS.with(Cell::get) {
+    // An open budgeted full verifies the cohort when it completes.
+    if !super::promoted_cohort::full_due()
+        || GC_OLD_RECLAIM_IN_PROGRESS.with(Cell::get)
+        || gc_budgeted_cycle_active()
+    {
         return false;
     }
     let _reentry = OldReclaimReentryGuard::enter();
@@ -372,15 +454,28 @@ pub(in crate::gc) fn run_promoted_cohort_full_if_due() -> bool {
     let before = old_gen_reclaimable_pressure_bytes().saturating_add(external_side_live_bytes());
     super::diagnostic_hooks::site_trigger_decision("safepoint", "PromotedCohort");
     super::diagnostic_hooks::site_set_full_site("safepoint_promoted_cohort");
-    let adopted_before = super::mark::adopt_census::adopted_blocks();
     // #10241: the full's sweep measures how much of what the minor at this
     // safepoint promoted is still reachable (`promoted_cohort::PromotedSurvival`).
-    super::promoted_cohort::survival::arm_survival_probe(super::mark::adopt_census::ready_blocks());
-    super::mark::adopt_census::begin_adopting();
+    super::promoted_cohort::survival::arm_survival_probe(
+        super::mark::promotion_record::ready_blocks(),
+    );
+    // R-ARM-OWNS (TRIGFULL1 v2, row 5): the cohort's full is the budgeted
+    // full (arm cohort); its probe is read out when it completes.
+    if super::budgeted::gc_safepoint_try_open_cohort_full(cohort, bound, before) {
+        super::mark::promotion_record::discard();
+        return true;
+    }
     // No `force_full_scan`: roots are precise at this safepoint.
     gc_collect_full_mark_sweep_with_trigger(GcTriggerSnapshot::capture(GcTriggerKind::OldGenBytes))
         .emit_after_current();
-    super::mark::adopt_census::discard();
+    super::mark::promotion_record::discard();
+    finish_promoted_cohort_full(cohort, bound, before);
+    true
+}
+
+/// #10182/#10241: after the promoted-cohort full (synchronous, or the budgeted
+/// full at its completion): read its survival probe, price its yield.
+pub(in crate::gc) fn finish_promoted_cohort_full(cohort: usize, bound: usize, before: usize) {
     let survival = super::promoted_cohort::survival::take_survival_probe();
     #[cfg(test)]
     let feed = !super::promoted_cohort::survival::sabotage::unfed();
@@ -393,7 +488,6 @@ pub(in crate::gc) fn run_promoted_cohort_full_if_due() -> bool {
             s.permille()
         }
     });
-    let adopted = super::mark::adopt_census::adopted_blocks() - adopted_before;
     let after = old_gen_reclaimable_pressure_bytes().saturating_add(external_side_live_bytes());
     let reclaimed = before.saturating_sub(after);
     let productive = super::promoted_cohort::record_full_yield(cohort, reclaimed);
@@ -409,7 +503,7 @@ pub(in crate::gc) fn run_promoted_cohort_full_if_due() -> bool {
             });
         eprintln!(
             "[gc-promoted-cohort] full cohort={cohort} bound={bound} reclaimed={reclaimed} \
-             productive={productive} adopted_census_blocks={adopted} backoff_shift={} \
+             productive={productive} backoff_shift={} \
              promoted_blocks={blocks} promoted_by_minor={promoted_by_minor} \
              live_of_promoted={live_of_promoted} survival_permille={} minor_view={minor_view} \
              predictor={}",
@@ -419,7 +513,17 @@ pub(in crate::gc) fn run_promoted_cohort_full_if_due() -> bool {
                 .map_or_else(|| "none".to_string(), |p| p.to_string())
         );
     }
-    true
+}
+
+/// Arm the precise-safepoint poll for work owed there (a deferred collection,
+/// queued native releases), with the arena base the alloc-point slack valve
+/// measures from. A no-op when it is already armed.
+pub(crate) fn arm_precise_safepoint() {
+    if GC_SAFEPOINT_PENDING.with(Cell::get) {
+        return;
+    }
+    GC_SAFEPOINT_DEFER_ARENA_BASE.with(|base| base.set(crate::arena::arena_total_bytes()));
+    set_safepoint_pending(true);
 }
 
 /// The ONLY writer of `GC_SAFEPOINT_PENDING`.

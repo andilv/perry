@@ -140,7 +140,7 @@ fn install_generic_string_proto_methods(proto_obj: *mut ObjectHeader) {
                     crate::fn_info!(#[realm(String.prototype.split)] export crate::object::string_proto_thunks::string_proto_split_thunk, 2; with_declared(2), with_flags(crate::closure::FN_BUILTIN))
                 }
                 _ => {
-                    crate::fn_info!(#[realm(String.prototype.search)] export crate::object::string_proto_thunks::string_proto_search_thunk, 1; with_declared(1), with_flags(crate::closure::FN_BUILTIN))
+                    crate::fn_info!(#[realm(String.prototype.search, births = [RegExp])] export crate::object::string_proto_thunks::string_proto_search_thunk, 1; with_declared(1), with_flags(crate::closure::FN_BUILTIN))
                 }
             };
             super::global_this::install_proto_method(proto_obj, name, fp, spec_length);
@@ -343,8 +343,8 @@ fn string_receiver_and_converted_index(
     let scope = crate::gc::RuntimeHandleScope::new();
     let pos = scope.root_nanbox_f64(pos);
     let s = scope.root_string_ptr(string_this_or_throw(this, method));
-    let idx = crate::string::js_string_index_to_i32(pos.get_nanbox_f64());
-    (s.get_raw_mut_ptr(), idx)
+    let (idx, s) = s.across_mut(|| crate::string::js_string_index_to_i32(pos.get_nanbox_f64()));
+    (s, idx)
 }
 
 pub(super) extern "C" fn string_proto_char_at_thunk(
@@ -490,9 +490,13 @@ fn native_generic(this: crate::closure::JsThis, rest: f64, name: &'static str) -
     let refreshed = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&args);
     unsafe {
         super::native_call_method::string_native_method(
-            crate::value::js_nanbox_string(source.get_raw_const_ptr::<crate::StringHeader>() as i64),
-            name, &refreshed,
-        ).unwrap_or_else(|| super::throw_object_type_error(b"Missing native String method body"))
+            source.with_const_ptr(|s: *const crate::StringHeader| {
+                crate::value::js_nanbox_string(s as i64)
+            }),
+            name,
+            &refreshed,
+        )
+        .unwrap_or_else(|| super::throw_object_type_error(b"Missing native String method body"))
     }
 }
 
@@ -553,9 +557,17 @@ pub(crate) fn native_specs() -> Vec<(&'static str, &'static crate::closure::JsFu
     const FLAGS: u32 =
         crate::closure::FN_BUILTIN | crate::closure::FN_STRICT | crate::closure::FN_NON_CONSTRUCTOR;
     let mut specs = native_generic_specs();
-    macro_rules! add { ($name:literal,$body:ident,$arity:tt,$length:literal) => {
-        specs.push(($name, unsafe { &*crate::fn_info!($body, $arity; with_declared($arity), with_flags(FLAGS)) }, $length));
-    } }
+    macro_rules! add {
+        ($name:literal,$body:ident,$arity:tt,$length:literal) => {
+            specs.push((
+                $name,
+                unsafe {
+                    &*crate::fn_info!($body, $arity; with_declared($arity), with_flags(FLAGS))
+                },
+                $length,
+            ));
+        };
+    }
     add!("at", string_proto_at_thunk, 1, 1);
     add!("charAt", string_proto_char_at_thunk, 1, 1);
     add!("charCodeAt", string_proto_char_code_at_thunk, 1, 1);

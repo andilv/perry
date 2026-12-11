@@ -41,6 +41,19 @@ struct Debt {
     backoff: u32,
     seen_arena: usize,
     seen_large: usize,
+    /// Mature bytes and allocation at the last park (`owed_at_park`), or the
+    /// mature live bytes a full left: what the last activity period added is
+    /// measured from here.
+    park_mature: usize,
+    park_allocated: usize,
+}
+
+/// What the next activity period is expected to add, when the park asks
+/// whether that period would owe a full (`owed_at_park`). Zero everywhere else.
+#[derive(Clone, Copy, Default)]
+struct Lead {
+    mature: usize,
+    allocated: usize,
 }
 
 #[derive(Default)]
@@ -83,7 +96,18 @@ pub(crate) fn note_allocation(bytes: usize, large: bool) {
 }
 
 pub(super) fn due(old_pressure: usize, burst_boundary: bool) -> bool {
-    due_arm(|| old_pressure, burst_boundary).is_some()
+    due_arm(|| old_pressure, burst_boundary, Lead::default()).is_some()
+}
+
+/// R-ARM-OWNS (TRIGFULL1 v2): the byte-pacing arm that owes a full now, with
+/// its headroom `H = T - r` (0 when it is past its threshold), asked as at a
+/// boundary when `burst_boundary`.
+pub(in crate::gc) fn owing_arm(burst_boundary: bool) -> Option<(&'static str, usize)> {
+    let pressure = || {
+        super::policy::old_gen_reclaimable_pressure_bytes()
+            .saturating_add(super::policy::external_side_live_bytes())
+    };
+    due_arm(pressure, burst_boundary, Lead::default())
 }
 
 /// Which arm of the byte-pacing policy asks for a full, if any.
@@ -100,10 +124,23 @@ pub(super) fn due(old_pressure: usize, burst_boundary: bool) -> bool {
 /// Every arm needs its debt term over its band, so the mature heap (an
 /// occupancy read and a walk of the malloc kind telemetry) is read only once
 /// some arm's debt term is: the same comparisons, the cheap ones first.
-fn due_arm(old_pressure: impl FnOnce() -> usize, burst_boundary: bool) -> Option<&'static str> {
+///
+/// `lead` advances the mature and allocation terms by one activity period
+/// (`owed_at_park`); every other caller passes zero.
+///
+/// R-ARM-OWNS (TRIGFULL1 v2): with the arm, its headroom `H = T - r`: the
+/// mature growth left to the threshold `T` at which the arm's synchronous full
+/// runs, from the reading `r` without the lead (0 at or past `T`).
+fn due_arm(
+    old_pressure: impl FnOnce() -> usize,
+    burst_boundary: bool,
+    lead: Lead,
+) -> Option<(&'static str, usize)> {
     sample_arena();
     ACCOUNT.with(|account| {
-        let debt = account.0.get();
+        let mut debt = account.0.get();
+        debt.allocated = debt.allocated.saturating_add(lead.allocated);
+        debt.published = debt.published.saturating_add(lead.allocated);
         let large_band = LARGE_BAND_FLOOR.max(debt.live_after_full);
         let scale = 1usize << debt.backoff;
         let burst_scale = 1usize << debt.burst_backoff;
@@ -114,10 +151,13 @@ fn due_arm(old_pressure: impl FnOnce() -> usize, burst_boundary: bool) -> Option
         if !pacing_owed && !burst_owed {
             return None;
         }
-        let mature = old_pressure().saturating_add(super::malloc::malloc_resident_bytes());
+        let mature = old_pressure()
+            .saturating_add(super::malloc::malloc_resident_bytes())
+            .saturating_add(lead.mature);
         if mature < 8 * MIB {
             return None;
         }
+        let headroom = |threshold: usize| threshold.saturating_sub(mature.saturating_sub(lead.mature));
         // OWNER 2026-10-29 (lane GCT): the next full is due when the mature
         // heap has grown by the live bytes measured at the last full times the
         // growth factor, and while the young generation is measured retaining
@@ -133,38 +173,38 @@ fn due_arm(old_pressure: impl FnOnce() -> usize, burst_boundary: bool) -> Option
             let band = (128 * MIB).max(debt.live_after_full.saturating_mul(2));
             let pacing_large_band =
                 LARGE_BAND_FLOOR.max(debt.live_after_full.saturating_mul(growth));
+            let threshold = debt
+                .live_after_full
+                .saturating_add(pacing_large_band.saturating_mul(scale));
             if debt.published >= band.saturating_mul(scale)
                 // Total allocation includes nursery garbage. A full pays mature
                 // growth; a stable old heap must leave this debt to minors.
-                && mature
-                    >= debt
-                        .live_after_full
-                        .saturating_add(pacing_large_band.saturating_mul(scale))
+                && mature >= threshold
             {
-                return Some("pacing");
+                return Some(("pacing", headroom(threshold)));
             }
         }
         if !burst_boundary {
             return None;
         }
-        let burst_grown = mature
-            >= debt
-                .live_after_full
-                .saturating_sub(debt.burst_unpaid_at_full)
-                .saturating_add(large_band.saturating_mul(burst_scale));
-        if !burst_grown {
+        let burst_threshold = debt
+            .live_after_full
+            .saturating_sub(debt.burst_unpaid_at_full)
+            .saturating_add(large_band.saturating_mul(burst_scale));
+        if mature < burst_threshold {
             return None;
         }
         if debt.allocated >= large_band.saturating_mul(burst_scale)
             // Nursery churn alone is paid cheaply by minors. Shared
             // pressure selects heaps that also grew substantial backing.
             && debt.large >= 4 * MIB
-            && PROCESS_DEBT.load(Ordering::Relaxed) >= PROCESS_BYTES * burst_scale
+            && PROCESS_DEBT.load(Ordering::Relaxed).saturating_add(lead.allocated)
+                >= PROCESS_BYTES * burst_scale
         {
-            return Some("burst-allocated");
+            return Some(("burst-allocated", headroom(burst_threshold)));
         }
         if debt.burst >= large_band.saturating_mul(burst_scale) {
-            return Some("burst-large");
+            return Some(("burst-large", headroom(burst_threshold)));
         }
         None
     })
@@ -183,10 +223,25 @@ pub(super) fn begin_full() {
     });
 }
 
-pub(super) fn finish_full(live: usize, freed: usize) {
+/// `arena_large_live`: the arena bytes this full found live in large objects
+/// (the sweep's census), `None` when the cycle took no census.
+///
+/// A full pays every burst byte it did not find live, whatever started it: the
+/// burst left owed is at most the large arena and external bytes still live.
+/// Without the cap a full begun outside a pump boundary (a loop poll) kept
+/// births it had just proven dead, so every later burst boundary
+/// (`readFileSync`) owed another full that again paid nothing.
+/// `born_old`: old bytes born since the full's snapshot (R-BASELINE-MARKED);
+/// growth toward the next full, not its live set.
+pub(super) fn finish_full(
+    live: usize,
+    freed: usize,
+    arena_large_live: Option<usize>,
+    born_old: usize,
+) {
     sample_arena();
     let live = live.saturating_add(super::malloc::malloc_resident_bytes());
-    let mature_live = mature_resident_bytes();
+    let mature_live = mature_resident_bytes().saturating_sub(born_old);
     ACCOUNT.with(|account| {
         let previous = account.0.get();
         let mature_reclaimed = previous.mature_at_full_start.saturating_sub(mature_live);
@@ -207,22 +262,31 @@ pub(super) fn finish_full(live: usize, freed: usize) {
                 (shift + 1).min(3)
             } else { shift }
         };
+        let mut burst = previous.burst.saturating_sub(previous.burst_at_full_start);
+        if let Some(arena_large_live) = arena_large_live {
+            burst = burst.min(
+                arena_large_live.saturating_add(super::policy::external_side_live_bytes()),
+            );
+        }
         account.0.set(Debt {
             live_after_full: mature_live,
             backoff: next_backoff(previous.backoff),
-            burst: previous.burst.saturating_sub(previous.burst_at_full_start),
-            burst_unpaid_at_full: previous.burst.saturating_sub(previous.burst_at_full_start),
+            burst,
+            burst_unpaid_at_full: burst,
             burst_backoff: if boundary { next_backoff(previous.burst_backoff) }
                 else { previous.burst_backoff },
             seen_arena: previous.seen_arena,
             seen_large: previous.seen_large,
+            park_mature: mature_live,
             ..Debt::default()
         });
         super::trigger_watermark::retire_trigger_watermark();
     });
 }
 
-fn mature_resident_bytes() -> usize {
+/// R-ARM-OWNS (TRIGFULL1 v2): the one reading `R` an open old full is paced
+/// and limited by: old reclaimable, live external and malloc-resident bytes.
+pub(in crate::gc) fn mature_resident_bytes() -> usize {
     super::policy::old_gen_reclaimable_pressure_bytes()
         .saturating_add(super::policy::external_side_live_bytes())
         .saturating_add(super::malloc::malloc_resident_bytes())
@@ -236,7 +300,7 @@ pub(crate) fn burst_boundary() -> bool {
         super::policy::old_gen_reclaimable_pressure_bytes()
             .saturating_add(super::policy::external_side_live_bytes())
     };
-    let Some(arm) = due_arm(pressure, true) else {
+    let Some((arm, _)) = due_arm(pressure, true, Lead::default()) else {
         return false;
     };
     // An unfinished non-moving minor blocks every precise safepoint. A
@@ -246,9 +310,16 @@ pub(crate) fn burst_boundary() -> bool {
     let mut arm = arm;
     if super::policy::gc_budgeted_cycle_active() && !super::schedule::budgeted_old_reclaim_forced()
     {
-        super::policy::gc_drain_active_budgeted_cycle();
-        match due_arm(pressure, true) {
-            Some(again) => arm = again,
+        // An open FULL is the reclaim this boundary would ask for: capped
+        // assists and the park's slices are paying it, and the arm is asked
+        // again at the first boundary after it finishes (IDLEFULL1). Draining
+        // it here was a synchronous full inside the burst.
+        if super::policy::gc_budgeted_full_cycle_active() {
+            return false;
+        }
+        super::policy::gc_drain_active_budgeted_cycle("old_reclaim");
+        match due_arm(pressure, true, Lead::default()) {
+            Some((again, _)) => arm = again,
             None => return false,
         }
     }
@@ -266,6 +337,43 @@ pub(crate) fn burst_boundary() -> bool {
         super::policy::set_safepoint_pending(true);
     }
     true
+}
+
+/// The park's question (IDLEFULL1, rule R-PARK-OWED): does a byte-pacing arm
+/// owe a full now, or would the next activity period trip it if it adds what
+/// the last one did? The last period is measured from the previous park, or
+/// from the last full when one ran since. The park is the outermost boundary,
+/// so the arms are asked as at a boundary. Records this park as the start of
+/// the next period.
+pub(super) fn owed_at_park() -> Option<(&'static str, usize)> {
+    let pressure = super::policy::old_gen_reclaimable_pressure_bytes()
+        .saturating_add(super::policy::external_side_live_bytes());
+    let mature = pressure.saturating_add(super::malloc::malloc_resident_bytes());
+    sample_arena();
+    let lead = ACCOUNT.with(|account| {
+        let mut debt = account.0.get();
+        let lead = Lead {
+            mature: mature.saturating_sub(debt.park_mature),
+            allocated: debt.allocated.saturating_sub(debt.park_allocated),
+        };
+        debt.park_mature = mature;
+        debt.park_allocated = debt.allocated;
+        account.0.set(debt);
+        lead
+    });
+    #[cfg(test)]
+    let lead = if PARK_LEAD_SABOTAGED.with(Cell::get) {
+        Lead::default()
+    } else {
+        lead
+    };
+    due_arm(|| pressure, true, lead)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Sabotage for the R-PARK-OWED fixture: the park asks only "owed now".
+    pub(super) static PARK_LEAD_SABOTAGED: Cell<bool> = const { Cell::new(false) };
 }
 
 thread_local! {
@@ -340,6 +448,32 @@ pub(super) fn test_debt() -> (usize, usize) {
     ACCOUNT.with(|account| (account.0.get().allocated, account.0.get().large))
 }
 
+/// `(allocated, large, burst, live_after_full, process debt)`, for fixture messages.
+#[cfg(test)]
+pub(super) fn test_debt_view() -> (usize, usize, usize, usize, usize) {
+    sample_arena();
+    ACCOUNT.with(|account| {
+        let d = account.0.get();
+        (
+            d.allocated,
+            d.large,
+            d.burst,
+            d.live_after_full,
+            PROCESS_DEBT.load(Ordering::Relaxed),
+        )
+    })
+}
+
+/// `(burst, burst_unpaid_at_full)`.
+#[cfg(test)]
+pub(super) fn test_burst_debt() -> (usize, usize) {
+    sample_arena();
+    ACCOUNT.with(|account| {
+        let debt = account.0.get();
+        (debt.burst, debt.burst_unpaid_at_full)
+    })
+}
+
 pub(super) fn checkpoint() {
     sample_arena();
 }
@@ -374,6 +508,10 @@ impl BurstBoundaryGuard {
     pub(crate) fn enter() -> Self {
         checkpoint();
         Self(BURST_BOUNDARY.with(|boundary| boundary.replace(true)))
+    }
+    /// Whether this thread is inside the outermost pump checkpoint.
+    pub(crate) fn active() -> bool {
+        BURST_BOUNDARY.with(Cell::get)
     }
 }
 
@@ -459,16 +597,6 @@ mod tests {
         })
         .join()
         .unwrap();
-    }
-}
-
-/// Dedicated leaf allocation already has the ordinary collecting-allocation
-/// effect. Finish an older non-moving cycle before publishing its new owner;
-/// a suppressed/unsafe construction leaves the guarded stepper deferred.
-pub(crate) fn finish_cycle_before_large_birth() {
-    if super::policy::gc_budgeted_cycle_active() && !super::schedule::budgeted_old_reclaim_forced()
-    {
-        super::policy::gc_drain_active_budgeted_cycle();
     }
 }
 

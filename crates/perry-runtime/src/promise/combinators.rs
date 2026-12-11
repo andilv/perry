@@ -43,17 +43,11 @@ pub(crate) fn promise_all_take_all_handlers(promise: *mut Promise) -> Vec<Promis
         }
         let len = (*list).length;
         (0..len / 4)
-            .map(|i| {
-                let ptr = |offset| {
-                    (crate::array::js_array_get(list, i * 4 + offset).bits()
-                        & crate::value::POINTER_MASK) as usize
-                };
-                PromiseAllState {
-                    result_promise: ptr(0) as *mut Promise,
-                    results_arr: ptr(1) as *mut crate::array::ArrayHeader,
-                    state_arr: ptr(2) as *mut crate::array::ArrayHeader,
-                    index: crate::array::js_array_get_f64(list, i * 4 + 3) as u32,
-                }
+            .map(|i| PromiseAllState {
+                result_promise: owned_state::pointer_at(list, i * 4),
+                results_arr: owned_state::pointer_at(list, i * 4 + 1),
+                state_arr: owned_state::pointer_at(list, i * 4 + 2),
+                index: crate::array::js_array_get_f64(list, i * 4 + 3) as u32,
             })
             .collect()
     }
@@ -376,29 +370,30 @@ pub(crate) fn combinator_iterable_to_array(
 ) -> Result<*mut crate::array::ArrayHeader, f64> {
     use crate::value::JSValue;
 
-    // Arrays and strings are always iterable. #5849: `GetIterator` still
-    // performs `Get(obj, @@iterator)` first — a poisoned/throwing own
-    // `[Symbol.iterator]` accessor (`Object.defineProperty(arr,
-    // Symbol.iterator, {get(){throw ...}})`) must reject the combinator
-    // promise with that thrown value, not be silently skipped by this
-    // fast path. `own_symbol_property` performs that `Get` (invoking an
-    // own accessor getter, which throws via the normal longjmp path
-    // straight through to `combinator_iterable_to_array_caught`'s
-    // setjmp) purely for its side effect; arrays with no own override
-    // (the overwhelming common case) pay one extra side-table probe and
-    // keep the existing raw clone.
+    // Arrays and strings are always iterable. `GetIterator` performs
+    // `Get(obj, @@iterator)` first (#5849), so an array with an own
+    // `[Symbol.iterator]`, a throwing accessor included, is stepped through
+    // `spread_values`; a throw longjmps to
+    // `combinator_iterable_to_array_caught`'s setjmp. An array with no own
+    // override pays one side-table probe and takes the raw clone.
     if crate::array::js_array_is_array(value).to_bits() == crate::value::TAG_TRUE {
-        // #7497: `well_known_symbol` and `own_symbol_property` both allocate
-        // (and the latter can run a user getter), so the array being cloned is
-        // re-read from a root rather than carried across them in a register.
+        // `well_known_symbol` and `spread_values` allocate (and the latter can
+        // run user code), so the array is re-read from a root rather than
+        // carried across them in a register (#7497).
         let scope = crate::gc::RuntimeHandleScope::new();
         let value_h = scope.root_nanbox_f64(value);
         let iter_sym = crate::symbol::well_known_symbol("iterator");
         if !iter_sym.is_null() {
             let sym_f64 =
                 f64::from_bits(crate::value::JSValue::pointer(iter_sym as *const u8).bits());
-            let _ =
-                unsafe { crate::symbol::own_symbol_property(value_h.get_nanbox_f64(), sym_f64) };
+            // An own `[Symbol.iterator]` replaces the indexed walk: step it
+            // through the iterator protocol, which performs the one `Get`
+            // (and throws for a non-callable or throwing override). The
+            // existence probe runs no getter.
+            if unsafe { crate::symbol::has_own_symbol_property(value_h.get_nanbox_f64(), sym_f64) }
+            {
+                return Ok(crate::array::spread_values(value_h.get_nanbox_f64()));
+            }
         }
         return Ok(crate::array::js_array_clone(
             crate::value::js_nanbox_get_pointer(value_h.get_nanbox_f64())
@@ -660,7 +655,12 @@ pub extern "C" fn js_promise_new_with_executor(
     let executor = executor_h
         .as_ref()
         .map_or_else(|| f64::from_bits(executor as u64), |h| h.get_nanbox_f64());
-    execute_promise_executor(promise_h.get_nanbox_f64(), executor, executor_is_closure, false)
+    execute_promise_executor(
+        promise_h.get_nanbox_f64(),
+        executor,
+        executor_is_closure,
+        false,
+    )
 }
 
 /// The Promise constructor's steps 8-11 on a promise that already exists:
@@ -1817,3 +1817,7 @@ pub(crate) fn native_promise_internal_shape(code: *const u8, captures: u32) -> b
         || (code == promise_any_fulfill_handler as *const u8 && matches!(captures, 2))
         || (code == promise_any_reject_handler as *const u8 && matches!(captures, 4))
 }
+
+#[cfg(test)]
+#[path = "aggregate_order_tests.rs"]
+mod aggregate_order_tests;

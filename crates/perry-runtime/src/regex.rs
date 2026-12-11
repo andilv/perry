@@ -32,16 +32,16 @@ pub(crate) mod perex_split;
 pub use hooked::js_string_split_js;
 #[cfg(feature = "regex-engine")]
 pub(crate) mod match_all;
+#[cfg(all(feature = "native-host-objects", feature = "regex-engine"))]
+pub(crate) mod native_intrinsics;
+#[cfg(all(feature = "native-host-objects", feature = "regex-engine"))]
+mod native_legacy;
 #[cfg(feature = "regex-engine")]
 pub(crate) mod perex_api;
 #[cfg(feature = "regex-engine")]
 pub(crate) mod perex_cache;
 #[cfg(feature = "regex-engine")]
 mod perex_construct;
-#[cfg(all(feature = "native-host-objects", feature = "regex-engine"))]
-pub(crate) mod native_intrinsics;
-#[cfg(all(feature = "native-host-objects", feature = "regex-engine"))]
-mod native_legacy;
 #[cfg(all(test, feature = "regex-engine"))]
 pub(crate) use perex_construct::test_install_program;
 #[cfg(feature = "regex-engine")]
@@ -167,24 +167,31 @@ pub use replace_fn::{
 };
 #[cfg(feature = "regex-engine")]
 pub use string_compat::*;
-// Engine-disabled builds still carry the String.prototype builtin entries
-// (`object::builtin_proto_entries`) that name these boxed bodies. A program
-// that uses regex forces the engine on, so they are unreachable there; they
-// answer as the engine-off `native_call_method` arms do: no match.
+// The compiler links the engine for every program it can prove reaches a
+// pattern; a route it misses (an engine-off build, or an engine whose
+// installer was not selected) aborts here instead of answering "no match"
+// (#16108). Engine-off builds still name the boxed bodies below from
+// `object::builtin_proto_entries`.
+#[cold]
+pub(crate) fn engine_absent(method: &str) -> ! {
+    panic!(
+        "String.prototype.{method} needs the regex engine, which this program was compiled without"
+    )
+}
 #[cfg(not(feature = "regex-engine"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn js_string_match_js(_receiver: f64, _pattern: f64) -> f64 {
-    f64::from_bits(crate::value::JSValue::null().bits())
+    engine_absent("match")
 }
 #[cfg(not(feature = "regex-engine"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn js_string_match_all_js(_receiver: f64, _pattern: f64) -> f64 {
-    f64::from_bits(crate::value::JSValue::null().bits())
+    engine_absent("matchAll")
 }
 #[cfg(not(feature = "regex-engine"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn js_string_search_js(_receiver: f64, _pattern: f64) -> f64 {
-    -1.0
+    engine_absent("search")
 }
 // The result-use transform also admits ordinary objects named `exec`.
 // With the engine absent no branded receiver can exist: preserve their exact
@@ -675,7 +682,6 @@ pub(crate) fn original_flags(re: *const RegExpHeader) -> *mut StringHeader {
         if !is_valid_ptr(flags) {
             return js_string_from_str("");
         }
-        crate::string::js_string_addref(flags as *mut StringHeader);
         flags as *mut StringHeader
     }
 }

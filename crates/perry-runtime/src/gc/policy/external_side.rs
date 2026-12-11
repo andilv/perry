@@ -43,6 +43,11 @@ crate::perry_thread_local! {
         const { TriggerInput::new(0) };
 }
 
+#[cfg(test)]
+pub(in crate::gc) fn test_set_external_side_live_bytes(bytes: usize) -> usize {
+    GC_EXTERNAL_SIDE_LIVE_BYTES.with(|c| c.replace(bytes))
+}
+
 /// Live bytes currently held by external Map/Set side buffers on this thread.
 #[inline]
 pub(in crate::gc) fn external_side_live_bytes() -> usize {
@@ -128,6 +133,17 @@ pub(crate) fn gc_note_external_side_alloc(bytes: usize) {
         }
         defer_nursery_cap_to_precise_safepoint();
     }
+}
+
+/// R-LIMIT-ASKED (TRIGFULL1 v2 step 1b): an open old full with `headroom`
+/// bytes left to its limit asks it at the external birth that uses them up:
+/// the birth step counter above fires there (at most one step away), which
+/// arms the precise safepoint, where the limit is asked. Only the limit ask
+/// writes it; a birth pays nothing new.
+pub(in crate::gc) fn ask_limit_at_external_birth(headroom: usize) {
+    GC_EXTERNAL_SIDE_ALLOC_PENDING.with(|c| {
+        c.set(c.get().max(GC_EXTERNAL_SIDE_ALLOC_STEP.saturating_sub(headroom)));
+    });
 }
 
 /// Record released external side bytes, from either a collector or a mutator operation.

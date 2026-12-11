@@ -123,7 +123,8 @@ pub(crate) fn for_head_binding_stmts(
     elem_ty: Type,
 ) -> Result<Vec<Stmt>> {
     match binding {
-        ForHeadBinding::DeclIdent { name, id } => Ok(vec![Stmt::Let { lexical: false,
+        ForHeadBinding::DeclIdent { name, id } => Ok(vec![Stmt::Let {
+            lexical: false,
             byte_offset: 0, /*HPOS*/
             id: *id,
             name: name.clone(),
@@ -202,7 +203,8 @@ pub(crate) fn for_head_binding_stmts(
             let tmp_id = ctx.fresh_local();
             let tmp_name = format!("__forhead_{}", tmp_id);
             ctx.locals.push((tmp_name.clone(), tmp_id, Type::Any));
-            let mut out = vec![Stmt::Let { lexical: false,
+            let mut out = vec![Stmt::Let {
+                lexical: false,
                 byte_offset: 0, /*HPOS*/
                 id: tmp_id,
                 name: tmp_name,
@@ -218,6 +220,32 @@ pub(crate) fn for_head_binding_stmts(
             Ok(out)
         }
     }
+}
+
+/// Phase B for a `for await` head. A declaration pattern goes straight to
+/// the for-of pattern binder, as synchronous `for (const [a] of …)` does: an
+/// array pattern takes only the steps it needs from the value's iterator and
+/// then closes it. The `ForOfToArray` wrap `for_head_binding_stmts` applies
+/// for for-in keys would drain that iterator before binding.
+pub(crate) fn for_await_head_binding_stmts(
+    ctx: &mut LoweringContext,
+    binding: &ForHeadBinding,
+    source: Expr,
+) -> Result<Vec<Stmt>> {
+    if let ForHeadBinding::DeclPattern { pat, var_ids } = binding {
+        let mut out = Vec::new();
+        let mut var_idx = 0usize;
+        crate::lower::emit_for_of_pattern_binding(
+            ctx,
+            pat,
+            source,
+            var_ids,
+            &mut var_idx,
+            &mut out,
+        )?;
+        return Ok(out);
+    }
+    for_head_binding_stmts(ctx, binding, source, Type::Any)
 }
 
 /// Wrap a desugared for-in loop body so a key that is deleted from the
@@ -600,6 +628,7 @@ pub(crate) fn map_set_delete_safe_for_of(
             args,
             type_args: Vec::new(),
             byte_offset,
+            callee_text: None,
         }
     };
     // nx = cursor_next(coll, idx, ep); ep = epoch(coll); idx = nx; nx >= 0
@@ -627,7 +656,8 @@ pub(crate) fn map_set_delete_safe_for_of(
             right: Box::new(Expr::Number(0.0)),
         },
     ]);
-    let mk_let = |id: LocalId, tag: &str, init: Expr| Stmt::Let { lexical: false,
+    let mk_let = |id: LocalId, tag: &str, init: Expr| Stmt::Let {
+        lexical: false,
         byte_offset,
         id,
         name: format!("__miter_{}_{}", tag, id),

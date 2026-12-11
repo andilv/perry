@@ -107,6 +107,7 @@ fn ir_opts() -> CompileOptions {
         imported_func_has_rest: std::collections::HashSet::new(),
         imported_func_synthetic_arguments: std::collections::HashSet::new(),
         imported_func_rest_and_arguments: std::collections::HashSet::new(),
+        imported_func_receivers: std::collections::HashMap::new(),
         imported_func_return_types: std::collections::HashMap::new(),
         imported_vars: std::collections::HashSet::new(),
         output_type: "executable".to_string(),
@@ -135,6 +136,7 @@ fn ir_opts() -> CompileOptions {
         module_deferred_init_deps: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
+        program_may_register_loader_hooks: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -239,7 +241,8 @@ fn closure_display_module() -> Module {
     let mut m = empty_module("emission_order_names.ts");
     for k in 0..N {
         let func_id = 100 + k;
-        m.init.push(Stmt::Let { lexical: false,
+        m.init.push(Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id: 900 + k,
             name: format!("_f{:02}", k),
@@ -431,6 +434,7 @@ fn dispatch_tower_module() -> Module {
             args: Vec::new(),
             type_args: Vec::new(),
             byte_offset: 0,
+            callee_text: None,
         })],
         is_async: false,
         is_generator: false,

@@ -275,6 +275,22 @@ impl LlModule {
     /// is linked into: the table is referenced `hidden`. Marks every function
     /// the module defines; the mark is a function attribute, so each emitted
     /// unit states it in its own IR.
+    /// The runtime's GC marking byte (`@PERRY_GC_SATB_MARKING`) binds inside
+    /// this image: the declaration becomes `external hidden global`, so the
+    /// SATB gate of an unproven store is one RIP-relative compare with memory
+    /// and its branch, the owner-approved two instructions, instead of a GOT
+    /// load (which the linker relaxes to a `mov` of the address), the compare
+    /// and the branch. Only for an image the runtime archive is linked into:
+    /// the fact [`Self::use_local_exec_tls`] rests on.
+    pub(crate) fn bind_gc_marking_flag_here(&mut self) {
+        const DECL: &str = "@PERRY_GC_SATB_MARKING = external global i8";
+        for line in &mut self.globals {
+            if line == DECL {
+                *line = "@PERRY_GC_SATB_MARKING = external hidden global i8".to_string();
+            }
+        }
+    }
+
     pub(crate) fn read_nanbox_operands_from_runtime(&mut self) {
         for f in &mut self.functions {
             f.nanbox_operands = true;
@@ -643,6 +659,27 @@ impl LlModule {
             .collect();
         for function in &mut self.functions {
             function.js_text = named.contains(function.name.as_str());
+        }
+        // A value wrapper whose only call is its function's counting body
+        // (R-ARGC) adds no frame: the body, which keeps its own frame when it
+        // can record one, is the function's frame. Left in the JS text, a
+        // wrapper that cannot absorb the body would list the function twice.
+        let counted_forwarders: Vec<String> = self
+            .functions
+            .iter()
+            .filter(|f| f.js_text)
+            .filter(|f| {
+                f.name.strip_prefix("__perry_wrap_").is_some_and(|public| {
+                    let counted = crate::codegen::arguments::arguments_length_method_name(public);
+                    self.has_function(&counted) && calls_only(f, &counted)
+                })
+            })
+            .map(|f| f.name.clone())
+            .collect();
+        for function in &mut self.functions {
+            if counted_forwarders.contains(&function.name) {
+                function.js_text = false;
+            }
         }
         if !publishes_callables {
             // Stack-only records are read through static image bounds on demand;
@@ -2043,6 +2080,21 @@ mod tests;
 
 /// Whether `f` is a JS body (`double body(i64 %this_closure, i64 %js_this, ...)`,
 /// `perry_abi::JS_BODY_*`).
+/// Every direct call in `f` names `callee`, and there is at least one.
+fn calls_only(f: &LlFunction, callee: &str) -> bool {
+    let mut seen = false;
+    for inst in f.blocks().iter().flat_map(|b| b.insts()) {
+        match inst {
+            crate::inst::LlInst::Call { callee: c, .. } if c == callee => seen = true,
+            crate::inst::LlInst::Call { .. } | crate::inst::LlInst::CallIndirect { .. } => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
 fn is_js_body(f: &LlFunction) -> bool {
     f.params.len() >= 2
         && f.params[0].1 == crate::expr::body_call::JS_BODY_CALLEE

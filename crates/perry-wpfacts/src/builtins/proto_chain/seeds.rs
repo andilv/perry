@@ -38,6 +38,66 @@ pub(in crate::builtins) fn seed_family(m: &Model, t: Tok) -> Option<Family> {
     }
 }
 
+/// Rule OPROTO-V: dst ⊇ the [[Prototype]] value of `t` where its chain seed
+/// holds `ObjectProto` in place of another intrinsic prototype
+/// (`Model::proto_node` found no exact birth seed, `intrinsic_proto_seeds`,
+/// and `chain_ns` names none): that prototype's own token
+/// (`loads::family_proto_value`: a native prototype under its kind's name
+/// where the model does not describe it), and for an intrinsic prototype
+/// whose [[Prototype]] the realm does not declare (`declared_proto`), the
+/// opaque `%UnknownPrototype%`; for a namespace whose [[Prototype]] is
+/// undescribed, a native prototype under its name. The `ObjectProto` the seed also gives stays
+/// %Object.prototype% only, so a value holding it is never another
+/// intrinsic prototype (`given_chain`).
+pub(crate) fn stand_in_proto_value(m: &mut Model, t: Tok, dst: NodeId) {
+    if m.birth_protos.contains_key(&t) {
+        return;
+    }
+    match m.toks[t as usize] {
+        TokKind::NativeProto(..) => {
+            if declared_proto(m, t).is_err() {
+                let p = native_proto(m, "%UnknownPrototype%");
+                m.add_tok(dst, p);
+            }
+        }
+        // A namespace whose [[Prototype]] the model does not describe
+        // (`members::NsProto::Unknown`): a native prototype of its own.
+        // STDOUT-CHAIN: `process.stdout` / `process.stderr` is the realm
+        // birth on the declared `process.stdio.<prototype>` or the TTY
+        // layout, whose [[Prototype]] is the declared
+        // `node:tty.WriteStream.prototype` (`members::stdio_layouts`).
+        TokKind::Builtin(BuiltinNs::Stdout | BuiltinNs::Stderr) if members::stdout_chain() => {
+            for name in [members::STDIO_PROTO, members::TTY_WRITE_PROTO] {
+                let p = native_proto(m, name);
+                m.add_tok(dst, p);
+            }
+        }
+        TokKind::Builtin(ns)
+            if matches!(
+                members::ns_statics(ns).prototype,
+                members::NsProto::Unknown(_)
+            ) =>
+        {
+            let p = native_proto(m, &format!("{ns:?}"));
+            m.add_tok(dst, p);
+        }
+        TokKind::Obj(_, _) | TokKind::Builtin(_) => {
+            let what = match &m.toks[t as usize] {
+                TokKind::Obj(tm, _) => match &m.tmpls[*tm as usize].kind {
+                    TmplKind::BObj { what, .. } => Some(*what),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match seed_family(m, t) {
+                None | Some(Family::Object) => {}
+                Some(fam) => loads::family_proto_value(m, fam, what, dst),
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Rule OPROTO: the realm-table name of the intrinsic prototype a builtin
 /// made object `t` is born with where its chain seed (`Model::proto_node`)
 /// holds `ObjectProto` in that prototype's place: an array, Map, Set or
@@ -134,11 +194,18 @@ pub(crate) fn declared_proto(m: &mut Model, p: Tok) -> Result<Option<Tok>, ()> {
     let TokKind::NativeProto(n, _) = &m.toks[p as usize] else {
         return Err(());
     };
+    let is_proto = |e: &&perry_hir::realm_manifest::RealmEntry| {
+        e.kind == perry_hir::realm_manifest::RealmKind::Prototype
+    };
+    // An exact prototype name (`node:tty.WriteStream.prototype`,
+    // `process.stdio.<prototype>`) first, then a constructor's `.prototype`.
     let e = match n.starts_with('%') {
         true => members::realm_entry(n),
-        false => members::realm_entry(&format!("{n}.prototype")),
+        false => members::realm_entry(n)
+            .filter(is_proto)
+            .or_else(|| members::realm_entry(&format!("{n}.prototype"))),
     };
-    match e.filter(|e| e.kind == perry_hir::realm_manifest::RealmKind::Prototype) {
+    match e.filter(is_proto) {
         Some(e) => Ok(e.proto.map(|q| loads::realm_proto_tok(m, q))),
         None => Err(()),
     }

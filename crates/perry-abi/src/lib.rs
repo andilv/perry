@@ -20,6 +20,7 @@ mod builtin_proto;
 pub use builtin_proto::{BuiltinProto, FunctionProtoKind};
 pub mod intrinsic_serials;
 pub mod lock;
+pub mod node_release;
 pub mod object_meta_flags;
 mod shape_kind;
 pub use shape_kind::ShapeObjectKind;
@@ -1161,7 +1162,7 @@ pub const JS_CLOSURE_CALL_ENTRIES: [&str; JS_CLOSURE_CALL_MAX_ARGS + 1] = [
 /// function. Each takes the receiver after the function, can run arbitrary JS
 /// and therefore collect: `scripts/gc_root_dominance_check.py` reads its
 /// poll-capable set from THIS list.
-pub const JS_CALL_ENTRIES: [&str; JS_CLOSURE_CALL_MAX_ARGS + 1 + 4] = [
+pub const JS_CALL_ENTRIES: [&str; 2 * (JS_CLOSURE_CALL_MAX_ARGS + 1) + 6] = [
     "js_closure_call0",
     "js_closure_call1",
     "js_closure_call2",
@@ -1179,8 +1180,27 @@ pub const JS_CALL_ENTRIES: [&str; JS_CLOSURE_CALL_MAX_ARGS + 1 + 4] = [
     "js_closure_call14",
     "js_closure_call15",
     "js_closure_call16",
+    "js_closure_call0_text",
+    "js_closure_call1_text",
+    "js_closure_call2_text",
+    "js_closure_call3_text",
+    "js_closure_call4_text",
+    "js_closure_call5_text",
+    "js_closure_call6_text",
+    "js_closure_call7_text",
+    "js_closure_call8_text",
+    "js_closure_call9_text",
+    "js_closure_call10_text",
+    "js_closure_call11_text",
+    "js_closure_call12_text",
+    "js_closure_call13_text",
+    "js_closure_call14_text",
+    "js_closure_call15_text",
+    "js_closure_call16_text",
     "js_closure_call_array",
+    "js_closure_call_array_text",
     "js_closure_call_apply_with_spread",
+    "js_closure_call_apply_with_spread_text",
     "js_native_call_value",
     // V8's callback trampoline contract (`func(env, args, len)`, no
     // receiver): a plain call.
@@ -1209,6 +1229,21 @@ pub const OBJECT_META_STATE_FLAGS: u64 = 0xFF;
 /// `object::overflow::Table::summary` (a `u32`): the OR of every entry's
 /// attribute summary ever recorded.
 pub const OVERFLOW_TABLE_SUMMARY_OFFSET: usize = 20;
+/// `object::overflow::Table::length` (a `u32`): the entries in use.
+pub const OVERFLOW_TABLE_LENGTH_OFFSET: usize = 0;
+/// `object::overflow::Table::capacity` (a `u32`): the length of each column.
+pub const OVERFLOW_TABLE_CAPACITY_OFFSET: usize = 4;
+/// The first column (the values) after the table header; the attributes
+/// column starts `capacity` words later, the keys column `3 * capacity` words
+/// later (`overflow::value_at`, `attrs_at`, `keys_ptr`).
+pub const OVERFLOW_TABLE_COLUMNS_OFFSET: usize = 24;
+/// The summary bit `key_attrs::SUMMARY_HOLES`: some entry may be a hole.
+pub const OVERFLOW_SUMMARY_HOLES: u32 = 0x20;
+/// The attribute-word bits of an entry that does not hold its own data value:
+/// `SLOT_REF` (the value is a fixed slot's) and `key_attrs::ENTRY_ACCESSOR_MASK`.
+/// An entry with all of them clear holds the value of a data property in its
+/// value column word (`overflow::found_data_word`).
+pub const OVERFLOW_ENTRY_NOT_OWN_DATA: u64 = 0x138;
 /// The summary bits (`key_attrs::SUMMARY_ACCESSOR | SUMMARY_NON_WRITABLE |
 /// SUMMARY_PRIVATE`) that must be clear for "every entry of this table is a
 /// plain writable data property": then an own key's present fixed slot may be
@@ -1317,6 +1352,9 @@ pub const NANBOX_OPERANDS: [u64; 26] = [
 ];
 
 pub mod wasi;
+
+#[cfg(test)]
+mod encoding_tests;
 
 #[cfg(test)]
 mod call_entry_layout_tests {

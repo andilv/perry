@@ -1,5 +1,10 @@
 use perry_hir::{ArrayElement, Expr, ObjectPart, Stmt};
 use std::collections::{HashMap, HashSet};
+mod array_kind;
+use array_kind::{
+    array_kind_from_declared_initializer, array_kind_from_declared_type, expr_is_i32_shaped,
+    expr_is_numeric_shaped, meet_array_kind,
+};
 
 /// Native specialization facts collected once per lowered HIR region.
 ///
@@ -2034,260 +2039,6 @@ impl ArrayFactCollector {
     }
 }
 
-fn array_kind_from_declared_type(ty: &perry_hir::types::Type) -> ArrayKindFact {
-    match ty {
-        perry_hir::types::Type::Array(elem)
-            if matches!(elem.as_ref(), perry_hir::types::Type::Int32) =>
-        {
-            ArrayKindFact::PackedI32
-        }
-        perry_hir::types::Type::Array(elem) if matches!(elem.as_ref(), perry_hir::types::Type::Named(name) if name == "PerryU32") => {
-            ArrayKindFact::PackedU32
-        }
-        perry_hir::types::Type::Array(elem)
-            if matches!(elem.as_ref(), perry_hir::types::Type::Number) =>
-        {
-            ArrayKindFact::PackedF64
-        }
-        perry_hir::types::Type::Array(_) => ArrayKindFact::PackedValue,
-        // #6011: `new Array<number>(n)` declares/infers as
-        // `Generic { base: "Array", type_args: [Number] }` rather than
-        // `Array(Number)` — classify the generic spelling identically.
-        perry_hir::types::Type::Generic { base, type_args }
-            if base == "Array" && type_args.len() == 1 =>
-        {
-            match &type_args[0] {
-                perry_hir::types::Type::Int32 => ArrayKindFact::PackedI32,
-                perry_hir::types::Type::Named(name) if name == "PerryU32" => {
-                    ArrayKindFact::PackedU32
-                }
-                perry_hir::types::Type::Number => ArrayKindFact::PackedF64,
-                _ => ArrayKindFact::PackedValue,
-            }
-        }
-        perry_hir::types::Type::Generic { base, .. } if base == "Array" => {
-            ArrayKindFact::PackedValue
-        }
-        _ => ArrayKindFact::Unknown,
-    }
-}
-
-fn array_kind_from_initializer(expr: &Expr) -> ArrayKindFact {
-    match expr {
-        // #6011: `new Array()` / `new Array(n)` allocations. Zero args is an
-        // empty array; one arg is (almost always) a length — all slots start
-        // as TAG_HOLE, which the hole-tolerant packed-f64 range guard accepts.
-        // A single NON-numeric arg (`new Array("x")`) actually stores the arg
-        // at element 0, making the array non-numeric — that is still fine to
-        // seed as PackedF64 because this fact is only a versioning hint: the
-        // runtime guard revalidates every slot at loop entry and falls back
-        // to the slow loop. Multiple args become elements, so they must all
-        // be literal numbers for the packed-f64 seed.
-        Expr::New {
-            class_name, args, ..
-        } if class_name == "Array" => {
-            if args.len() <= 1 || args.iter().all(expr_is_literal_number) {
-                ArrayKindFact::PackedF64
-            } else {
-                ArrayKindFact::PackedValue
-            }
-        }
-        Expr::Array(elements, _) if elements.iter().all(expr_is_literal_i32) => {
-            ArrayKindFact::PackedI32
-        }
-        Expr::Array(elements, _) if elements.iter().all(expr_is_literal_u32) => {
-            ArrayKindFact::PackedU32
-        }
-        Expr::Array(elements, _) if elements.iter().all(expr_is_literal_number) => {
-            ArrayKindFact::PackedF64
-        }
-        Expr::Array(_, _) => ArrayKindFact::PackedValue,
-        Expr::ArraySpread(elements) => {
-            let mut saw_hole = false;
-            let mut all_numeric = true;
-            for element in elements {
-                match element {
-                    perry_hir::ArrayElement::Expr(expr) => {
-                        all_numeric &= expr_is_literal_number(expr);
-                    }
-                    perry_hir::ArrayElement::Spread(_) => return ArrayKindFact::Unknown,
-                    perry_hir::ArrayElement::Hole => saw_hole = true,
-                }
-            }
-            if saw_hole {
-                ArrayKindFact::HoleyValue
-            } else if elements.iter().all(|element| {
-                matches!(
-                    element,
-                    perry_hir::ArrayElement::Expr(expr) if expr_is_literal_i32(expr)
-                )
-            }) {
-                ArrayKindFact::PackedI32
-            } else if elements.iter().all(|element| {
-                matches!(
-                    element,
-                    perry_hir::ArrayElement::Expr(expr) if expr_is_literal_u32(expr)
-                )
-            }) {
-                ArrayKindFact::PackedU32
-            } else if all_numeric {
-                ArrayKindFact::PackedF64
-            } else {
-                ArrayKindFact::PackedValue
-            }
-        }
-        _ => ArrayKindFact::Unknown,
-    }
-}
-
-fn array_kind_from_declared_initializer(declared: ArrayKindFact, init: &Expr) -> ArrayKindFact {
-    if declared == ArrayKindFact::PackedU32 {
-        return if initializer_is_literal_u32_array(init) {
-            ArrayKindFact::PackedU32
-        } else {
-            match array_kind_from_initializer(init) {
-                ArrayKindFact::Unknown => ArrayKindFact::Unknown,
-                ArrayKindFact::PackedValue => ArrayKindFact::PackedValue,
-                ArrayKindFact::HoleyValue => ArrayKindFact::HoleyValue,
-                ArrayKindFact::PackedI32 | ArrayKindFact::PackedU32 | ArrayKindFact::PackedF64 => {
-                    ArrayKindFact::PackedF64
-                }
-            }
-        };
-    }
-    meet_declared_array_kind(declared, array_kind_from_initializer(init))
-}
-
-fn initializer_is_literal_u32_array(expr: &Expr) -> bool {
-    match expr {
-        Expr::Array(elements, _) => elements.iter().all(expr_is_literal_u32),
-        Expr::ArraySpread(elements) => elements.iter().all(|element| {
-            matches!(
-                element,
-                perry_hir::ArrayElement::Expr(expr) if expr_is_literal_u32(expr)
-            )
-        }),
-        _ => false,
-    }
-}
-
-fn expr_is_literal_number(expr: &Expr) -> bool {
-    matches!(expr, Expr::Integer(_) | Expr::Number(_))
-}
-
-fn expr_is_literal_i32(expr: &Expr) -> bool {
-    match expr {
-        Expr::Integer(n) => i32::try_from(*n).is_ok(),
-        Expr::Number(n) if n.is_finite() && n.fract() == 0.0 => {
-            let value = *n as i64;
-            i32::try_from(value).is_ok() && *n == value as f64
-        }
-        _ => false,
-    }
-}
-
-fn expr_is_literal_u32(expr: &Expr) -> bool {
-    match expr {
-        Expr::Integer(n) => u32::try_from(*n).is_ok(),
-        Expr::Number(n) if n.is_finite() && n.fract() == 0.0 => {
-            let value = *n as i64;
-            u32::try_from(value).is_ok() && *n == value as f64
-        }
-        _ => false,
-    }
-}
-
-fn expr_is_i32_shaped(expr: &Expr) -> bool {
-    match expr {
-        Expr::Integer(n) => i32::try_from(*n).is_ok(),
-        Expr::Binary {
-            op, left, right, ..
-        } if matches!(
-            op,
-            perry_hir::BinaryOp::BitAnd
-                | perry_hir::BinaryOp::BitOr
-                | perry_hir::BinaryOp::BitXor
-                | perry_hir::BinaryOp::Shl
-                | perry_hir::BinaryOp::Shr
-                | perry_hir::BinaryOp::UShr
-        ) =>
-        {
-            expr_is_numeric_shaped(left) && expr_is_numeric_shaped(right)
-        }
-        Expr::MathImul(left, right) => {
-            expr_is_numeric_shaped(left) && expr_is_numeric_shaped(right)
-        }
-        _ => false,
-    }
-}
-
-fn expr_is_numeric_shaped(expr: &Expr) -> bool {
-    match expr {
-        Expr::Integer(_)
-        | Expr::Number(_)
-        | Expr::LocalGet(_)
-        | Expr::IndexGet { .. }
-        | Expr::RegionOut { .. } => true,
-        Expr::Binary { left, right, .. }
-        | Expr::Compare { left, right, .. }
-        | Expr::Logical { left, right, .. } => {
-            expr_is_numeric_shaped(left) && expr_is_numeric_shaped(right)
-        }
-        Expr::Unary { operand, .. } | Expr::NumberCoerce(operand) | Expr::Void(operand) => {
-            expr_is_numeric_shaped(operand)
-        }
-        Expr::Conditional {
-            condition,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            expr_is_numeric_shaped(condition)
-                && expr_is_numeric_shaped(then_expr)
-                && expr_is_numeric_shaped(else_expr)
-        }
-        Expr::MathImul(left, right) | Expr::MathPow(left, right) => {
-            expr_is_numeric_shaped(left) && expr_is_numeric_shaped(right)
-        }
-        Expr::MathMin(values) | Expr::MathMax(values) => values.iter().all(expr_is_numeric_shaped),
-        Expr::MathAbs(value)
-        | Expr::MathSqrt(value)
-        | Expr::MathFloor(value)
-        | Expr::MathCeil(value)
-        | Expr::MathRound(value)
-        | Expr::MathTrunc(value)
-        | Expr::MathSign(value)
-        | Expr::MathF16round(value) => expr_is_numeric_shaped(value),
-        _ => false,
-    }
-}
-
-fn meet_array_kind(left: ArrayKindFact, right: ArrayKindFact) -> ArrayKindFact {
-    use ArrayKindFact::*;
-    match (left, right) {
-        (Unknown, _) | (_, Unknown) => Unknown,
-        (HoleyValue, _) | (_, HoleyValue) => HoleyValue,
-        (PackedValue, _) | (_, PackedValue) => PackedValue,
-        (PackedI32, PackedI32) => PackedI32,
-        (PackedU32, PackedU32) => PackedU32,
-        (PackedI32, PackedF64) | (PackedF64, PackedI32) => PackedF64,
-        (PackedU32, PackedF64) | (PackedF64, PackedU32) => PackedF64,
-        (PackedI32, PackedU32) | (PackedU32, PackedI32) => PackedF64,
-        (PackedF64, PackedF64) => PackedF64,
-    }
-}
-
-fn meet_declared_array_kind(declared: ArrayKindFact, init: ArrayKindFact) -> ArrayKindFact {
-    use ArrayKindFact::*;
-    match (declared, init) {
-        (PackedU32, PackedU32) => PackedU32,
-        (PackedU32, PackedI32) => PackedF64,
-        (PackedU32, PackedF64) => PackedF64,
-        (PackedI32, PackedU32) => PackedF64,
-        _ => meet_array_kind(declared, init),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2295,7 +2046,8 @@ mod tests {
     use perry_hir::BinaryOp;
 
     fn const_let(id: u32, init: Expr) -> Stmt {
-        Stmt::Let { lexical: false,
+        Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id,
             name: format!("v{}", id),
@@ -2306,7 +2058,8 @@ mod tests {
     }
 
     fn const_number_let(id: u32, init: Expr) -> Stmt {
-        Stmt::Let { lexical: false,
+        Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id,
             name: format!("v{}", id),
@@ -2325,7 +2078,8 @@ mod tests {
     }
 
     fn mutable_number_let(id: u32, init: Expr) -> Stmt {
-        Stmt::Let { lexical: false,
+        Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id,
             name: format!("v{}", id),
@@ -2336,7 +2090,8 @@ mod tests {
     }
 
     fn number_array_let(id: u32, values: &[i64]) -> Stmt {
-        Stmt::Let { lexical: false,
+        Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id,
             name: format!("a{}", id),
@@ -2350,7 +2105,8 @@ mod tests {
     }
 
     fn int32_array_let(id: u32, values: &[i64]) -> Stmt {
-        Stmt::Let { lexical: false,
+        Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id,
             name: format!("a{}", id),
@@ -2364,7 +2120,8 @@ mod tests {
     }
 
     fn u32_array_let(id: u32, values: &[i64]) -> Stmt {
-        Stmt::Let { lexical: false,
+        Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id,
             name: format!("a{}", id),
@@ -2378,7 +2135,8 @@ mod tests {
     }
 
     fn alias_let(id: u32, source_id: u32) -> Stmt {
-        Stmt::Let { lexical: false,
+        Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id,
             name: format!("alias{}", id),
@@ -2395,6 +2153,7 @@ mod tests {
             args: Vec::new(),
             type_args: Vec::new(),
             byte_offset: 0,
+            callee_text: None,
         }
     }
 
@@ -2584,7 +2343,8 @@ mod tests {
         let owned = |rebind: bool| {
             let mut stmts = Vec::new();
             if rebind {
-                stmts.push(Stmt::Let { lexical: false,
+                stmts.push(Stmt::Let {
+                    lexical: false,
                     byte_offset: 0,
                     id: 1,
                     name: "n".into(),
@@ -2762,7 +2522,8 @@ mod tests {
             &[
                 int32_array_let(1, &[1, 2, 3]),
                 number_array_let(2, &[1, 2, 3]),
-                Stmt::Let { lexical: false,
+                Stmt::Let {
+                    lexical: false,
                     byte_offset: 0,
                     id: 3,
                     name: "fractional".to_string(),
@@ -2789,7 +2550,8 @@ mod tests {
             &[
                 u32_array_let(1, &[0, 4_000_000_000]),
                 int32_array_let(2, &[0, 1]),
-                Stmt::Let { lexical: false,
+                Stmt::Let {
+                    lexical: false,
                     byte_offset: 0,
                     id: 3,
                     name: "negative".to_string(),
@@ -2819,7 +2581,8 @@ mod tests {
                 Box::new(Expr::LocalGet(1)),
                 0,
             )),
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: 3,
                 name: "o".to_string(),
@@ -2963,7 +2726,8 @@ mod tests {
         let graph = collect_hir_facts(
             &[
                 number_array_let(1, &[1, 2, 3]),
-                Stmt::Let { lexical: false,
+                Stmt::Let {
+                    lexical: false,
                     byte_offset: 0,
                     id: 2,
                     name: "box".to_string(),
@@ -3162,6 +2926,7 @@ mod tests {
             args: vec![arg, Expr::Integer(0), Expr::Integer(100)],
             type_args: vec![],
             byte_offset: 0,
+            callee_text: None,
         };
         // let src = undefined; src = obj.value;       (disqualified seed)
         // const xx = clamp3(src, 0, 100);             (clamp-admitted)
@@ -3324,7 +3089,8 @@ mod tests {
             is_rest: false,
             arguments_object: None,
         };
-        let any_const = |id: u32, init: Expr| Stmt::Let { lexical: false,
+        let any_const = |id: u32, init: Expr| Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id,
             name: format!("v{id}"),

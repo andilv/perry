@@ -41,6 +41,9 @@ macro_rules! println {
 #[cfg(not(feature = "ohos-napi"))]
 pub(crate) fn console_write_line(args: std::fmt::Arguments<'_>) {
     use std::io::Write;
+    if crate::os::write_through_stream_override(1, || format!("{args}\n")) {
+        return;
+    }
     let stdout = crate::agent_state::stdio::stdout();
     let mut handle = stdout.lock();
     let _ = handle.write_fmt(args);
@@ -50,6 +53,9 @@ pub(crate) fn console_write_line(args: std::fmt::Arguments<'_>) {
 #[cfg(not(feature = "ohos-napi"))]
 pub(crate) fn console_write_fragment(args: std::fmt::Arguments<'_>) {
     use std::io::Write;
+    if crate::os::write_through_stream_override(1, || std::fmt::format(args)) {
+        return;
+    }
     let stdout = crate::agent_state::stdio::stdout();
     let mut handle = stdout.lock();
     let _ = handle.write_fmt(args);
@@ -58,6 +64,9 @@ pub(crate) fn console_write_fragment(args: std::fmt::Arguments<'_>) {
 #[cfg(not(feature = "ohos-napi"))]
 pub(crate) fn console_write_err_line(args: std::fmt::Arguments<'_>) {
     use std::io::Write;
+    if crate::os::write_through_stream_override(2, || format!("{args}\n")) {
+        return;
+    }
     let stderr = crate::agent_state::stdio::stderr();
     let mut handle = stderr.lock();
     let _ = handle.write_fmt(args);
@@ -114,8 +123,8 @@ mod retained_source;
 pub(crate) use fn_metadata_owner::function_registries_census;
 mod formatting;
 mod function_definition;
-pub use function_definition::{perry_function_definition_copy_v2, PerryFunctionDefinitionV1};
 pub(crate) use formatting::install_json_format;
+pub use function_definition::{perry_function_definition_copy_v2, PerryFunctionDefinitionV1};
 mod globals;
 mod numbers;
 mod table;
@@ -172,8 +181,6 @@ pub use formatting::{
     js_util_strip_vt_control_characters,
 };
 
-#[cfg(feature = "native-host-objects")]
-pub(crate) use formatting::{native_boolean_object, native_number_object, native_string_object};
 #[cfg(test)]
 pub(crate) use formatting::test_boxed_primitive_allocation_count;
 pub(crate) use formatting::{
@@ -183,6 +190,8 @@ pub(crate) use formatting::{
     InspectDepthLimitGuard, InspectGettersGuard, InspectShowHiddenGuard, InspectSortedGuard,
     INT_EXACT_FASTPATH_LIMIT,
 };
+#[cfg(feature = "native-host-objects")]
+pub(crate) use formatting::{native_boolean_object, native_number_object, native_string_object};
 
 pub use globals::{
     js_decode_uri, js_decode_uri_component, js_drain_queued_microtasks, js_encode_uri,

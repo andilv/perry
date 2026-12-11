@@ -502,7 +502,8 @@ impl GcMutableSlot {
         }
         let header = header_from_user_ptr(bits as usize as *const u8);
         debug_assert!(crate::gc_type_is_array!((*header).obj_type));
-        (*header).gc_flags & (GC_FLAG_MARKED | GC_FLAG_FORWARDED) == GC_FLAG_MARKED
+        crate::gc::mark_state::flags(header) & (GC_FLAG_MARKED | GC_FLAG_FORWARDED)
+            == GC_FLAG_MARKED
     }
 
     #[inline(always)]
@@ -530,6 +531,20 @@ impl GcMutableSlot {
     #[cfg(test)]
     pub(in crate::gc) fn is_pointer_width(self) -> bool {
         self.pointer_width
+    }
+
+    /// Is this slot eight bytes wide? Only a pointer-width slot on a 32-bit
+    /// target is not.
+    #[inline(always)]
+    pub(in crate::gc) fn is_word(self) -> bool {
+        #[cfg(target_pointer_width = "32")]
+        {
+            !self.pointer_width
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        {
+            true
+        }
     }
 
     #[inline(always)]

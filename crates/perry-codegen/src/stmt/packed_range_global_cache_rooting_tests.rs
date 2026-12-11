@@ -33,7 +33,8 @@ const J: u32 = 1;
 
 fn counted_store_loop(target: u32, value: Expr) -> Stmt {
     Stmt::For {
-        init: Some(Box::new(Stmt::Let { lexical: false,
+        init: Some(Box::new(Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id: J,
             name: "j".to_string(),
@@ -87,7 +88,8 @@ fn grown_global_module() -> Module {
         construct_only: false,
     });
     m.init = vec![
-        Stmt::Let { lexical: false,
+        Stmt::Let {
+            lexical: false,
             byte_offset: 0,
             id: D,
             name: "d".to_string(),
@@ -146,13 +148,16 @@ fn cache_slot(main: &str) -> String {
         })
         .next()
         .unwrap_or_else(|| panic!("premise: main() must load {GLOBAL}\n{main}"));
-    // Native lowering stores `inttoptr(bitcast %load)`; shadow stores the
+    // Native lowering stores the root box of `bitcast %load`; shadow stores the
     // double itself. Follow the value through those two casts.
     let mut names = vec![load_reg];
     for l in &lines {
         if let Some((lhs, rhs)) = l.split_once(" = ") {
-            if (rhs.starts_with("bitcast double ") || rhs.starts_with("inttoptr i64 "))
-                && names.iter().any(|n| rhs.contains(&format!(" {n} ")))
+            let boxed = crate::function::root_box_operand(rhs)
+                .is_some_and(|b| names.iter().any(|n| AsRef::<str>::as_ref(n) == b));
+            if boxed
+                || (rhs.starts_with("bitcast double ") || rhs.starts_with("inttoptr i64 "))
+                    && names.iter().any(|n| rhs.contains(&format!(" {n} ")))
             {
                 names.push(lhs.to_string());
             }

@@ -101,6 +101,11 @@ fn claimed_call(
     callee: &perry_hir::Expr,
     call_offset: Option<u32>,
 ) -> Option<u32> {
+    // A dead-zone operation is no call of the program: the check of `f` in
+    // `f(x)` starts where the call does, and the site is the call's alone.
+    if perry_hir::tdz_check::is_dead_zone_callee(callee) {
+        return None;
+    }
     let byte_offset = match callee {
         perry_hir::Expr::PropertyGet { byte_offset, .. } => *byte_offset,
         _ if direct_number_calls() => call_offset?,
@@ -108,9 +113,8 @@ fn claimed_call(
     };
     // offset 0: a call codegen builds after facts (class_field_push.rs:128,
     // call_spread.rs:316) names no site.
-    let usable = typed_params()
-        && !ctx.wpfacts_off
-        && ctx.wpfacts.number_calls.contains(&byte_offset);
+    let usable =
+        typed_params() && !ctx.wpfacts_off && ctx.wpfacts.number_calls.contains(&byte_offset);
     usable.then_some(byte_offset)
 }
 

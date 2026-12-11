@@ -203,7 +203,6 @@ const NON_COLLECTING: &[&str] = &[
     // for `declare` vs `init`.
     "js_gc_note_slot_layout_aware",
     "js_write_barrier",
-    "js_write_barrier_root_nanbox",
     // Object model step 5: the unknown-receiver probe, proven `Leaf`.
     "perry_probe_family_method",
     "perry_probe_get",
@@ -212,6 +211,7 @@ const NON_COLLECTING: &[&str] = &[
     "perry_probe_get_keyed",
     "js_write_barrier_slot",
     "js_write_barrier_slot_validated_parent",
+    "js_write_barrier_slot_array_element",
     "js_slot_store_obligations",
     "js_write_barrier_birth_slots",
     "js_gc_register_global_root",
@@ -250,6 +250,9 @@ const NON_COLLECTING: &[&str] = &[
     "js_array_note_numeric_write_value",
     "js_array_declare_all_pointer_elements",
     "js_array_live_head",
+    // R-HEAL-HOLDER's resolver: forwarding only, never a lazy-array
+    // materialization (array/forwarding.rs).
+    "js_array_forwarded_head",
     // #11522: only the leaf fast lane. `js_array_length` itself runs Proxy
     // traps, getters and `valueOf`, so it must reload roots like any call.
     "js_array_length_leaf",

@@ -2035,73 +2035,6 @@ pub(crate) unsafe fn owned_note_append(
     keys
 }
 
-/// An OWNED list removed position `pos` by shifting its tail down one slot:
-/// shift the entries with it.
-///
-/// # Safety
-/// `keys` is a live, exclusively owned keys array whose key shift is done.
-pub(crate) unsafe fn owned_note_remove(keys: *mut ArrayHeader, pos: u32) {
-    let attrs = keys_attrs(keys);
-    if attrs.is_null() {
-        return;
-    }
-    let (w, len) = words(attrs);
-    if pos as usize >= len {
-        return;
-    }
-    // GC_STORE_AUDIT(POINTER_FREE): INT32 boxes moving inside a pointer-free array.
-    std::ptr::copy(
-        w.add(pos as usize + 1),
-        w.add(pos as usize),
-        len - pos as usize - 1,
-    );
-    (*attrs).length = len as u32 - 1;
-    // EK §3.1 (a removal moves the tail down): only [0, pos) is untouched.
-    crate::array::ek_lower_prefix(attrs, pos as u32);
-    recompute_cumulative(keys, attrs, pos);
-}
-
-/// An OWNED list's position `pos` became a hole: its entry is the default.
-///
-/// # Safety
-/// `keys` is a live, exclusively owned keys array.
-pub(crate) unsafe fn owned_note_hole(keys: *mut ArrayHeader, pos: u32) {
-    let attrs = keys_attrs(keys);
-    if attrs.is_null() || pos >= (*attrs).length {
-        return;
-    }
-    attrs_set_owned(keys, attrs, pos, 0);
-}
-
-/// An OWNED list was compacted in place: the entry of old position
-/// `mapping[i]` now belongs to position `i`. `mapping` is increasing.
-///
-/// # Safety
-/// `keys` is a live, exclusively owned keys array.
-pub(crate) unsafe fn owned_note_compaction(keys: *mut ArrayHeader, mapping: &[u32]) {
-    let attrs = keys_attrs(keys);
-    if attrs.is_null() {
-        return;
-    }
-    let (w, len) = words(attrs);
-    for (to, &from) in mapping.iter().enumerate() {
-        let old = if (from as usize) < len {
-            Word::decode(*w.add(from as usize))
-        } else {
-            Word::EMPTY
-        };
-        // GC_STORE_AUDIT(POINTER_FREE): INT32 boxes inside a pointer-free array.
-        *w.add(to) = Word {
-            entry: old.entry,
-            ..Word::EMPTY
-        }
-        .with_slot(old.slot())
-        .encode();
-    }
-    (*attrs).length = mapping.len() as u32;
-    recompute_cumulative(keys, attrs, 0);
-}
-
 /// E2 enumeration bits: what an object's own keys may be. A layout record
 /// carries all three as birth facts of its immutable key prefix
 /// (`ShapeRecordRef::enum_bits`). A table is born with [`ENUM_ANY`] in
@@ -2138,6 +2071,17 @@ pub(crate) const TABLE_ENUM_ANY: u32 = (ENTRY_NON_ENUMERABLE as u32) << TABLE_AT
 /// that its `ENTRY_NON_ENUMERABLE` bit, inverted, is [`TABLE_ENUM_ANY`].
 const TABLE_ATTRS_SHIFT: u32 = 12;
 const _: () = assert!(TABLE_KEY_HIDDEN & (0xff << TABLE_ATTRS_SHIFT) == 0);
+
+/// Table summary bit (FORINSNAP): a for-in loop took this table's key column
+/// in place (`ordinary_keys::keys_in_place_table` ORs it). Never cleared on
+/// the table: every word that holds it is only ORed, and a GC move copies the
+/// cell. A table born from another (growth, a spread clone, the copy before
+/// a lent table's first tombstone) is born without it: no loop holds the new
+/// one. The delete reads it (`overflow::keys_lent`).
+pub(crate) const TABLE_KEYS_LENT: u32 = 1 << 31;
+const _: () = assert!(
+    TABLE_KEYS_LENT & (TABLE_KEY_HIDDEN | ENUM_BITS | (0xff << TABLE_ATTRS_SHIFT) | 0xff) == 0
+);
 
 /// The table summary contribution of an entry written with `attrs`.
 #[inline(always)]

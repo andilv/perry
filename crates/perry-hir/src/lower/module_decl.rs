@@ -125,7 +125,8 @@ pub(crate) fn lower_module_decl(
                         continue;
                     }
                     let id = ctx.define_local(local.clone(), Type::Any);
-                    module.init.push(Stmt::Let { lexical: false,
+                    module.init.push(Stmt::Let {
+                        lexical: false,
                         byte_offset: import_decl.span.lo.0,
                         id,
                         name: local,
@@ -256,7 +257,26 @@ pub(crate) fn lower_module_decl(
                                 // expression lowering, so a genuine bad import still errors).
                                 ctx.deferred_unknown_native_imports.insert(
                                     local.clone(),
-                                    (imported.clone(), raw_source.clone(), named.span),
+                                    super::DeferredNamedImport::MissingExport {
+                                        imported: imported.clone(),
+                                        raw_source: raw_source.clone(),
+                                        span: named.span,
+                                    },
+                                );
+                                continue;
+                            }
+                            // `import { fetchText } from "node-fetch"`: a name the
+                            // shim's manifest lacks binds nothing either.
+                            if !is_node_core
+                                && imported != "default"
+                                && perry_api_manifest::module_lacks_member(&source, &imported)
+                            {
+                                ctx.deferred_unknown_native_imports.insert(
+                                    local.clone(),
+                                    super::DeferredNamedImport::Unimplemented {
+                                        module: source.clone(),
+                                        imported: imported.clone(),
+                                    },
                                 );
                                 continue;
                             }
@@ -378,7 +398,14 @@ pub(crate) fn lower_module_decl(
                             // — matching what the origin module emits. When
                             // `local == imported` (the common no-alias case)
                             // this is identical to the previous behavior.
-                            ctx.register_imported_func(local.clone(), local.clone());
+                            //
+                            // A type-only specifier binds no value: tsc erases
+                            // it, so the same name in a value position is the
+                            // enclosing binding (a global such as `Array`). The
+                            // specifier is still recorded below for class metadata.
+                            if !spec_type_only {
+                                ctx.register_imported_func(local.clone(), local.clone());
+                            }
                         }
                         specifiers.push(ImportSpecifier::Named { imported, local });
                     }
@@ -1228,7 +1255,8 @@ pub(crate) fn lower_module_decl(
                                 ctx.define_local(name.clone(), ty.clone())
                             };
                             ctx.record_local_source_span(id, decl.name.span());
-                            module.init.push(Stmt::Let { lexical: false,
+                            module.init.push(Stmt::Let {
+                                lexical: false,
                                 byte_offset: decl.span.lo.0,
                                 id,
                                 name: name.clone(),
@@ -1315,7 +1343,8 @@ pub(crate) fn lower_module_decl(
                                 ctx.define_local(name.clone(), ty.clone())
                             };
                             ctx.record_local_source_span(id, decl.name.span());
-                            module.init.push(Stmt::Let { lexical: false,
+                            module.init.push(Stmt::Let {
+                                lexical: false,
                                 byte_offset: decl.span.lo.0,
                                 id,
                                 name: name.clone(),
@@ -2000,7 +2029,8 @@ pub(crate) fn lower_module_decl(
             } else {
                 // For other expressions (closures, calls, etc.), create a synthetic "default" variable
                 let id = ctx.define_local("default".to_string(), Type::Any);
-                module.init.push(Stmt::Let { lexical: false,
+                module.init.push(Stmt::Let {
+                    lexical: false,
                     byte_offset: 0, /*HPOS*/
                     id,
                     name: "default".to_string(),

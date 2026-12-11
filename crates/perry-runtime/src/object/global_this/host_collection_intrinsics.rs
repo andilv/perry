@@ -410,18 +410,16 @@ pub extern "C" fn perry_host_collection_constructor_new_v1(
         let identity = constructor_identity(family);
         let constructor =
             scope.root_raw_mut_ptr(global_this_tables::alloc_builtin_constructor(identity));
-        crate::closure::closure_set_static_prototype(
-            constructor.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-            function.get_nanbox_u64(),
+        constructor.with_mut_ptr(|raw: *mut crate::closure::ClosureHeader| {
+            crate::closure::closure_set_static_prototype(raw as usize, function.get_nanbox_u64())
+        });
+        let value = scope.root_nanbox_f64(
+            constructor.with_mut_ptr(|raw: *mut crate::closure::ClosureHeader| boxed(raw as usize)),
         );
-        let value = scope.root_nanbox_f64(boxed(
-            constructor.get_raw_mut_ptr::<crate::closure::ClosureHeader>() as usize,
-        ));
-        crate::object::native_module::set_bound_native_closure_metadata(
-            constructor.get_raw_mut_ptr(),
-            identity.name(),
-            0,
-        );
+        // Roots its closure argument before allocating the name string.
+        constructor.with_mut_ptr(|raw| {
+            crate::object::native_module::set_bound_native_closure_metadata(raw, identity.name(), 0)
+        });
         define_data(
             value.get_nanbox_u64(),
             "name",
@@ -485,17 +483,19 @@ pub extern "C" fn perry_host_collection_constructor_new_v1(
                 false,
             );
         }
-        for (entry, captures_proto) in crate::object::collection_proto_thunks::native_collection_methods()
-            .filter(|(entry, _)| entry.family == family)
+        for (entry, captures_proto) in
+            crate::object::collection_proto_thunks::native_collection_methods()
+                .filter(|(entry, _)| entry.family == family)
         {
-            let method = scope.root_nanbox_f64(super::host_core_intrinsics::factory_function_with_capture(
-                entry.name,
-                entry.info,
-                entry.length,
-                false,
-                function.get_nanbox_u64(),
-                captures_proto.then(|| prototype.get_nanbox_u64()),
-            ));
+            let method =
+                scope.root_nanbox_f64(super::host_core_intrinsics::factory_function_with_capture(
+                    entry.name,
+                    entry.info,
+                    entry.length,
+                    false,
+                    function.get_nanbox_u64(),
+                    captures_proto.then(|| prototype.get_nanbox_u64()),
+                ));
             define_data(
                 prototype.get_nanbox_u64(),
                 entry.name,

@@ -237,13 +237,9 @@ pub(crate) fn seal_built_intrinsic(family: BuiltinProto, proto: *mut ObjectHeade
 
 /// Seal the intrinsic prototype of the family `declaration` births, when the
 /// realm seals that family (`realm_seals_constructor_prototype`), the moment
-/// phase B of a two-phase realm has born it and before the realm global's
-/// slot names its constructor: the realm seal ran at the end of phase A and
-/// skipped it (its slot was unbound). No-op for any other family.
-#[cfg_attr(
-    target_os = "linux",
-    unsafe(link_section = ".perry_tail.seal_realm_family_of")
-)]
+/// its birth completes (a lazy family's `birth_lazy_family`, a phase-B
+/// family's phase): before any program code can reach it. No-op for any
+/// other family.
 #[cold]
 #[inline(never)]
 pub(crate) fn seal_realm_family_of(
@@ -256,19 +252,52 @@ pub(crate) fn seal_realm_family_of(
         return;
     };
     let proto = crate::array::intrinsic_prototype_addr_if_bound(declaration.identity);
-    // SAFETY: the realm's just-born prototype (a header read).
-    let is_object = unsafe { crate::value::addr_class::try_read_gc_header(proto) }
-        .is_some_and(|header| crate::gc_type_is_object!(header.obj_type));
-    if proto != 0 && is_object {
-        // `seal_built_intrinsic`'s three steps, written out: that function
-        // keeps its one caller (and its place in the start-up text).
-        let proto = proto as *mut ObjectHeader;
-        let _no_move = crate::gc::GcSuppressScope::new();
-        super::own_override::as_builtin_definition(|| unsafe {
-            trace_seal(*family, (*proto).parent_class_id);
-            seal_object(proto, *family);
-            crate::agent_ptrs::publish_intrinsic_proto(*family as usize, proto);
-        });
+    let _no_move = crate::gc::GcSuppressScope::new();
+    super::own_override::as_builtin_definition(|| unsafe { seal_family_prototype(*family, proto) });
+}
+
+/// Seal `proto`, the realm's intrinsic prototype of `family`, and publish it
+/// in the family's agent slot. An ordinary prototype is sealed itself;
+/// `Array.prototype` (an Array exotic) through its property bag.
+///
+/// # Safety
+/// `proto` is 0 or the realm's live intrinsic prototype of `family`, inside
+/// a no-move window.
+unsafe fn seal_family_prototype(family: BuiltinProto, proto: usize) {
+    if proto == 0 {
+        return;
+    }
+    let Some(header) = crate::value::addr_class::try_read_gc_header(proto) else {
+        return;
+    };
+    match header.obj_type {
+        crate::gc_object_type_pat!() => {
+            trace_seal(family, (*(proto as *const ObjectHeader)).parent_class_id);
+            seal_object(proto as *mut ObjectHeader, family);
+            crate::agent_ptrs::publish_intrinsic_proto(family as usize, proto as *const ObjectHeader);
+        }
+        // `Array.prototype` is an Array exotic: its named members live
+        // in its property bag, an ordinary object. Materialise the bag
+        // now so every later named write reaches a sealed object, and
+        // recognise the array itself by its memoized address
+        // ([`note_array_prototype_write`]).
+        crate::gc_array_type_pat!() => {
+            // DEC 250 (i): it never holds an element, so it keeps no
+            // element room: every element it could gain must then
+            // grow it, and `js_array_grow` refuses that. Its length is
+            // 0 (nothing wrote it before the seal); the allocation's
+            // size lives in its GC header, not in `capacity`.
+            let arr = proto as *mut crate::array::ArrayHeader;
+            debug_assert_eq!((*arr).length, 0);
+            (*arr).capacity = 0;
+            let bag = crate::array::array_property_bag_ensure(arr);
+            seal_object(bag, family);
+            if !bag.is_null() {
+                trace_seal(family, (*bag).parent_class_id);
+                crate::agent_ptrs::publish_intrinsic_proto(family as usize, bag);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -292,6 +321,57 @@ pub(crate) fn seal_built_host_intrinsic(family: BuiltinProto, proto: *mut Object
         seal_object_family(proto, RUNTIME_FAMILY);
         crate::agent_ptrs::publish_intrinsic_proto(family as usize, proto);
     });
+}
+
+/// Seal an object the runtime builds and a built-in answers from without
+/// reading it (a typed-array constructor's own-key holder, its prototype):
+/// family [`RUNTIME_FAMILY`], so a program write, define, delete or relink of
+/// it marks only this object, its own shadow bit, and
+/// [`runtime_object_unwritten`] answers false from then on. Unlike
+/// [`seal_object_family`] it does not mark the object as a prototype. Called
+/// once the runtime's own definitions are in, before program code can reach
+/// the object.
+///
+/// # Safety
+/// `obj` is a live `ObjectHeader` (a GC_TYPE_OBJECT), or null.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) unsafe fn seal_runtime_object(obj: *mut ObjectHeader) {
+    if obj.is_null() {
+        return;
+    }
+    let _no_move = crate::gc::GcSuppressScope::new();
+    let meta = super::object_meta_ensure(
+        crate::meta_obj_runtime_born!(obj),
+        super::MetaReason::BuiltinSeal,
+    );
+    if meta.is_null() {
+        return;
+    }
+    // GC_STORE_AUDIT(POINTER_FREE): scalar flag bits, never a reference.
+    (*meta).flags |= super::meta_flags::OBJECT_META_FLAG_SEALED_INTRINSIC
+        | ((RUNTIME_FAMILY as u64) << super::meta_flags::OBJECT_META_SEALED_FAMILY_SHIFT);
+    crate::object::layout_probe::chain_glue::on_seal(obj as usize);
+}
+
+/// A sealed runtime object ([`seal_runtime_object`]) still holds exactly the
+/// runtime's definitions and [[Prototype]]: its record says sealed under
+/// [`RUNTIME_FAMILY`] and its layout word is an ordinary record word without
+/// the shadow bit (every program mutation sets that bit, and a shape
+/// publication keeps it). Null, unsealed or dictionary proves nothing.
+///
+/// # Safety
+/// `obj` is a live `ObjectHeader`, or null.
+#[inline]
+pub(crate) unsafe fn runtime_object_unwritten(obj: *const ObjectHeader) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _));
+    !meta.is_null()
+        && (*meta).flags & super::meta_flags::OBJECT_META_FLAG_SEALED_INTRINSIC != 0
+        && sealed_family((*meta).flags) == RUNTIME_FAMILY
+        && crate::codegen_abi::is_ordinary_record_word((*obj).parent_class_id)
 }
 
 /// The meta family field of a sealed RUNTIME prototype (one the runtime
@@ -527,88 +607,30 @@ pub(crate) fn seal_realm(global: *mut ObjectHeader) {
         // A host family (`Buffer`) is sealed when its prototype is built
         // (`seal_built_intrinsic`); reading it here would build it.
         for (family, name) in BuiltinProto::REALM {
-            let proto = intrinsic_prototype_addr(family, global, name);
-            if proto == 0 {
-                continue;
-            }
-            let Some(header) = crate::value::addr_class::try_read_gc_header(proto) else {
-                continue;
-            };
-            match header.obj_type {
-                crate::gc_object_type_pat!() => {
-                    trace_seal(family, (*(proto as *const ObjectHeader)).parent_class_id);
-                    seal_object(proto as *mut ObjectHeader, family);
-                    crate::agent_ptrs::publish_intrinsic_proto(
-                        family as usize,
-                        proto as *const ObjectHeader,
-                    );
-                }
-                // `Array.prototype` is an Array exotic: its named members live
-                // in its property bag, an ordinary object. Materialise the bag
-                // now so every later named write reaches a sealed object, and
-                // recognise the array itself by its memoized address
-                // ([`note_array_prototype_write`]).
-                crate::gc_array_type_pat!() => {
-                    // DEC 250 (i): it never holds an element, so it keeps no
-                    // element room: every element it could gain must then
-                    // grow it, and `js_array_grow` refuses that. Its length is
-                    // 0 (nothing wrote it before the seal); the allocation's
-                    // size lives in its GC header, not in `capacity`.
-                    let arr = proto as *mut crate::array::ArrayHeader;
-                    debug_assert_eq!((*arr).length, 0);
-                    (*arr).capacity = 0;
-                    let bag = crate::array::array_property_bag_ensure(arr);
-                    seal_object(bag, family);
-                    if !bag.is_null() {
-                        trace_seal(family, (*bag).parent_class_id);
-                        crate::agent_ptrs::publish_intrinsic_proto(family as usize, bag);
-                    }
-                }
-                _ => {}
-            }
+            seal_family_prototype(family, intrinsic_prototype_addr(family, name));
         }
         super::builtin_namespace::seal_namespaces(global);
     });
 }
 
-/// The realm's intrinsic prototype of `family`: the memoized intrinsic cells
-/// for Object (the complete intrinsic, never the shape-only sentinel), Array
-/// and Function; `globalThis[name].prototype` for the rest.
+/// The realm's intrinsic prototype of `family` the realm seal seals: the
+/// roots' memoized cells (Object: the complete intrinsic, never the
+/// shape-only sentinel), and the entry of an eager family the realm has
+/// bound. A lazy family seals in its birth (`seal_realm_family_of`); reading
+/// it here would birth it.
 #[inline(never)]
 #[optimize(size)]
-unsafe fn intrinsic_prototype_addr(
-    family: BuiltinProto,
-    global: *mut ObjectHeader,
-    name: &str,
-) -> usize {
+fn intrinsic_prototype_addr(family: BuiltinProto, name: &str) -> usize {
     match family {
         BuiltinProto::Object => crate::array::object_prototype_addr(),
-        BuiltinProto::Array => crate::array::array_prototype_addr(),
         BuiltinProto::Function => crate::array::function_prototype_addr(),
-        _ => constructor_prototype_addr(global, name),
+        _ => match crate::object::BuiltinConstructorIdentity::for_name(name) {
+            Some(identity) if !identity.declaration().lazy => {
+                crate::array::intrinsic_prototype_addr_if_bound(identity)
+            }
+            _ => 0,
+        },
     }
-}
-
-/// `globalThis[name].prototype` while the realm still names its intrinsics.
-#[inline(never)]
-#[optimize(size)]
-unsafe fn constructor_prototype_addr(global: *mut ObjectHeader, name: &str) -> usize {
-    let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-    let ctor = super::js_object_get_field_by_name_f64(global, key);
-    let ctor_bits = ctor.to_bits();
-    if ctor_bits & !crate::value::POINTER_MASK != crate::value::POINTER_TAG {
-        return 0;
-    }
-    let pkey = crate::string::js_string_from_bytes(b"prototype".as_ptr(), 9);
-    let proto = super::js_object_get_field_by_name_f64(
-        (ctor_bits & crate::value::POINTER_MASK) as usize as *const ObjectHeader,
-        pkey,
-    );
-    let bits = proto.to_bits();
-    if bits & !crate::value::POINTER_MASK != crate::value::POINTER_TAG {
-        return 0;
-    }
-    (bits & crate::value::POINTER_MASK) as usize
 }
 
 /// The invalidation hook for an ordinary object about to be mutated. One

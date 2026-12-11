@@ -222,6 +222,39 @@ pub struct CompileArgs {
     /// Publish successful allocation and emitted-artifact SHA-256 receipt.
     #[arg(long)]
     pub native_class_id_receipt: Option<PathBuf>,
+    /// Native host libraries only: assign no static shape identities, so this
+    /// image owns no program layout rows and bakes only runtime-catalog words.
+    /// Several separately compiled images share one agent's dense layout rows;
+    /// at most one of them (the application module) may own program rows.
+    #[arg(long)]
+    pub native_dynamic_layouts: bool,
+    /// Application image: reserve this many static layout rows in its own row
+    /// space for `--native-dynamic-layouts` images compiled later against it
+    /// (default 0: the image's header is the ordinary one). Needs
+    /// `--native-layout-bands`.
+    #[arg(long, default_value_t = 0)]
+    pub native_layout_worker_rows: u32,
+    /// Of `--native-layout-worker-rows`, how many end the application's class
+    /// family block (the rest end its row space); a worker's class layouts
+    /// need family rows.
+    #[arg(long, default_value_t = 0)]
+    pub native_layout_worker_families: u32,
+    /// The application image's row-space receipt. An image with
+    /// `--native-layout-worker-rows` writes it; a `--native-dynamic-layouts`
+    /// image reads it and takes its static layout rows from the reserved
+    /// worker bands (a band it overflows is a compile error). Recompile the
+    /// worker images after the application image.
+    #[arg(long)]
+    pub native_layout_bands: Option<PathBuf>,
+    /// Native host libraries only: a precompiled Web Worker script. Every
+    /// agent (thread) that evaluates this image gets its own module state
+    /// (init guards, module globals, string pools), the lowering Perry uses
+    /// for programs with Workers; several instances of one worker script run
+    /// at once on different threads. Requires a browser Script with
+    /// `--native-dynamic-layouts` (the worker shares its agent's layout plan
+    /// with the page's application image).
+    #[arg(long)]
+    pub native_worker_image: bool,
 
     /// Bundle TypeScript extensions from directory.
     /// Scans subdirectories for package.json with openclaw.extensions entries
@@ -979,6 +1012,12 @@ pub struct CompilationContext {
     /// `CryptoSha256`/`CryptoMd5` which dispatch to runtime symbols that
     /// live behind the perry-stdlib `crypto` feature.
     pub uses_crypto_builtins: bool,
+    /// The program may reach the global `crypto` object by name
+    /// (`collect_modules/feature_detect/crypto_names.rs`) or register a loader
+    /// hook / resolve a builtin by a run-time name. With the compiled objects'
+    /// `node:crypto` namespace installs it decides whether the installer names
+    /// perry-stdlib's crypto install (`link_stage/runtime_installs.rs`).
+    pub crypto_names_open: bool,
     /// Whether any TS module references a `node:zlib` Brotli API token
     /// (`brotliCompressSync`, `createBrotliDecompress`, `BROTLI_*`
     /// constants, …). Adds `compression-brotli` on top of the
@@ -1112,6 +1151,12 @@ pub struct CompilationContext {
     /// module is only known at runtime, so auto-optimized runtimes must retain
     /// optional builtin namespace data such as the HTTP/2 key tables.
     pub uses_get_builtin_module: bool,
+    /// A module can obtain `node:module` without importing it by name: the
+    /// global object used as a value (`globalThis[k]`), `process` read under
+    /// an opaque computed key (`process[k]`, so `getBuiltinModule`), or the
+    /// module loader itself used as a value (`require`, `module`). Part of
+    /// the loader-hook fact (`run_pipeline::dynamic_imports`).
+    pub reaches_node_module_by_value: bool,
     /// A process, loader or global object can reveal native modules through
     /// computed names. Dedicated process intrinsics do not expose that object.
     pub uses_dynamic_native_constants: bool,
@@ -1570,6 +1615,7 @@ impl CompilationContext {
             uses_dynamic_import_options: false,
             uses_fetch: false,
             uses_crypto_builtins: false,
+            crypto_names_open: false,
             uses_zlib_brotli: false,
             uses_zlib_zstd: false,
             uses_web_compression_stream: false,
@@ -1608,6 +1654,7 @@ impl CompilationContext {
             uses_child_process: false,
             uses_node_test: false,
             uses_get_builtin_module: false,
+            reaches_node_module_by_value: false,
             uses_dynamic_native_constants: false,
             uses_upgrade_to_tls: false,
             uses_dns: false,

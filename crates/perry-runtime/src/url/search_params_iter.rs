@@ -88,14 +88,18 @@ pub(crate) unsafe fn url_search_params_iterator_step(
 /// One WebIDL default-iterator step: the pair at the index of the target's
 /// current list, or done when the index is past its end.
 unsafe fn advance(iter: *mut ObjectHeader, target: IterResultTarget) -> f64 {
-    let field = |obj: *mut ObjectHeader, slot: u32| {
-        f64::from_bits(js_object_get_field(obj, slot).bits())
-    };
+    let field =
+        |obj: *mut ObjectHeader, slot: u32| f64::from_bits(js_object_get_field(obj, slot).bits());
     let params = js_nanbox_get_pointer(field(iter, TARGET)) as *mut ObjectHeader;
     let index = field(iter, INDEX) as u32;
     let kind = field(iter, KIND) as i32;
     let Some((name, value)) = super::search_params::stored_pair_at(params, index) else {
-        return emit_iter_result(target, IterResultOrder::DoneValue, JSValue::undefined(), true);
+        return emit_iter_result(
+            target,
+            IterResultOrder::DoneValue,
+            JSValue::undefined(),
+            true,
+        );
     };
     js_object_set_field(iter, INDEX, JSValue::number(f64::from(index + 1)));
     let result = match kind {
@@ -109,4 +113,23 @@ unsafe fn advance(iter: *mut ObjectHeader, target: IterResultTarget) -> f64 {
         JSValue::from_bits(result.to_bits()),
         false,
     )
+}
+
+/// The kind of a branded `iter` and the `[name, value]` pairs it has yet to
+/// yield (the target's list from the iterator's index on), for
+/// `util.inspect`. Reads only: the pairs are the stored strings.
+///
+/// # Safety
+/// `iter` is a live object branded [`URL_SEARCH_PARAMS_ITERATOR_CLASS_ID`].
+pub(crate) unsafe fn remaining_pairs(iter: *mut ObjectHeader) -> (i32, Vec<(f64, f64)>) {
+    let field = |slot: u32| f64::from_bits(js_object_get_field(iter, slot).bits());
+    let params = js_nanbox_get_pointer(field(TARGET)) as *mut ObjectHeader;
+    let kind = field(KIND) as i32;
+    let mut index = field(INDEX) as u32;
+    let mut pairs = Vec::new();
+    while let Some(pair) = super::search_params::stored_pair_at(params, index) {
+        pairs.push(pair);
+        index += 1;
+    }
+    (kind, pairs)
 }

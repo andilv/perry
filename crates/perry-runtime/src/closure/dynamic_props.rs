@@ -42,12 +42,17 @@ pub fn closure_is_key_deleted(ptr: usize, key: &str) -> bool {
 #[inline(never)]
 pub fn closure_has_own_dynamic_prop(ptr: usize, prop: &str) -> bool {
     // Presence is not a read: an unborn lazy constructor (no bag yet) owns its
-    // declared statics without a birth (`props::is_declared_static`). Every
-    // other closure answers through the one out-of-line own-value read.
+    // declared statics without a birth (`props::is_declared_static`; its
+    // birth installs each of them). Every other key and closure answers
+    // through the one out-of-line own-value read, which births.
     // One call per caller, as before the declared statics (it called the
     // out-of-line read): no inlined copy of the closure test per call site.
-    if ptr != 0 && is_closure_ptr(ptr) && unsafe { !super::props::has_store(ptr) } {
-        return unsafe { super::props::is_declared_static(ptr, prop.as_bytes()) };
+    if ptr != 0
+        && is_closure_ptr(ptr)
+        && unsafe { !super::props::has_store(ptr) }
+        && unsafe { super::props::is_declared_static(ptr, prop.as_bytes()) }
+    {
+        return true;
     }
     closure_get_own_dynamic_prop(ptr, prop).is_some()
 }
@@ -72,6 +77,17 @@ pub fn closure_set_static_prototype(closure_ptr: usize, proto_bits: u64) {
         }
         return;
     }
+    // A sealed runtime holder (a typed-array constructor's own keys) answers
+    // for the whole function: `Get(C, @@species)` walks on through this link,
+    // so relinking the function marks its holder as written.
+    // SAFETY: a live closure cell (checked above); a null holder is a no-op.
+    unsafe {
+        crate::object::builtin_proto::note_write(
+            super::props::bag_of(closure_ptr),
+            crate::object::builtin_proto::Mutation::Relink,
+            "closure_set_static_prototype",
+        )
+    };
     // A described function names the link on its shape; a dictionary one
     // (or a link with no stable identity) keeps it in its own record.
     if unsafe { super::shape::closure_link_on_shape(closure_ptr, proto_bits) } {
@@ -89,6 +105,31 @@ pub fn closure_static_prototype(closure_ptr: usize) -> Option<u64> {
         return None;
     }
     closure_static_prototype_proven(closure_ptr)
+}
+
+/// Does function `closure_ptr`'s [[Prototype]] chain end in `null` through
+/// functions only? Each link is the function's own record (its shape's link,
+/// or a class constructor's parent capture), so a function relinked to `null`,
+/// or one whose parent function was, inherits nothing. A chain that reaches
+/// an object that is not a function answers `false`: that object's [[Get]]
+/// decides.
+pub(crate) fn closure_chain_ends_in_null(closure_ptr: usize) -> bool {
+    let mut cur = closure_ptr;
+    // Bounded like `closure_proto_chain_get`: guards an accidental cycle.
+    for _ in 0..8 {
+        match closure_static_prototype(cur) {
+            Some(crate::value::TAG_NULL) => return true,
+            Some(bits) if bits & !crate::value::POINTER_MASK == crate::value::POINTER_TAG => {
+                let next = (bits & crate::value::POINTER_MASK) as usize;
+                if next == cur || !is_closure_ptr(next) {
+                    return false;
+                }
+                cur = next;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// [`closure_static_prototype`] of a proven, live closure cell.
@@ -342,7 +383,9 @@ pub(crate) fn closure_get_dynamic_prop_keyed(
     // more, so the read continues on the prototype — `Function.prototype`
     // itself has own `name` ("") and `length` (0).
     if matches!(prop, "name" | "length") && !on_base && closure_is_key_deleted(ptr, prop) {
-        let proto = super::shape::function_prototype_ptr_materialized();
+        let proto = crate::value::js_nanbox_get_pointer(
+            crate::object::class_value::base_function_prototype(Some(ptr)),
+        ) as usize;
         if proto != 0 && proto != ptr {
             let key_hdr = crate::string::js_string_from_bytes(prop.as_ptr(), prop.len() as u32);
             let v = crate::object::js_object_get_field_by_name(
@@ -358,29 +401,61 @@ pub(crate) fn closure_get_dynamic_prop_keyed(
     // must be readable through any closure (`fn.property`, `boundFn.property`,
     // `Function.indicator`).
     let receiver = f64::from_bits(crate::value::js_nanbox_pointer(ptr as i64).to_bits());
-    // An async or generator function's [[Prototype]] is its kind's intrinsic
-    // (`%AsyncFunction.prototype%`, ...), whose chain reaches
-    // `%Function.prototype%`: the read is that object's [[Get]].
-    let kind_body = unsafe { (*(ptr as *const ClosureHeader)).info.as_ref() }.is_some_and(|info| {
-        info.flags & (crate::closure::FN_ASYNC | crate::closure::FN_GENERATOR) != 0
-    });
-    if kind_body
-        && crate::object::reified_function_method_name(prop).is_none()
-        && function_prototype_fallback_target(ptr, prop).is_some()
-    {
-        if let Some(kind_proto) = crate::object::generator_function_proto_of(ptr) {
-            if crate::value::js_nanbox_get_pointer(kind_proto) as usize != 0 {
-                let key = crate::string::canonical_key(prop.as_bytes());
-                return crate::proxy::js_reflect_get(
-                    kind_proto,
-                    crate::value::js_nanbox_string(key as i64),
-                    receiver,
-                );
-            }
-        }
+    // An async or generator function's [[Prototype]] is its kind's intrinsic:
+    // the read is that object's [[Get]].
+    if kind_prototype_continues(ptr, prop) {
+        return kind_prototype_get(ptr, prop, receiver);
     }
     function_prototype_inherited_get(ptr, prop, receiver)
         .unwrap_or(f64::from_bits(crate::value::TAG_UNDEFINED))
+}
+
+/// Does the read of `prop`, which `ptr`'s own lookup missed, continue at its
+/// body kind's intrinsic prototype (`%AsyncFunction.prototype%`,
+/// `%GeneratorFunction.prototype%`, `%AsyncGeneratorFunction.prototype%`)?
+/// The body's flags name the kind; whether a realm object is born yet never
+/// decides it. `prototype` continues for a body whose family lists none (an
+/// async one); a generator's is its own, made by the caller. `name`,
+/// `length`, `caller` and `arguments` are answered by the function arms.
+fn kind_prototype_continues(ptr: usize, prop: &str) -> bool {
+    // SAFETY: the caller proved `ptr` a live closure cell.
+    let flags = match unsafe { (*(ptr as *const ClosureHeader)).info.as_ref() } {
+        Some(info) => info.flags,
+        None => return false,
+    };
+    if flags & (crate::closure::FN_ASYNC | crate::closure::FN_GENERATOR) == 0 {
+        return false;
+    }
+    match prop {
+        "prototype" => {
+            flags & (crate::closure::FN_GENERATOR | crate::closure::FN_ASYNC_GENERATOR) == 0
+        }
+        "name" | "length" | "caller" | "arguments" => false,
+        _ => crate::object::reified_function_method_name(prop).is_none(),
+    }
+}
+
+/// `OrdinaryGet(prop, receiver)` on the kind intrinsic of `ptr`
+/// ([`kind_prototype_continues`]), building it on the program's first
+/// observation. The build allocates: the key is interned before it (`prop`
+/// may borrow a heap string) and the function, the key and the receiver are
+/// rooted across it. The answer is the whole read: nothing reads `ptr` or
+/// `prop` after it.
+#[cold]
+#[inline(never)]
+fn kind_prototype_get(ptr: usize, prop: &str, receiver: f64) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver = scope.root_nanbox_f64(receiver);
+    let function = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(ptr as i64));
+    let key = scope.root_nanbox_f64(crate::value::js_nanbox_string(
+        crate::string::canonical_key(prop.as_bytes()) as i64,
+    ));
+    let ptr = (function.get_nanbox_u64() & crate::value::POINTER_MASK) as usize;
+    let Some(kind_proto) = crate::object::generator_function_proto_of(ptr) else {
+        debug_assert!(false, "an async or generator body has a kind prototype");
+        return f64::from_bits(crate::value::TAG_UNDEFINED);
+    };
+    crate::proxy::js_reflect_get(kind_proto, key.get_nanbox_f64(), receiver.get_nanbox_f64())
 }
 
 /// The [[Get]] of `prop` on a function whose own lookup missed and whose
@@ -479,7 +554,10 @@ fn closure_proto_chain_get(
                 );
                 #[cfg(feature = "native-host-objects")]
                 if crate::gc::host_active() {
-                    let value = unsafe { crate::object::invoke_accessor_getter(acc.get, receiver.get_nanbox_f64()).bits() };
+                    let value = unsafe {
+                        crate::object::invoke_accessor_getter(acc.get, receiver.get_nanbox_f64())
+                            .bits()
+                    };
                     return Some(f64::from_bits(value));
                 }
                 let getter_bits = clone_closure_rebind_this(acc.get, receiver.get_nanbox_f64());
@@ -534,7 +612,9 @@ fn closure_proto_chain_get(
             }
             #[cfg(feature = "native-host-objects")]
             if crate::gc::host_active() {
-                let value = unsafe { crate::object::invoke_accessor_getter(acc.get, receiver.get_nanbox_f64()).bits() };
+                let value = unsafe {
+                    crate::object::invoke_accessor_getter(acc.get, receiver.get_nanbox_f64()).bits()
+                };
                 return Some(f64::from_bits(value));
             }
             let getter_bits = clone_closure_rebind_this(acc.get, receiver.get_nanbox_f64());
@@ -608,7 +688,9 @@ pub(crate) fn function_prototype_inherited_get(
         && !matches!(
             prop,
             "prototype" | "name" | "length" | "caller" | "arguments"
-        ) {
+        )
+        && crate::object::class_value::host_function_prototype(self_ptr).is_none()
+    {
         cold_materialize_function_prototype(self_ptr, receiver)
     } else {
         (self_ptr, receiver)
@@ -621,7 +703,8 @@ pub(crate) fn function_prototype_inherited_get(
         if acc.get != 0 {
             #[cfg(feature = "native-host-objects")]
             if crate::gc::host_active() {
-                let value = unsafe { crate::object::invoke_accessor_getter(acc.get, receiver).bits() };
+                let value =
+                    unsafe { crate::object::invoke_accessor_getter(acc.get, receiver).bits() };
                 return Some(f64::from_bits(value));
             }
             let getter =
@@ -682,7 +765,10 @@ pub(crate) fn function_prototype_fallback_target(ptr: usize, prop: &str) -> Opti
     // been built: %Function.prototype% does not exist yet, so no descriptor
     // can sit on it — and asking must not build the realm global (defining a
     // static on %Object% or a class function object would otherwise do so).
-    let proto_ptr = crate::array::function_prototype_addr();
+    let proto_ptr = match crate::object::class_value::host_function_prototype(ptr) {
+        Some(proto) => crate::value::js_nanbox_get_pointer(proto) as usize,
+        None => crate::array::function_prototype_addr(),
+    };
     if proto_ptr == 0 || proto_ptr == ptr || is_closure_ptr(proto_ptr) {
         return None;
     }

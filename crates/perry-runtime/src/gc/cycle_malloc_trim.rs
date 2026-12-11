@@ -10,9 +10,53 @@ pub(super) struct MallocTrimOutcome {
     pub(super) elapsed_us: u64,
 }
 
+thread_local! {
+    /// R-COMPLETION-OWES-PURGE: a full whose reclaim tail left its freed pages
+    /// to the allocator's delayed purge owes the trim + forced purge a
+    /// park-completed cycle gets; the next park pays it, once. One flag of this
+    /// collector thread's allocator maintenance, set at completion, cleared by
+    /// the park's purge.
+    static PARK_PURGE_OWED: Cell<bool> = const { Cell::new(false) };
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_MALLOC_TRIM_CALLS: Cell<usize> = const { Cell::new(0) };
+    /// Sabotage of R-COMPLETION-OWES-PURGE: completion owes nothing.
+    static TEST_PARK_PURGE_OWED_SABOTAGED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reclaim tail of a major whose allocator purge was not forced: the park
+/// owes it the forced one.
+pub(super) fn note_park_purge_owed() {
+    #[cfg(test)]
+    if TEST_PARK_PURGE_OWED_SABOTAGED.with(Cell::get) {
+        return;
+    }
+    PARK_PURGE_OWED.with(|owed| owed.set(true));
+}
+
+/// Whether a completed full still owes the park's purge.
+pub(super) fn park_purge_owed() -> bool {
+    PARK_PURGE_OWED.with(Cell::get)
+}
+
+/// The park's trim + forced purge (nobody is waiting): pays what a completed
+/// full owes and clears it.
+pub(super) fn park_trim_and_purge() {
+    PARK_PURGE_OWED.with(|owed| owed.set(false));
+    let _ = run_malloc_trim(GcProgressKind::NormalIncremental);
+    let _ = run_allocator_purge(true, true);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_park_purge_owed_for_test() {
+    PARK_PURGE_OWED.with(|owed| owed.set(false));
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_park_purge_owed_sabotaged(sabotaged: bool) {
+    TEST_PARK_PURGE_OWED_SABOTAGED.with(|s| s.set(sabotaged));
 }
 
 #[cfg(test)]
@@ -62,30 +106,42 @@ fn record_test_malloc_trim_executed() {
     TEST_MALLOC_TRIM_EXECUTED.with(|calls| calls.set(calls.get().saturating_add(1)));
 }
 
-/// Purge the allocator the process ACTUALLY allocates through.
+crate::perry_thread_local! {
+    /// A host's document restart (`perry_image_restart_v1`) owes one forced
+    /// purge: the host collection that follows frees what the restart
+    /// unhooked, and the end of that collection's post-trace returns every
+    /// free allocator page (`mi_collect(true)`) once. Ordinary host
+    /// collections keep the allocator's purge delay.
+    static RESTART_PURGE_OWED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The restart's half: the next host post-trace purges once.
+pub(crate) fn owe_purge_after_restart() {
+    RESTART_PURGE_OWED.with(|owed| owed.set(true));
+}
+
+/// The host post-trace's half: purge if a restart owes it, then disarm.
+#[cfg(feature = "external-gc")]
+pub(crate) fn pay_restart_purge() {
+    if RESTART_PURGE_OWED.with(|owed| owed.replace(false)) {
+        let _ = run_allocator_purge(true, true);
+    }
+}
+
+#[cfg(all(test, feature = "native-host-objects"))]
+pub(crate) fn restart_purge_owed() -> bool {
+    RESTART_PURGE_OWED.with(Cell::get)
+}
+
+/// Purges the allocator the process actually allocates through: mimalloc
+/// (`mi_collect`), which `lib.rs` installs as the global allocator on every
+/// 64-bit target and which [`run_malloc_trim`] does not reach. Runs only for
+/// major collections, at Reclaim outside the atomic tail.
 ///
-/// [`run_malloc_trim`] addresses glibc (`malloc_trim`) or the macOS malloc
-/// zones (`malloc_zone_pressure_relief`). Neither reaches mimalloc, which
-/// `lib.rs` installs as the `#[global_allocator]` on every 64-bit target — so
-/// on both production platforms the GC's hand-back step was trimming an
-/// allocator almost nothing in the process uses. Measured on the compiled
-/// claude-code TUI (Linux, idle): three explicit full collections each ran
-/// `malloc_trim(0)` in 16-23 us and moved RSS by 0 MB, while the same
-/// collection under `MIMALLOC_PURGE_DELAY=0` returned 318 MB. The collector
-/// was already freeing the memory; mimalloc was holding the pages.
-///
-/// `mi_collect` is the mimalloc equivalent. It runs at the same point as the
-/// trim (Reclaim, outside the atomic tail) and only for MAJOR collections.
-///
-/// `force` says whether the memory is owed back NOW. A full that somebody
-/// asked for (`gc()`, an emergency full, critical memory pressure, idle
-/// reclaim) passes `true`: `mi_collect(true)` decommits every free page at
-/// once. An ordinary full the heap's own growth started passes `false`:
-/// `mi_collect(false)` collects the heaps and runs the purges whose delay has
-/// expired, and the pages freed since then follow through mimalloc's own
-/// `purge_delay`. Forcing there decommitted, at every full, the pages the
-/// next allocation window faults straight back in (measured on an HTTP
-/// server with 23 fulls: 82 ms of reclaim pause and ~40k page faults).
+/// `force` says whether the memory is owed back now: a requested full (`gc()`,
+/// emergency, critical pressure, idle reclaim) decommits every free page; a
+/// growth-started full leaves recently freed pages to mimalloc's
+/// `purge_delay`, because the next allocation window faults them back in.
 ///
 /// Kill switch: `PERRY_GC_MALLOC_PURGE=0` (also `off`/`false`).
 #[inline(never)]
@@ -268,19 +324,25 @@ pub(crate) const fn mimalloc_purge_available() -> bool {
     cfg!(all(target_pointer_width = "64", feature = "alloc-mimalloc"))
 }
 
-/// Apple and Windows GC blocks are their own regions (`arena/region/apple.rs`,
-/// `arena/region/windows.rs`), so block allocation no longer passes through
+/// GC blocks are their own regions (`arena/region/apple.rs`,
+/// `arena/region/windows.rs`, the Linux reservation in
+/// `arena/region/reservation.rs`), so block allocation does not pass through
 /// mimalloc. mimalloc runs its deferred
 /// purges on its own allocation traffic, and GC block churn used to be much of
 /// it: freed collector and runtime memory then stayed dirty until the next
 /// full collection's [`run_allocator_purge`] (+5 MiB peak footprint on an
 /// Effect workload, where block allocations had been reusing that memory).
+/// On Linux the same holds: the Uint8Array stores and mark-stack pages a
+/// growth-paced full frees stayed resident until the next full whenever the
+/// minors between them did no large malloc traffic of their own (gcstress
+/// bursts: +50-110 MB peak RSS, all of it gone under
+/// `MIMALLOC_PURGE_DELAY=0`).
 ///
 /// Drain those purges when the GC heap grows by a fresh region, at most once
 /// per mimalloc's default purge delay on each thread, so memory freed since
 /// the last drain leaves the footprint before the heap takes new pages.
 /// `PERRY_GC_MALLOC_PURGE=0` disables this along with the cycle purge.
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
 pub(crate) fn purge_allocator_on_region_growth() {
     thread_local! {
         static LAST_REGION_GROWTH_PURGE: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -302,10 +364,10 @@ pub(crate) fn purge_allocator_on_region_growth() {
 }
 
 /// mimalloc's default `purge_delay`.
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
 const REGION_GROWTH_PURGE_INTERVAL: Duration = Duration::from_millis(10);
 
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
 fn region_growth_purge_due(last: &Cell<Option<Instant>>, now: Instant) -> bool {
     if last
         .get()
@@ -317,17 +379,17 @@ fn region_growth_purge_due(last: &Cell<Option<Instant>>, now: Instant) -> bool {
     true
 }
 
-#[cfg(all(test, any(target_vendor = "apple", windows)))]
+#[cfg(all(test, any(target_vendor = "apple", windows, target_os = "linux")))]
 thread_local! {
     static TEST_REGION_GROWTH_PURGE_CHECKS: Cell<usize> = const { Cell::new(0) };
 }
 
-#[cfg(all(test, any(target_vendor = "apple", windows)))]
+#[cfg(all(test, any(target_vendor = "apple", windows, target_os = "linux")))]
 pub(crate) fn test_region_growth_purge_checks() -> usize {
     TEST_REGION_GROWTH_PURGE_CHECKS.with(Cell::get)
 }
 
-#[cfg(all(test, any(target_vendor = "apple", windows)))]
+#[cfg(all(test, any(target_vendor = "apple", windows, target_os = "linux")))]
 mod region_growth_purge_tests {
     use super::*;
 

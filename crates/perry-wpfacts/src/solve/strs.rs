@@ -213,25 +213,30 @@ impl Model {
     /// has no entries. A prefix-and-free entry requires both boundaries
     /// and applies its exclusion mask only to the intervening characters.
     pub(crate) fn strs_can_spell(&self, set: StrSet, name: &str) -> bool {
-        set == STRS_ALL || self.str_atoms(set).iter().any(|&a| {
-            if !self.atom_is_mark(a) {
-                return self.atoms[a as usize] == name;
-            }
-            if let Some((p, e, s)) = self.atom_pfx_excl(a) {
-                return name.strip_prefix(p).and_then(|n| n.strip_suffix(s))
-                    .is_some_and(|mid| ascii_mask(mid) & e == 0);
-            }
-            if let Some((e, s)) = self.atom_excl(a) {
-                return name.strip_suffix(s).is_some_and(|head| ascii_mask(head) & e == 0);
-            }
-            if let Some(p) = self.atom_prefix(a) {
-                return name.starts_with(p);
-            }
-            if let Some(s) = self.atom_suffix(a) {
-                return name.ends_with(s);
-            }
-            self.atom_infix(a).is_none_or(|c| name.contains(c))
-        })
+        set == STRS_ALL
+            || self.str_atoms(set).iter().any(|&a| {
+                if !self.atom_is_mark(a) {
+                    return self.atoms[a as usize] == name;
+                }
+                if let Some((p, e, s)) = self.atom_pfx_excl(a) {
+                    return name
+                        .strip_prefix(p)
+                        .and_then(|n| n.strip_suffix(s))
+                        .is_some_and(|mid| ascii_mask(mid) & e == 0);
+                }
+                if let Some((e, s)) = self.atom_excl(a) {
+                    return name
+                        .strip_suffix(s)
+                        .is_some_and(|head| ascii_mask(head) & e == 0);
+                }
+                if let Some(p) = self.atom_prefix(a) {
+                    return name.starts_with(p);
+                }
+                if let Some(s) = self.atom_suffix(a) {
+                    return name.ends_with(s);
+                }
+                self.atom_infix(a).is_none_or(|c| name.contains(c))
+            })
     }
 
     /// The join (union) of two sets.
@@ -310,7 +315,8 @@ impl Model {
                 // Past the bound: any String, a reflective key's entry kept.
                 return if self.strs_reflective(a) || self.strs_reflective(b) {
                     self.reflective_key_strs()
-                } else if self.strs_can_spell(a, "prototype") || self.strs_can_spell(b, "prototype") {
+                } else if self.strs_can_spell(a, "prototype") || self.strs_can_spell(b, "prototype")
+                {
                     STRS_ALL
                 } else {
                     STRS_TOP
@@ -336,6 +342,61 @@ impl Model {
         node.strs = new;
         node.dstrs = true;
         true
+    }
+
+    /// Rule SYM-ID: joins `s` into `n`'s Symbol identities (`Node::syms`);
+    /// true when they grew. A union of atom sets, ⊤ (`STRS_TOP`, any
+    /// Symbol) absorbing; the atoms are program sites, finitely many.
+    pub(crate) fn join_syms(&mut self, n: NodeId, s: StrSet) -> bool {
+        let old = self.nodes[n as usize].syms;
+        let new = match (old, s) {
+            (o, x) if o == x || x == STRS_NONE => o,
+            (STRS_NONE, x) => x,
+            (o, x) if o < STRS_SET0 || x < STRS_SET0 => STRS_TOP,
+            (o, x) => {
+                let mut v = self.str_atoms(o).to_vec();
+                for &a in self.str_atoms(x) {
+                    if !v.contains(&a) {
+                        v.push(a);
+                    }
+                }
+                v.sort_unstable();
+                self.str_set(&v)
+            }
+        };
+        if new == old {
+            return false;
+        }
+        let node = &mut self.nodes[n as usize];
+        node.syms = new;
+        node.dsyms = true;
+        true
+    }
+
+    /// Rule SYM-ID: the property keys the Symbols of key node `n` name when
+    /// it may hold a Symbol and each is known (`Node::syms` an atom set);
+    /// `None` for no Symbol or one of unknown identity. Each Symbol names its
+    /// property under every spelling the model gives that property: the
+    /// `[util.inspect.custom]` hook's Symbol
+    /// (`Symbol.for("nodejs.util.inspect.custom")`, `INSPECT_CUSTOM_SF`) is
+    /// also the key HIR gives a class's `[inspect.custom]()` method and the
+    /// formatter's hook reads (`INSPECT_CUSTOM_METHOD`, perry-runtime
+    /// formatting.rs `inspect_custom_hook`: the own entry under that Symbol,
+    /// else the class method), as `key_may_name_str` matches the two for a
+    /// key shape.
+    pub(crate) fn known_syms(&mut self, n: NodeId) -> Option<Vec<Atom>> {
+        let node = &self.nodes[n as usize];
+        if node.prim & prim::SYMBOL == 0 || node.syms < STRS_SET0 {
+            return None;
+        }
+        let mut atoms = self.str_atoms(node.syms).to_vec();
+        if atoms
+            .iter()
+            .any(|&a| self.atoms[a as usize] == INSPECT_CUSTOM_SF)
+        {
+            atoms.push(self.atom(INSPECT_CUSTOM_METHOD));
+        }
+        Some(atoms)
     }
 
     /// Rule M3: the entry for "a string that starts with `p`" (a solver
@@ -812,9 +873,23 @@ impl Model {
     /// 7.1.19, 7.1.17): beside the Strings it may hold `undefined`, `null`
     /// and booleans, whose keys are the named "undefined", "null", "true"
     /// and "false" the `IdxKey` rule reads for them.
+    ///
+    /// Rule MIXED-KEY (ECMA-262 7.1.19 ToPropertyKey runs per value): a
+    /// Number or BigInt beside the Strings is ToString of one, a numeric
+    /// name, which the String entries never spell; the readers read that
+    /// part apart (`index_has_numeric_key`: the element and numeric-key
+    /// reads), as `Cons::StoreIndexed` writes it apart. So the String part
+    /// of a key that may also be a Number keeps its entries: `seen[k]` with
+    /// `k` a tuple element of Numbers and String constants reads those
+    /// names and the elements, never every member of the chain. A reader
+    /// that has no numeric part of its own (`define_shaped_key`) checks
+    /// the Number bits itself.
     pub(crate) fn key_entry_shapes(&mut self, n: NodeId) -> Option<Vec<(Atom, KeyShapeId)>> {
         let node = &self.nodes[n as usize];
-        let named = prim::STR | prim::BOOL | prim::NULL | prim::UNDEF;
+        let mut named = prim::STR | prim::BOOL | prim::NULL | prim::UNDEF;
+        if !self.mixed_key_sabotage {
+            named |= prim::NUM | prim::BIGINT;
+        }
         if node.prim & prim::STR == 0
             || node.prim & !named != 0
             || !node.pts.is_empty()
@@ -846,6 +921,17 @@ impl Model {
         // Rule K7: an infix entry names the keys of glob `*c*`.
         if let Some(c) = self.atom_infix(a) {
             return self.infix_shape(c);
+        }
+        // Rule EMPTY-PFX (EXCL-KEY): a PREFIX-AND-FREE entry `p X s` with
+        // `p` empty (rule CONST-AND-PARTS on `"" + x`, a template
+        // substitution, `String(x)`) is the exclusion entry `X s`: it names
+        // the keys rule EXCL-KEY names, not glob `*` (any key).
+        // `PERRY_FACTS_EMPTY_PFX=0` (sabotage): glob `*`.
+        if let Some(("", e, s)) = self.atom_pfx_excl(a).filter(|_| empty_pfx_exact()) {
+            if e != 0 || !s.is_empty() {
+                let s = s.to_string();
+                return self.free_shape(e, &s);
+            }
         }
         // A known prefix names its glob `p*`, and the elements and numeric
         // keys only when `p` may begin ToString of a Number
@@ -913,7 +999,10 @@ impl Model {
                 out.push((self.atoms[a as usize].clone(), true));
             }
         }
-        for (bit, text) in [prim::UNDEF, prim::NULL, prim::TRUE, prim::FALSE].into_iter().zip(NAMED_TEXTS) {
+        for (bit, text) in [prim::UNDEF, prim::NULL, prim::TRUE, prim::FALSE]
+            .into_iter()
+            .zip(NAMED_TEXTS)
+        {
             if x.prim & bit != 0 {
                 out.push((text.to_string(), false));
             }
@@ -930,7 +1019,11 @@ impl Model {
         }
         out.sort_unstable();
         out.dedup();
-        Some(if out.is_empty() { STRS_NONE } else { self.str_set(&out) })
+        Some(if out.is_empty() {
+            STRS_NONE
+        } else {
+            self.str_set(&out)
+        })
     }
 
     /// Rule PLUS-NAMED, ECMA-262 13.15.3 step 1.c (a String operand makes
@@ -1170,14 +1263,18 @@ impl Model {
             return;
         }
         let recv = self.node_l("objtag-recv");
-        for (i, k) in OBJECT_TAG_KEYS
-        .into_iter()
-        .enumerate()
-        {
+        for (i, k) in OBJECT_TAG_KEYS.into_iter().enumerate() {
             let key = Key::Named(self.atom(k));
             let dst = self.node_l("objtag-read");
             self.cons(dst, Cons::ObjTagProbe { t, key: i as u8 });
-            self.cons(recv, Cons::Load { key, dst });
+            self.cons(
+                recv,
+                Cons::Load {
+                    key,
+                    dst,
+                    region: self.read_region(),
+                },
+            );
         }
         self.add_tok(recv, t);
     }
@@ -2185,3 +2282,9 @@ fn str_to_integer(s: &str) -> i64 {
 #[cfg(test)]
 #[path = "strs_tests.rs"]
 mod tests;
+
+/// Rule EMPTY-PFX on (`PERRY_FACTS_EMPTY_PFX=0` turns it off: sabotage).
+fn empty_pfx_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_EMPTY_PFX").as_deref() != Ok("0"))
+}

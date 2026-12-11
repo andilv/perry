@@ -154,12 +154,9 @@ pub(crate) fn is_builtin_stream_method(value: f64, name: &str) -> bool {
         return false;
     }
     let info = unsafe { (*(raw as *const ClosureHeader)).info };
-    // The union of the readable, emitter and writable rows: every emitter row
-    // and the writable rows before `WRITABLE_OWN_ROWS` are readable rows
-    // (`stream_method_rows_cover_the_three_tables`), so 46 rows are compared,
-    // the identity first.
     super::readwrite::readable_methods()
         .into_iter()
+        .chain(super::readwrite::emitter_methods())
         .chain(
             super::readwrite::writable_methods()
                 .into_iter()
@@ -704,16 +701,29 @@ extern "C" fn ns_transform_write_done(
     if !data_js.is_undefined() && !data_js.is_null() {
         unsafe { crate::runtime_state_key!(b"push").call_value(stream.get_nanbox_f64(), &data, 1) };
     }
-    if crate::value::js_is_truthy(crate::runtime_state_key!(b"ended").read_value(readable.get_nanbox_f64())) != 0 {
-        unsafe { crate::process::tick_args::js_process_next_tick(callback.get_nanbox_u64() as i64, std::ptr::null()) };
-    } else if crate::value::js_is_truthy(crate::runtime_state_key!(b"ended").read_value(writable.get_nanbox_f64())) != 0
+    if crate::value::js_is_truthy(
+        crate::runtime_state_key!(b"ended").read_value(readable.get_nanbox_f64()),
+    ) != 0
+    {
+        unsafe {
+            crate::process::tick_args::js_process_next_tick(
+                callback.get_nanbox_u64() as i64,
+                std::ptr::null(),
+            )
+        };
+    } else if crate::value::js_is_truthy(
+        crate::runtime_state_key!(b"ended").read_value(writable.get_nanbox_f64()),
+    ) != 0
         || {
             let length = crate::runtime_state_key!(b"length").read_value(readable.get_nanbox_f64());
             crate::value::js_jsvalue_equals(previous.get_nanbox_f64(), length) != 0
         }
         || {
-            let length = scope.root_nanbox_f64(crate::runtime_state_key!(b"length").read_value(readable.get_nanbox_f64()));
-            let mark = crate::runtime_state_key!(b"highWaterMark").read_value(readable.get_nanbox_f64());
+            let length = scope.root_nanbox_f64(
+                crate::runtime_state_key!(b"length").read_value(readable.get_nanbox_f64()),
+            );
+            let mark =
+                crate::runtime_state_key!(b"highWaterMark").read_value(readable.get_nanbox_f64());
             crate::builtins::js_rel_lt(length.get_nanbox_f64(), mark).to_bits() == TAG_TRUE
         }
     {
@@ -738,9 +748,15 @@ extern "C" fn ns_transform_write3(
     let chunk = scope.root_nanbox_f64(chunk);
     let encoding = scope.root_nanbox_f64(encoding);
     let callback = scope.root_nanbox_f64(callback);
-    let readable = scope.root_nanbox_f64(crate::runtime_state_key!(b"_readableState").read_value(stream.get_nanbox_f64()));
-    let writable = scope.root_nanbox_f64(crate::runtime_state_key!(b"_writableState").read_value(stream.get_nanbox_f64()));
-    let length = scope.root_nanbox_f64(crate::runtime_state_key!(b"length").read_value(readable.get_nanbox_f64()));
+    let readable = scope.root_nanbox_f64(
+        crate::runtime_state_key!(b"_readableState").read_value(stream.get_nanbox_f64()),
+    );
+    let writable = scope.root_nanbox_f64(
+        crate::runtime_state_key!(b"_writableState").read_value(stream.get_nanbox_f64()),
+    );
+    let length = scope.root_nanbox_f64(
+        crate::runtime_state_key!(b"length").read_value(readable.get_nanbox_f64()),
+    );
     let transform = scope.root_nanbox_f64(
         crate::runtime_state_key!(b"_transform").read_value(stream.get_nanbox_f64()),
     );
@@ -998,7 +1014,7 @@ extern "C" fn stream_property_set(
 fn install_prop(layout: &layouts::NodePrototype, proto: *mut ObjectHeader, name: &str, prop: Prop) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let proto = scope.root_raw_mut_ptr(proto);
-    let get = scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(#[realm(realm_decl! { "node:stream.Duplex.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writable.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableBuffer.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableCorked.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableEnded.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableFinished.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableLength.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableNeedDrain.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Duplex.prototype.writableObjectMode.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.closed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.errored.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readable.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableAborted.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableBuffer.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableDidRead.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableEncoding.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableEnded.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableFlowing.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableLength.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Readable.prototype.readableObjectMode.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.closed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.errored.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writable.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableAborted.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableBuffer.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableCorked.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableEnded.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableFinished.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableLength.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableNeedDrain.<get>", provider = closure, capture = enum_property(Prop); "node:stream.Writable.prototype.writableObjectMode.<get>", provider = closure, capture = enum_property(Prop); })] export crate::node_stream::proto_methods::stream_property_get, 0; with_flags(crate::closure::FN_NON_CONSTRUCTOR)), 1));
+    let get = scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(#[realm(realm_decl! { "node:stream.Duplex.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Duplex.prototype.writable.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Duplex.prototype.writableBuffer.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(fresh(Array.prototype, elems = [unknown])) }; "node:stream.Duplex.prototype.writableCorked.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(num)) }; "node:stream.Duplex.prototype.writableEnded.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Duplex.prototype.writableFinished.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Duplex.prototype.writableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(num)) }; "node:stream.Duplex.prototype.writableLength.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(num)) }; "node:stream.Duplex.prototype.writableNeedDrain.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Duplex.prototype.writableObjectMode.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Readable.prototype.closed.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Readable.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Readable.prototype.errored.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(unknown | prim(null)) }; "node:stream.Readable.prototype.readable.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Readable.prototype.readableAborted.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Readable.prototype.readableBuffer.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(fresh(Array.prototype, elems = [unknown])) }; "node:stream.Readable.prototype.readableDidRead.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Readable.prototype.readableEncoding.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(str) | prim(null)) }; "node:stream.Readable.prototype.readableEnded.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Readable.prototype.readableFlowing.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool) | prim(null)) }; "node:stream.Readable.prototype.readableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(num)) }; "node:stream.Readable.prototype.readableLength.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(num)) }; "node:stream.Readable.prototype.readableObjectMode.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Writable.prototype.closed.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Writable.prototype.destroyed.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Writable.prototype.errored.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(unknown | prim(null)) }; "node:stream.Writable.prototype.writable.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Writable.prototype.writableAborted.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Writable.prototype.writableBuffer.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(fresh(Array.prototype, elems = [unknown])) }; "node:stream.Writable.prototype.writableCorked.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(num)) }; "node:stream.Writable.prototype.writableEnded.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Writable.prototype.writableFinished.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Writable.prototype.writableHighWaterMark.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(num)) }; "node:stream.Writable.prototype.writableLength.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(num)) }; "node:stream.Writable.prototype.writableNeedDrain.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; "node:stream.Writable.prototype.writableObjectMode.<get>", provider = closure, capture = enum_property(Prop), effects = { returns(prim(bool)) }; })] export crate::node_stream::proto_methods::stream_property_get, 0; with_flags(crate::closure::FN_NON_CONSTRUCTOR)), 1));
     get.with_mut_ptr::<ClosureHeader, _>(|c| js_closure_set_capture_f64(c, 0, prop as u8 as f64));
     let set_bits = if prop.settable().is_some() {
         let set =
@@ -1349,6 +1365,7 @@ mod stream_method_rows_tests {
         use super::super::readwrite::{emitter_methods, readable_methods, writable_methods};
         let scanned: Vec<_> = readable_methods()
             .into_iter()
+            .chain(emitter_methods())
             .chain(
                 writable_methods()
                     .into_iter()
@@ -1385,22 +1402,41 @@ mod transform_symbol_tests {
         crate::gc::initialize_runtime_fixture();
         let scope = crate::gc::RuntimeHandleScope::new();
         let opts = scope.root_nanbox_f64(crate::object::js_object_create(f64::from_bits(TAG_NULL)));
-        crate::runtime_state_key!(b"objectMode").write_value(opts.get_nanbox_f64(), f64::from_bits(TAG_TRUE));
+        crate::runtime_state_key!(b"objectMode")
+            .write_value(opts.get_nanbox_f64(), f64::from_bits(TAG_TRUE));
         crate::runtime_state_key!(b"highWaterMark").write_value(opts.get_nanbox_f64(), 1.0);
-        let stream = scope.root_nanbox_f64(crate::node_stream::js_node_stream_passthrough_new(opts.get_nanbox_f64()));
+        let stream = scope.root_nanbox_f64(crate::node_stream::js_node_stream_passthrough_new(
+            opts.get_nanbox_f64(),
+        ));
         let key = runtime_symbol_value(&NP_SYMBOL_TRANSFORM_CALLBACK);
-        let parked = || unsafe { crate::object::js_object_get_property_key(stream.get_nanbox_f64(), key) };
+        let parked =
+            || unsafe { crate::object::js_object_get_property_key(stream.get_nanbox_f64(), key) };
         let callback = scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(done, 0), 0));
-        let callback = scope.root_nanbox_f64(callback.with_mut_ptr(|p: *mut ClosureHeader| box_pointer(p.cast())));
+        let callback = scope
+            .root_nanbox_f64(callback.with_mut_ptr(|p: *mut ClosureHeader| box_pointer(p.cast())));
         CALLS.with(|n| n.set(0));
         assert_eq!(parked().to_bits(), TAG_NULL);
         unsafe {
-            let args = [1.0, f64::from_bits(TAG_UNDEFINED), callback.get_nanbox_f64()];
-            crate::runtime_state_key!(b"_write").call_value(stream.get_nanbox_f64(), args.as_ptr(), args.len());
+            let args = [
+                1.0,
+                f64::from_bits(TAG_UNDEFINED),
+                callback.get_nanbox_f64(),
+            ];
+            crate::runtime_state_key!(b"_write").call_value(
+                stream.get_nanbox_f64(),
+                args.as_ptr(),
+                args.len(),
+            );
         }
         assert_eq!(CALLS.with(Cell::get), 0);
         assert_eq!(parked().to_bits(), callback.get_nanbox_u64());
-        unsafe { crate::runtime_state_key!(b"_read").call_value(stream.get_nanbox_f64(), std::ptr::null(), 0) };
+        unsafe {
+            crate::runtime_state_key!(b"_read").call_value(
+                stream.get_nanbox_f64(),
+                std::ptr::null(),
+                0,
+            )
+        };
         assert_eq!(CALLS.with(Cell::get), 1);
         assert_eq!(parked().to_bits(), TAG_NULL);
     }

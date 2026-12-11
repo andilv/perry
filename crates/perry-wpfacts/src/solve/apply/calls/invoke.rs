@@ -22,18 +22,39 @@ impl Model {
                     self.with_b(|m| builtins::runtime_global_event(m, call));
                 }
                 for &t in toks {
+                    if self.past_work_bound() {
+                        return;
+                    }
+                    // R-TOP-ARM: a builtin beside ⊤ is the ⊤ arm here.
+                    if self.top_arm_skips(n, t, call) {
+                        continue;
+                    }
                     self.prov_tok(pv, t);
                     self.call_tok(call, t, None);
                 }
             }
             Cons::CallThis { call, this } => {
                 for &t in toks {
+                    if self.past_work_bound() {
+                        return;
+                    }
+                    if self.top_arm_skips(n, t, call) {
+                        continue;
+                    }
                     self.prov_tok(pv, t);
                     self.call_tok(call, t, Some(this));
                 }
             }
             Cons::New { call } => {
                 for &t in toks {
+                    if self.past_work_bound() {
+                        return;
+                    }
+                    // R-TOP-ARM at [[Construct]]: a builtin constructor
+                    // beside ⊤ makes no native instance here.
+                    if self.top_arm_skips(n, t, call) {
+                        continue;
+                    }
                     self.prov_tok(pv, t);
                     self.construct(call, t);
                 }
@@ -75,6 +96,17 @@ impl Model {
                 }
             }
             Cons::MCall { key, call } => {
+                // R-TOP-ARM: a receiver holding ⊤ makes the call's implicit
+                // callee ⊤ (`⊤.k` is ⊤): from now on no site of this call
+                // runs a builtin's native model, whichever member node it
+                // goes through (`top_arm_skips`). Set before this delta's
+                // receivers bind, never cleared (monotone).
+                if !self.topcallee_off
+                    && !self.calls[call as usize].top_recv
+                    && self.nodes[n as usize].pts.contains_tok(TOP)
+                {
+                    self.calls[call as usize].top_recv = true;
+                }
                 // The primitive kinds beside ⊤ add nothing to the call: the
                 // call of the unknown value escapes the arguments and returns
                 // ⊤ with every kind, which covers the primitive method's touch,
@@ -86,12 +118,22 @@ impl Model {
                     self.with_native(call, |m, call| builtins::prim_method(m, prim, key, call));
                 }
                 for &t in toks {
+                    // BOUND1 R-WORK: one receiver's call charges its own
+                    // steps past the replay's one per token: the bound is
+                    // checked per receiver (WBOUND), as in every receiver
+                    // loop of a call rule.
+                    if self.past_work_bound() {
+                        return;
+                    }
                     self.prov_tok(pv, t);
                     self.method_on(t, key, call);
                 }
             }
             Cons::Chain { origin, key, act } => {
                 for &p in toks {
+                    if self.past_work_bound() {
+                        return;
+                    }
                     self.prov_tok(pv, p);
                     self.chain_step(n, origin, p, key, act);
                 }

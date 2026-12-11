@@ -8,9 +8,14 @@ use super::*;
 
 pub(super) fn allocate(total: usize, align: usize) -> *mut u8 {
     // Existing collecting allocation contract; never hold an arena borrow
-    // while finishing a previously started non-moving cycle.
+    // across it.
+    //
+    // R-LARGE-BIRTH-LIVE (TRIGFULL1): an open budgeted full is not finished
+    // here. The birth is coloured (`init_young_header`: its bit, since a
+    // published extent records no TAMS) and is young, so that full neither
+    // sweeps nor promotes it (R-YOUNG-OUT); whatever it holds was reachable at
+    // the snapshot or born after it, so it owes the cycle no log.
     crate::gc::gc_check_trigger();
-    crate::gc::allocation_pacing::finish_cycle_before_large_birth();
     let size = extent_size(total);
     let data = super::block::block_pool_take(size).unwrap_or_else(|| unsafe {
         let data = super::region::map(Kind::LargeObject, size);
@@ -55,6 +60,7 @@ fn publish(data: *mut u8, size: usize, total: usize, align: usize) -> *mut u8 {
         extent_kind: Kind::LargeObject,
         data,
         size,
+        bump_end: crate::arena::bump_end_for(size),
         offset: 0,
         object_starts: new_object_start_bitmap(size),
         dead_cycles: 0,
@@ -283,10 +289,7 @@ fn finish(
             }
             let header = block.data.cast::<crate::gc::GcHeader>();
             let alive = live.map_or_else(
-                || {
-                    (*header).gc_flags & (crate::gc::GC_FLAG_MARKED | crate::gc::GC_FLAG_PINNED)
-                        != 0
-                },
+                || crate::gc::mark_state::is_marked_or_pinned(header),
                 |v| v.get(index).copied().unwrap_or(false),
             );
             let mut block = std::mem::replace(
@@ -295,8 +298,9 @@ fn finish(
                     extent_kind: Kind::NurseryBlock,
                     data: std::ptr::null_mut(),
                     size: 0,
+                    bump_end: 0,
                     offset: 0,
-                    object_starts: Box::new([]),
+                    object_starts: super::BlockMeta::default(),
                     dead_cycles: 0,
                     old_free_holes: false,
                     pinned_summary: false,
@@ -350,10 +354,10 @@ fn finish(
     stats
 }
 
-/// Capacity of a dedicated whole-cell extent is not small-copying runway.
-/// Legacy packed old large blocks remain included. Membership and layout,
-/// rather than storage kind alone, prove that one cell the young large space
-/// admits owns the whole block.
+/// Capacity of a young dedicated whole-cell extent is not small-copying
+/// runway. Old large extents, packed or whole-cell, are old data and stay
+/// included. Membership and layout, rather than storage kind alone, prove that
+/// one cell the young large space admits owns the whole block.
 pub(crate) fn copying_capacity_bytes() -> usize {
     fn dedicated(blocks: &[ArenaBlock]) -> usize {
         blocks
@@ -370,7 +374,12 @@ pub(crate) fn copying_capacity_bytes() -> usize {
             .map(|b| b.size)
             .sum()
     }
-    let leaves = ARENA.with(|a| unsafe { dedicated(&(*a.get()).blocks) })
-        + OLD_ARENA.with(|a| unsafe { dedicated(&(*a.get()).blocks) });
+    // Young leaves only. The arena trigger's base is armed from the gross
+    // total right after a nursery collection, when no young leaf remains
+    // (each one has died or been promoted), so subtracting the young ones
+    // leaves the base and this figure on one basis. A promoted leaf is old
+    // data like any other old cell; excluding it too would postpone the
+    // trigger by the whole standing large old set on every step.
+    let leaves = ARENA.with(|a| unsafe { dedicated(&(*a.get()).blocks) });
     arena_total_bytes().saturating_sub(leaves)
 }

@@ -151,6 +151,12 @@ pub(super) fn compile_module_entry(
     realm_reach: Option<&perry_hir::realm_reach::RealmReach>,
 ) -> Result<()> {
     let browser_eval = hir.browser_code_type.is_some();
+    // A native worker image (`--native-worker-image`) is the one browser image
+    // with per-agent module state: a browser Script entry with no dependency
+    // modules, started by its host once per worker agent through the browser
+    // entry, never Perry's worker entry ABI.
+    let native_worker_image =
+        is_native_worker_image(llmod, hir, is_entry, non_entry_module_prefixes.is_empty());
     if browser_eval {
         anyhow::ensure!(
             cfg!(feature = "native-frontend-host"),
@@ -164,7 +170,7 @@ pub(super) fn compile_module_entry(
         // runs inside the guarded initializer (worker, top-level await) and no
         // module is reached through a lazy `__init` (dynamic or deferred import).
         anyhow::ensure!(
-            !llmod.program_has_worker
+            (!llmod.program_has_worker || native_worker_image)
                 && !cross_module.program_has_tla
                 && !cross_module.is_dynamic_import_target
                 && cross_module.dynamic_import_path_to_prefix.is_empty()
@@ -185,13 +191,17 @@ pub(super) fn compile_module_entry(
     // executable. The variable name stays for diff hygiene with the
     // historical dylib-only branches downstream.
     let is_dylib = output_type == "dylib" || output_type == "staticlib";
+    // A worker image is force-loaded into its host link next to the
+    // application image, which owns the one anchor; nothing pulls its members
+    // in by name, and its installer object defines no anchor (WIMG4).
     let has_native_staticlib_anchor =
-        staticlib_asset_anchor_enabled(output_type, &llmod.target_triple);
+        staticlib_asset_anchor_enabled(output_type, &llmod.target_triple) && !native_worker_image;
 
     // A worker evaluates the program entry as a module on its own thread.
     // Share the ordinary initializer (including its per-thread guard and
     // dependency walk) with main instead of giving the entry a no-op stub.
-    let entry_in_init = is_entry && (llmod.program_has_worker || cross_module.program_has_tla);
+    let entry_in_init = is_entry
+        && ((llmod.program_has_worker && !native_worker_image) || cross_module.program_has_tla);
     // Image run (`PERRY_SNAP_IMAGE_RUN` set while compiling): a plain program
     // only; one with top-level await or a worker has no image.
     let snap_image = crate::stubs::snap_image_run() && !entry_in_init;
@@ -544,19 +554,34 @@ pub(super) fn compile_module_entry(
         } else {
             Vec::new()
         };
-        llmod.add_raw_global("@perry_static_seeds = external constant i8".to_string());
+        let dynamic_layouts = crate::layout_ordinals::current_plan().dynamic_layouts;
+        if dynamic_layouts {
+            // No seed unit: the image names the runtime's empty program table.
+            llmod.add_raw_global(format!(
+                "@{} = external constant i8",
+                perry_abi::EMPTY_PROGRAM_TABLE_SYMBOL
+            ));
+        } else {
+            llmod.add_raw_global("@perry_static_seeds = external constant i8".to_string());
+        }
         // A library image names its layout image with a stable external symbol
         // (`perry_program_layout_image_v1`): a host that initializes the runtime
         // before `perry_module_init` binds it with `js_gc_init_with_layouts`
-        // before any runtime state exists. An executable keeps it private.
-        let layout_image = if is_dylib {
+        // before any runtime state exists. An executable keeps it private, and
+        // so does a dynamic-layout image: it is catalog-only, the host binds
+        // the one application image that owns the program rows.
+        let layout_image = if is_dylib && !dynamic_layouts {
             "perry_program_layout_image_v1"
         } else {
             "perry_layout_image"
         };
         llmod.add_raw_global(format!(
             "@{layout_image} = {} constant {{ i32, i32, i32, i32, ptr }} {}, align 8",
-            if is_dylib { "" } else { "private" },
+            if is_dylib && !dynamic_layouts {
+                ""
+            } else {
+                "private"
+            },
             crate::layout_ordinals::current_plan().image_initializer()
         ));
         let layout_image_ref = format!("@{layout_image}");
@@ -571,7 +596,10 @@ pub(super) fn compile_module_entry(
                     .map_err(|error| anyhow::anyhow!("runtime layouts: {error}"))?
             }
             None => {
-                crate::codegen::realm_image::layouts::define_unreached_runtime_layouts(llmod, |_| false);
+                crate::codegen::realm_image::layouts::define_unreached_runtime_layouts(
+                    llmod,
+                    |_| false,
+                );
                 Vec::new()
             }
         };
@@ -609,6 +637,7 @@ pub(super) fn compile_module_entry(
                 std::env::var("PERRY_ENTRY_SYMBOL").unwrap_or_else(|_| "main".to_string());
             llmod.define_function(&entry_name, I32, vec![])
         };
+        main.startup = true;
         main.add_pre_return_void_call("js_typed_feedback_maybe_dump_trace");
         let _ = main.create_block("entry");
         if has_native_staticlib_anchor {
@@ -831,14 +860,22 @@ pub(super) fn compile_module_entry(
             // assignment — leaving a FakeAsyncLocalStorage that throws
             // Next error E504 on the first request.
             //
-            // Emitted ONLY for Next.js-shaped programs (the wall-54
-            // `.next/server/**` path-init list is non-empty). Node itself has
-            // NO `globalThis.AsyncLocalStorage` — Next's baseline assigns it
-            // at runtime — so seeding unconditionally diverges from node for
+            // Emitted ONLY for Next.js-shaped programs: a module of the
+            // program lies under `.next/server/**`. Node itself has NO
+            // `globalThis.AsyncLocalStorage` — Next's baseline assigns it at
+            // runtime — so seeding unconditionally diverges from node for
             // ordinary programs AND installs the async_hooks surface at every
             // program's entry (the native-ABI proof workload's write-barrier
-            // budget went 8 → 7921 on exactly that).
-            if !nextjs_path_inits.is_empty() {
+            // budget went 8 → 7921 on exactly that). The path-init list alone
+            // is not the test: it also holds every `perry.compilePackages`
+            // module, and the auto default compiles every installed package,
+            // so any program with an npm dependency would be seeded and build
+            // the whole realm at startup.
+            if cross_module
+                .nextjs_path_init_modules
+                .iter()
+                .any(|(path, _)| super::is_nextjs_runtime_module(std::path::Path::new(path)))
+            {
                 blk.call_void("js_globalthis_seed_async_local_storage", &[]);
             }
             // #8040: record the path->init addresses BEFORE the eager init
@@ -1067,6 +1104,7 @@ pub(super) fn compile_module_entry(
             numeric_order_ready: Default::default(),
             program_has_worker: cross_module.program_has_worker,
             program_has_tla: cross_module.program_has_tla,
+            program_may_register_loader_hooks: cross_module.program_may_register_loader_hooks,
             program_has_thread_agents: cross_module.program_has_thread_agents,
             func: main,
             module_slug: crate::expr::native_region_slug(strings.module_prefix()),
@@ -1174,7 +1212,7 @@ pub(super) fn compile_module_entry(
             contents_stable_bindings: &cross_module.contents_stable_bindings,
             loop_pushed_arrays: &cross_module.loop_pushed_arrays,
             pushed_array_birth: 0,
-            string_length_read_of: None,
+            non_escaping_read_of: None,
             closure_rest_params,
             local_closure_func_ids: HashMap::new(),
             guard_free_closure_bindings: std::collections::HashSet::new(),
@@ -1205,11 +1243,13 @@ pub(super) fn compile_module_entry(
             fixed_generator_funcs: &cross_module.fixed_generator_funcs,
             async_step_closures: &cross_module.async_step_closures,
             funcs_reading_dynamic_this: &cross_module.funcs_reading_dynamic_this,
+            funcs_counting_arguments: &cross_module.funcs_counting_arguments,
             type_aliases: &cross_module.type_aliases,
             imported_func_param_counts: &cross_module.imported_func_param_counts,
             imported_func_has_rest: &cross_module.imported_func_has_rest,
             imported_func_synthetic_arguments: &cross_module.imported_func_synthetic_arguments,
             imported_func_rest_and_arguments: &cross_module.imported_func_rest_and_arguments,
+            imported_func_receivers: &cross_module.imported_func_receivers,
             method_param_counts: &cross_module.method_param_counts,
             method_has_rest: &cross_module.method_has_rest,
             method_has_synthetic_arguments: &cross_module.method_has_synthetic_arguments,
@@ -1291,6 +1331,7 @@ pub(super) fn compile_module_entry(
             typed_methods: &cross_module.typed_methods,
             typed_element_locals: std::collections::HashSet::new(),
             create_families: Default::default(),
+            map_kind_arm: false,
             class_guard_window: None,
             map_entry_fusion: Default::default(),
             i1_local_slots: HashMap::new(),
@@ -1867,3 +1908,19 @@ fn staticlib_asset_anchor_enabled(output_type: &str, target_triple: &str) -> boo
 
 #[cfg(test)]
 mod tests;
+
+/// A native worker image (--native-worker-image): the one browser image with
+/// per-agent module state. It defines no module initializer, so its readiness
+/// guard is defined with the readiness probe.
+pub(super) fn is_native_worker_image(
+    llmod: &LlModule,
+    hir: &perry_hir::Module,
+    is_entry: bool,
+    no_dependency_modules: bool,
+) -> bool {
+    hir.browser_code_type == Some(perry_hir::BrowserCodeType::Script)
+        && llmod.program_has_worker
+        && is_entry
+        && no_dependency_modules
+        && crate::codegen::worker_entries().is_empty()
+}

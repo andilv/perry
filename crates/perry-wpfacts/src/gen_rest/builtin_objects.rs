@@ -49,6 +49,26 @@ impl<'a> Gen<'a> {
     pub(super) fn expr_rest_builtin_objects(&mut self, fx: &Fx, e: &Expr) -> NodeId {
         let mi = fx.module;
         match e {
+            // Rule R-SPAWN: a `child_process` function the HIR lowers to its
+            // own construct is the call of that function's realm value, as
+            // a call through the module object is (`child_process_call`).
+            Expr::ChildProcessExecSync { .. }
+            | Expr::ChildProcessSpawnSync { .. }
+            | Expr::ChildProcessSpawn { .. }
+            | Expr::ChildProcessFork { .. }
+            | Expr::ChildProcessExec { .. }
+            | Expr::ChildProcessExecFile { .. }
+            | Expr::ChildProcessExecFileSync { .. }
+                if !self.m.spawn_off =>
+            {
+                match self.child_process_call(fx, e) {
+                    Some(ret) => ret,
+                    None => {
+                        let name = variant_name(e);
+                        self.fail_closed(fx, e, &name)
+                    }
+                }
+            }
             // ------------------------------------------- builtin objects
             // ECMA-262 26.1.1.1: the WeakRef keeps its target in
             // [[WeakRefTarget]], the slot the realm declarations of the
@@ -152,12 +172,13 @@ impl<'a> Gen<'a> {
                 let on = self.expr(fx, o);
                 let kn = self.expr(fx, k);
                 let r = self.m.reason("E5 Object.defineProperty");
+                let ext = self.sync_region();
                 self.m.cons(
                     kn,
                     Cons::Implicit {
                         reason: r,
                         proto: Protocol::ToPrimitive,
-                        region: self.m.thrown,
+                        region: ext,
                     },
                 );
                 let key = self.const_key(mi, k);
@@ -254,6 +275,7 @@ impl<'a> Gen<'a> {
                     native_parent: None,
                     accessor_keys: vec![],
                     has_computed_members: true,
+                    named_writes: false,
                     field_init: None,
                     proto_members: vec![],
                     parent_value: None,
@@ -270,8 +292,39 @@ impl<'a> Gen<'a> {
                 let n = self.tok_node(t);
                 if let Some(props) = props {
                     let pv = self.expr(fx, props);
-                    let descs = self.load(pv, Key::any());
-                    self.define_property(fx, n, None, descs, r, false, [None, None], None, false);
+                    if crate::builtins::object_statics::create_props_rule() {
+                        // Rule CREATE-PROPS: 20.1.2.2 step 3 is
+                        // ObjectDefineProperties(obj, Properties) (20.1.2.3.1),
+                        // `Object.defineProperties` on the object made here:
+                        // a map of exactly known keys defines each by its
+                        // descriptor (`Cons::DefineAll`).
+                        let descs = self.tmp("own-descriptors");
+                        let reads = self.descriptor_reads(descs);
+                        let site =
+                            self.store_site(fx.module, fx.f, "defineProperty".into(), None, false);
+                        crate::builtins::object_statics::define_all(
+                            &mut self.m,
+                            n,
+                            pv,
+                            descs,
+                            reads,
+                            site,
+                            r,
+                        );
+                    } else {
+                        let descs = self.load(pv, Key::any());
+                        self.define_property(
+                            fx,
+                            n,
+                            None,
+                            descs,
+                            r,
+                            false,
+                            [None, None],
+                            None,
+                            false,
+                        );
+                    }
                 }
                 n
             }
@@ -331,12 +384,13 @@ impl<'a> Gen<'a> {
                 // The stringify itself, as its own arm makes it.
                 let r = self.m.reason("JSON.stringify value");
                 let v = self.expr(fx, x);
+                let ext = self.sync_region();
                 self.m.cons(
                     v,
                     Cons::Implicit {
                         reason: r,
                         proto: Protocol::Json,
-                        region: self.m.thrown,
+                        region: ext,
                     },
                 );
                 let _ = self.prim_op(
@@ -424,12 +478,13 @@ impl<'a> Gen<'a> {
                 let out = if replaced && !ks.is_empty() {
                     let r = self.m.reason("JSON.stringify value");
                     let v = self.expr(fx, ks[0]);
+                    let ext = self.sync_region();
                     self.m.cons(
                         v,
                         Cons::Implicit {
                             reason: r,
                             proto: Protocol::Json,
-                            region: self.m.thrown,
+                            region: ext,
                         },
                     );
                     self.m.identity(v, IdentityRoute::JsonReplacer);
@@ -556,12 +611,13 @@ impl<'a> Gen<'a> {
                         }
                     }
                     let r = self.m.reason("typed-array source");
+                    let ext = self.sync_region();
                     self.m.cons(
                         v,
                         Cons::Implicit {
                             reason: r,
                             proto: Protocol::Any,
-                            region: self.m.thrown,
+                            region: ext,
                         },
                     );
                     self.m.cons(v, Cons::ShareBuffer { ta: t });
@@ -619,12 +675,13 @@ impl<'a> Gen<'a> {
                 // The copy keeps the sharing of what it copies.
                 self.m.identity(v, IdentityRoute::Clone);
                 let r = self.m.reason("structuredClone source");
+                let ext = self.sync_region();
                 self.m.cons(
                     v,
                     Cons::Implicit {
                         reason: r,
                         proto: Protocol::Clone,
-                        region: self.m.thrown,
+                        region: ext,
                     },
                 );
                 let o = self.expr(fx, options);
@@ -755,7 +812,7 @@ impl<'a> Gen<'a> {
                 };
                 let err = err.unwrap_or(arg);
                 self.m.edge(rj, err);
-                self.m.edge(self.thrown, err);
+                self.m.edge(self.m.caught, err);
                 let b = self.prim_node(prim::BOOL);
                 self.async_callback(s, vec![arg, b])
             }
@@ -764,19 +821,34 @@ impl<'a> Gen<'a> {
                 step_closure,
             } => {
                 // On admission the awaited value (promise unwrapped) is the
-                // expression's result, which the step uses as its next resume
-                // value; a decline yields the TDZ sentinel, never observed.
+                // expression's result; a decline yields the TDZ sentinel,
+                // which the step stores and `AsyncStepDeclined` reads back:
+                // the result is the settled value or the sentinel
+                // (`prim::DECLINED`, no Number: the binding takes no int32,
+                // Number or i32 slot claim). The step's next resume value is
+                // the settled value alone, read through `AsyncStepAdmitted`.
                 // It admits only a primitive or a fulfilled native promise
                 // (`js_async_step_resume_now`, P4), so it never rejects and
                 // calls no `then`: a rejected or pending promise declines to
                 // the `AsyncStepChain`, which carries its reason.
                 let v = self.expr(fx, value);
                 let _ = self.expr(fx, step_closure);
-                self.settled_now(v)
+                let out = self.settled_now(v);
+                if !self.m.declined_sabotage {
+                    self.m.add_prim(out, prim::DECLINED);
+                }
+                out
             }
             Expr::AsyncStepDeclined(e) => {
                 let _ = self.expr(fx, e);
                 self.prim_node(prim::BOOL)
+            }
+            // The not-declined branch's read of the probe's result: the
+            // settled value of the probe's operand, without the sentinel.
+            Expr::AsyncStepAdmitted { resumed, awaited } => {
+                let _ = self.expr(fx, resumed);
+                let v = self.expr(fx, awaited);
+                self.settled_now(v)
             }
             Expr::AsyncStepDone {
                 value,
@@ -806,7 +878,7 @@ impl<'a> Gen<'a> {
                 let v = self.expr(fx, value);
                 let arg = self.tmp("gen-arg");
                 self.m.edge(v, arg);
-                self.m.edge(self.thrown, arg);
+                self.m.edge(self.m.caught, arg);
                 let b = self.prim_node(prim::BOOL);
                 let r = self.async_callback(s, vec![arg, b]);
                 let p = self.promise_of(mi, r);
@@ -896,18 +968,10 @@ impl<'a> Gen<'a> {
                 self.m.edge(ex, reason);
                 p
             }
-            // `new Worker(filename, options)` (node:worker_threads Worker;
-            // an eval-mode Worker runs JS SOURCE and stays unmodeled above:
-            // CLOSED-WORLD PREMISE: no eval / dynamic code). The worker
-            // module is a program module run in its own agent with its own
-            // realm; the construct shares no value with it: the filename is
-            // converted to a string (a URL: ToString, its href), each option
-            // is read by [[Get]] (getters run), workerData / argv / env are
-            // cloned (StructuredSerialize reads their values recursively,
-            // getters run; argv and env values are string-coerced),
-            // transferList items are detached. The result is a fresh host
-            // Worker object: no program alias, never a realm global; its
-            // members are host members the model does not describe.
+            // `new Worker(filename, options)` (node:worker_threads Worker):
+            // the W-HOST construct (`builtins::worker_filename`,
+            // `worker_options`, `worker_host`); the result is a fresh host
+            // Worker object: no program alias, never a realm global.
             Expr::WorkerNew {
                 filename,
                 options,
@@ -915,49 +979,12 @@ impl<'a> Gen<'a> {
                 ..
             } => {
                 let f = self.expr(fx, filename);
-                let rf = self.m.reason("Worker filename");
-                self.m.cons(
-                    f,
-                    Cons::Implicit {
-                        reason: rf,
-                        proto: Protocol::ToPrimitive,
-                        region: self.m.thrown,
-                    },
-                );
+                let region = self.m.thrown;
+                crate::builtins::worker_filename(&mut GenWorker(self), f, region);
                 if let Some(o) = options {
                     let o = self.expr(fx, o);
-                    let opt = self.load(o, Key::any());
-                    let rc = self.m.reason("Worker option cloned");
-                    self.m.cons(
-                        opt,
-                        Cons::Implicit {
-                            reason: rc,
-                            proto: Protocol::Clone,
-                            region: self.m.thrown,
-                        },
-                    );
-                    let item = self.load(opt, Key::any());
-                    let rs = self.m.reason("Worker argv/env value");
-                    self.m.cons(
-                        item,
-                        Cons::Implicit {
-                            reason: rs,
-                            proto: Protocol::ToPrimitive,
-                            region: self.m.thrown,
-                        },
-                    );
-                    let rb = self.m.reason("B3 transfer list");
-                    self.m.cons(
-                        item,
-                        Cons::Hard {
-                            kind: Hard::B3Transfer,
-                            reason: rb,
-                        },
-                    );
+                    crate::builtins::worker_options(&mut GenWorker(self), o, region);
                 }
-                // W-HOST: the Worker is a fresh host object no unknown code
-                // holds; the runtime only calls the listeners the program
-                // installed on it (`worker_host`).
                 let (t, n) = self.bobj(mi, "Worker");
                 self.worker_host(mi, t, n);
                 n
@@ -1244,22 +1271,6 @@ impl<'a> Gen<'a> {
         tree
     }
 
-    /// W-HOST: a message's event: a MessageEvent (perry-runtime
-    /// event_target/message_event.rs `delivery`, `delivery_with_ports`),
-    /// [[Prototype]] %MessageEvent.prototype% -> %Event.prototype%, no own
-    /// property; its `data` getter returns its [[data]] slot, the clone
-    /// `tree`. Its `ports` stay the generic MessagePort path.
-    fn message_event(&mut self, mi: u32, tree: &[Tok]) -> Tok {
-        let (mev, _) = self.bobj(mi, "MessageEvent.prototype");
-        let da = crate::builtins::worker_slot_atom(&mut self.m, "data");
-        let data = self.m.field_r(mev, da);
-        self.m.add_prim(data, prim::ALL);
-        for &x in tree {
-            self.m.add_tok(data, x);
-        }
-        mev
-    }
-
     /// RTREAD14 (owner 2026-11-23 Phase B, 2026-11-24 RUNTIME_GLOBAL_READS):
     /// what the runtime does with a value it reads from the global object by
     /// name. Every such read is the Worker global's handler
@@ -1332,68 +1343,38 @@ impl<'a> Gen<'a> {
     ///
     /// Listener registration and `postMessage` are the Worker methods of
     /// `bobj_method` (builtins/collections/builtin_objects.rs `worker_method`).
+    /// The births are this site's; the rest is `builtins::worker_host`.
     fn worker_host(&mut self, mi: u32, t: Tok, n: NodeId) {
         let tree = self.message_clone_tree(mi);
-        let pa = crate::builtins::worker_slot_atom(&mut self.m, "WorkerPayload");
-        let payload = self.m.field_r(t, pa);
+        let payload = self.tmp("worker-payload");
         self.m.add_prim(payload, prim::ALL);
         for &x in &tree {
             self.m.add_tok(payload, x);
         }
-        let mev = self.message_event(mi, &tree);
-        // HOSTEV: any other event (`error`, `messageerror`, `exit`) is the
-        // plain object of perry-stdlib worker_threads.rs `event_object`
-        // (Object.prototype): exactly the own data fields `type` (the event
-        // name), `target` and `currentTarget` (the Worker),
-        // `defaultPrevented` (false) and `constructor`, a fresh plain object
-        // whose one own field `name` is "Event". No clone value reaches it
-        // (worker_pump.rs hands `data` to the "message" event only), so a
-        // read of any other key (`e.data`) is the Object.prototype chain.
+        let (mev, _) = self.bobj(mi, "MessageEvent.prototype");
         let (ev, _) = self.bobj(mi, "hostrecord");
         let (ctor, _) = self.bobj(mi, "hostrecord");
-        let na = self.m.atom("name");
-        let name = self.m.field(ctor, na);
-        self.m.add_prim(name, prim::STR);
-        for (k, p, v) in [
-            ("type", prim::STR, None),
-            ("target", 0, Some(t)),
-            ("currentTarget", 0, Some(t)),
-            ("defaultPrevented", prim::FALSE, None),
-            ("constructor", 0, Some(ctor)),
-        ] {
-            let a = self.m.atom(k);
-            let f = self.m.field(ev, a);
-            if p != 0 {
-                self.m.add_prim(f, p);
-            }
-            if let Some(v) = v {
-                self.m.add_tok(f, v);
-            }
-        }
-        let ea = crate::builtins::worker_slot_atom(&mut self.m, "WorkerEvent");
-        let evn = self.m.field_r(t, ea);
-        self.m.add_tok(evn, mev);
-        self.m.add_tok(evn, ev);
-        let host = self.m.host_report;
-        let any = self.m.field_any(t);
-        for k in ["onmessage", "onerror", "onmessageerror"] {
-            let a = self.m.atom(k);
-            let f = self.m.field_r(t, a);
-            let arg = self.tok_node(if k == "onmessage" { mev } else { ev });
-            let (id, _) = self.new_call(ThisArg::Node(n), vec![arg], vec![]);
-            self.m.calls[id as usize].region = host;
-            self.m.cons(f, Cons::Call { call: id });
-            self.m.cons(any, Cons::Call { call: id });
-        }
-        let p = self.m.tok(TokKind::Builtin(BuiltinNs::Process));
-        let pn = self.tok_node(p);
-        let name = self.m.node_l("worker-event-name");
-        self.m.add_prim(name, prim::STR);
-        let (emit, _) = self.new_call(ThisArg::Node(pn), vec![name, n], vec![]);
-        let (tick, _) = self.new_call(ThisArg::Node(pn), vec![n], vec![]);
-        self.m.calls[emit as usize].region = host;
-        self.m.calls[tick as usize].region = host;
-        crate::builtins::process_worker_event(&mut self.m, n, emit, tick);
+        crate::builtins::worker_host(&mut GenWorker(self), t, n, payload, mev, ev, ctor);
+    }
+}
+
+/// The generator's construct site of rule W-HOST (`Expr::WorkerNew`):
+/// nodes of the current function, host calls of the generator.
+struct GenWorker<'g, 'a>(&'g mut Gen<'a>);
+
+impl crate::builtins::WorkerSite for GenWorker<'_, '_> {
+    fn model(&mut self) -> &mut Model {
+        &mut self.0.m
+    }
+
+    fn node(&mut self, what: &'static str) -> NodeId {
+        self.0.tmp(what)
+    }
+
+    fn host_call(&mut self, this: ThisArg, args: Vec<NodeId>, _disc: u32) -> CallId {
+        let (id, _) = self.0.new_call(this, args, vec![]);
+        self.0.m.calls[id as usize].region = self.0.m.host_report;
+        id
     }
 }
 
@@ -1415,5 +1396,91 @@ fn json_rt_operands(text: &Expr) -> Option<(&Expr, Vec<&Expr>)> {
         }
         Expr::JsonStringifyFull(x, r, s) if nullish(r) => Some((x, vec![&**r, &**s])),
         _ => None,
+    }
+}
+
+impl<'a> Gen<'a> {
+    /// Rule R-SPAWN (lane SPAWN1): `spawn(file, args, options)` and its
+    /// siblings, which the HIR lowers to `Expr::ChildProcessSpawn` ... with
+    /// the operands in the call's argument order (codegen passes them to the
+    /// runtime body in that order, perry-codegen expr/child_proc.rs). The
+    /// construct is the call of the module member's realm value with those
+    /// arguments, `this` undefined: what the member's declaration says
+    /// (perry-runtime child_process/exec.rs, node lib/child_process.js) is
+    /// what it does. `None` when the member declares nothing: the
+    /// construct fails closed, its operands untouched so far.
+    fn child_process_call(&mut self, fx: &Fx, e: &Expr) -> Option<NodeId> {
+        let (method, ops): (&str, Vec<Option<&Expr>>) = match e {
+            Expr::ChildProcessExecSync { command, options } => {
+                ("execSync", vec![Some(&**command), options.as_deref()])
+            }
+            Expr::ChildProcessSpawnSync {
+                command,
+                args,
+                options,
+            } => (
+                "spawnSync",
+                vec![Some(&**command), args.as_deref(), options.as_deref()],
+            ),
+            Expr::ChildProcessSpawn {
+                command,
+                args,
+                options,
+            } => (
+                "spawn",
+                vec![Some(&**command), args.as_deref(), options.as_deref()],
+            ),
+            Expr::ChildProcessFork {
+                module,
+                args,
+                options,
+            } => (
+                "fork",
+                vec![Some(&**module), args.as_deref(), options.as_deref()],
+            ),
+            Expr::ChildProcessExec {
+                command,
+                options,
+                callback,
+            } => (
+                "exec",
+                vec![Some(&**command), options.as_deref(), callback.as_deref()],
+            ),
+            Expr::ChildProcessExecFile {
+                file,
+                args,
+                options,
+                callback,
+            } => (
+                "execFile",
+                vec![
+                    Some(&**file),
+                    args.as_deref(),
+                    options.as_deref(),
+                    callback.as_deref(),
+                ],
+            ),
+            Expr::ChildProcessExecFileSync {
+                file,
+                args,
+                options,
+            } => (
+                "execFileSync",
+                vec![Some(&**file), args.as_deref(), options.as_deref()],
+            ),
+            _ => return None,
+        };
+        let t = self.namespace_member_callee("child_process", method)?;
+        // The lowering fills the operands from the call's arguments in
+        // order: the present ones are the arguments.
+        let a: Vec<NodeId> = ops
+            .into_iter()
+            .map_while(|o| o)
+            .map(|o| self.expr(fx, o))
+            .collect();
+        let callee = self.tok_node(t);
+        let (call, ret) = self.new_call(ThisArg::Undef, a, vec![]);
+        self.m.cons(callee, Cons::Call { call });
+        Some(ret)
     }
 }

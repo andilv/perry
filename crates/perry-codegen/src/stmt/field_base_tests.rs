@@ -155,6 +155,7 @@ fn ir(rep: FactsRep) -> String {
                 ta_kind: None,
                 declared: false,
                 reserved: false,
+                adds_past_hole: false,
                 fns: Vec::new(),
                 classes: Vec::new(),
                 nullable: false,
@@ -250,6 +251,35 @@ fn a_loop_whose_every_iteration_reads_the_board_holds_its_base() {
         .skip(1)
         .any(|tail| tail.contains("js_array_live_head"));
     assert!(after_poll, "refresh after the poll\n{f}");
+}
+
+/// Check mode (`PERRY_VERIFY_FACTS=1 cargo test`): the witness resolves the
+/// fresh read through `js_array_forwarded_head`, which never materializes a
+/// lazy array, and not through `js_array_live_head`. Unset: no witness.
+#[test]
+fn the_check_mode_witness_resolves_forwarding_without_materializing() {
+    let ir = ir(FactsRep::Arr(GROWABLE));
+    let f = method(&ir, "ray");
+    if crate::verify_facts::enabled() {
+        let lines: Vec<&str> = f.lines().collect();
+        let miss = lines
+            .iter()
+            .position(|l| l.contains("abase.verify_miss"))
+            .unwrap_or_else(|| panic!("a witness miss arm\n{f}"));
+        let call = lines[..miss]
+            .iter()
+            .rposition(|l| l.contains("call i64 @js_array_forwarded_head("))
+            .unwrap_or_else(|| panic!("the witness resolves forwarding only\n{f}"));
+        assert!(
+            !lines[call..miss]
+                .iter()
+                .any(|l| l.contains("@js_array_live_head(")),
+            "no materializing resolver between the witness call and its compare\n{f}"
+        );
+    } else {
+        assert!(!f.contains("abase.verify_miss"), "{f}");
+        assert!(!f.contains("js_array_forwarded_head"), "{f}");
+    }
 }
 
 #[test]

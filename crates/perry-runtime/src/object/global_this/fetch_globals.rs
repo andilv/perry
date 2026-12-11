@@ -112,10 +112,10 @@ pub extern "C" fn perry_realm_family_phase(_identity: u32) {}
 // two-phase population: the phased copy of the rows, the core entry's first
 // touch, the phase-B driver and their helpers. `.perry_tail_head.<name>`: the
 // two small functions EVERY two-phase program runs once (the mode call, the
-// core entry's slow half), placed first in the tail, in the window the end of
-// the program's own text already maps. Nothing a program compiled with
+// core entry's slow half), placed last in the tail, in the window the start
+// of the program's own text (its start run) already maps. Nothing a program compiled with
 // the two-phase realm off links may carry one (the link check asserts that
-// such a program has no tail section). The ELF link gathers it into one output section behind
+// such a program has no tail section). The ELF link gathers it into one output section in front of
 // the program's own text (`perry_codegen::function_order::JS_TEXT_LINK_RULE`),
 // so the runtime text and the program text of a program whose realm is
 // populated in one pass lie where they lie in a program compiled without
@@ -297,10 +297,19 @@ pub extern "C" fn js_module_top_this() -> f64 {
     THREAD_MODULE_TOP_THIS.with(|c| c.set(val.to_bits()));
     // Keep it alive across GCs — the cell is a raw bits cache, not a scanned
     // root, so register the slot address as a global root once.
-    crate::gc::runtime_write_barrier_root_raw_ptr(obj as *const u8);
     let slot = THREAD_MODULE_TOP_THIS.with(|c| c.as_ptr() as usize);
     crate::gc::js_gc_register_global_root(slot as i64);
     val
+}
+
+/// The image's run ended (`perry_image_restart_v1`): the next run's module
+/// top-level `this` is a fresh object of its realm. The cell's root
+/// registration goes with the value; the next first use registers it again.
+pub(crate) fn forget_module_top_this() {
+    if THREAD_MODULE_TOP_THIS.with(|c| c.replace(0)) != 0 {
+        let slot = THREAD_MODULE_TOP_THIS.with(|c| c.as_ptr() as usize);
+        crate::gc::forget_global_roots_in(slot, slot + 8);
+    }
 }
 
 /// Keepalive anchor: `js_module_top_this` is referenced only from
@@ -633,7 +642,6 @@ fn realm_setup(phases: RealmPhases, poison: bool) -> f64 {
     // uses that encoding and every copying collection rewrites the cache too.
     // Otherwise later js_get_global_this() calls could read the from-space
     // object after its overflow fields were rekeyed to the moved copy.
-    crate::gc::runtime_write_barrier_root_raw_ptr(new_ptr as *const u8);
     let cache_slot = cell.as_ptr() as usize;
     crate::gc::js_gc_register_global_root(cache_slot as i64);
     // Publish to the process-global GC-root slot so this thread's collector marks

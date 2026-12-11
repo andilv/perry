@@ -132,6 +132,12 @@ pub struct PerryLayoutImageV1 {
 // The program table is immutable program data every agent reads.
 unsafe impl Send for PerryLayoutImageV1 {}
 unsafe impl Sync for PerryLayoutImageV1 {}
+/// The runtime's exported [`PerryProgramTableV1::EMPTY`]: the program table an
+/// image without static identities names (an image compiled with dynamic
+/// layouts emits no seed unit, so several of them link into one executable
+/// next to the image that owns the program rows).
+pub const EMPTY_PROGRAM_TABLE_SYMBOL: &str = "perry_empty_program_table";
+
 impl PerryLayoutImageV1 {
     pub const RUNTIME: Self = Self {
         abi_version: LAYOUT_WORD_ABI_VERSION,
@@ -254,6 +260,14 @@ impl PerryProgramTableV1 {
             && (image.family_count == 0 || end <= family || first >= family_end)
     }
 }
+
+/// An arguments object on its birth layout (`ARGUMENTS` / `ARGUMENTS_STRICT`
+/// birth word): byte offset of named slot 0 (`length`) from the user pointer,
+/// right behind the object header.
+pub const ARGUMENTS_LENGTH_OFFSET: usize = 16;
+/// Byte offset of its first element: the three named slots (`length`,
+/// `callee`, @@iterator) behind the header.
+pub const ARGUMENTS_ELEMENTS_OFFSET: usize = ARGUMENTS_LENGTH_OFFSET + 3 * 8;
 
 pub const SHAPE_RECORD_ID_OFFSET: usize = 120;
 pub const SHAPE_RECORD_LAYOUT_WORD_OFFSET: usize = 124;
@@ -472,6 +486,21 @@ pub const FUNCTION_PROTO_APPLY_SLOT: u32 = 5;
 pub const FUNCTION_PROTO_BIND_SLOT: u32 = 6;
 pub const FUNCTION_PROTO_CALL_SLOT: u32 = 7;
 
+/// The inline slot of `prototype` in every builtin constructor's own-property
+/// bag: `length`, `name`, then `prototype` (ECMA-262 lists them in that
+/// order, and so does every engine's `Object.getOwnPropertyNames(C)`), then
+/// the constructor's statics.
+pub const CONSTRUCTOR_BAG_PROTOTYPE_SLOT: u32 = 2;
+
+/// The declared slot of `key` in the realm's builtin constructors' own
+/// bags: the bag-side counterpart of [`realm_own_member_slot`].
+pub fn realm_constructor_member_slot(key: &str) -> Option<u32> {
+    match key {
+        "prototype" => Some(CONSTRUCTOR_BAG_PROTOTYPE_SLOT),
+        _ => None,
+    }
+}
+
 pub fn realm_own_member_slot(key: &str) -> Option<u32> {
     match key {
         "hasOwnProperty" => Some(OBJECT_PROTO_HAS_OWN_SLOT),
@@ -504,6 +533,7 @@ pub const NATIVE_LAYOUT_DESCRIPTORS: &[&str] = &[
     "EVENT_EMITTER_PROTOTYPE",
     "FUNCTION_PROTOTYPE",
     "GLOBAL_OBJECT",
+    "HTTP_SERVER",
     "IMMEDIATE",
     "INCOMING_MESSAGE",
     "INCOMING_MESSAGE_PROTOTYPE",
@@ -614,7 +644,6 @@ pub const NATIVE_LAYOUT_DESCRIPTORS: &[&str] = &[
     "WRITABLE_PROTOTYPE",
     "WRITABLE_STATE",
     "WRITABLE_STATE_PROTO",
-    "HTTP_SERVER",
 ];
 /// The row of [`EMPTY_ORDINARY_BIRTH_LAYOUT_WORD`]: the last native row, after
 /// the descriptors, so no descriptor row moves.
@@ -770,7 +799,7 @@ mod tests {
     #[test]
     fn catalog_is_sorted_and_image_is_bounded() {
         assert!(NATIVE_LAYOUT_DESCRIPTORS.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(NATIVE_LAYOUT_ROWS, 136);
+        assert_eq!(NATIVE_LAYOUT_ROWS, 137);
         assert!(unsafe { PerryLayoutImageV1::RUNTIME.valid() });
         for (i, name) in NATIVE_LAYOUT_DESCRIPTORS.iter().enumerate() {
             assert_eq!(
@@ -778,6 +807,103 @@ mod tests {
                 FUNCTION_FAMILY_ROWS + 2 + i as u32
             );
         }
+    }
+
+    #[test]
+    fn image_bounds_admit_the_row_limit_and_32_bit_serials() {
+        let empty = PerryProgramTableV1::EMPTY;
+        let image = |program: &PerryProgramTableV1, static_rows| PerryLayoutImageV1 {
+            static_rows,
+            program,
+            ..PerryLayoutImageV1::RUNTIME
+        };
+        unsafe {
+            assert!(image(&empty, LAYOUT_ROW_LIMIT).valid());
+            assert!(!image(&empty, LAYOUT_ROW_LIMIT + 1).valid());
+            let span = |prototype_serial_end| PerryProgramTableV1 {
+                lazy_first: NATIVE_LAYOUT_ROWS,
+                lazy_count: 1,
+                lazy_layouts: core::ptr::without_provenance(4096),
+                prototype_serial_end,
+                ..PerryProgramTableV1::EMPTY
+            };
+            assert!(image(&span(u32::MAX as u64), NATIVE_LAYOUT_ROWS + 1).valid());
+            assert!(!image(&span(1 << 32), NATIVE_LAYOUT_ROWS + 1).valid());
+        }
+    }
+
+    #[test]
+    fn the_shadow_bit_toggles_without_touching_the_row_bits() {
+        let word = LayoutWord::new(LayoutRow(17), LAYOUT_BAND_ORDINARY, LAYOUT_KIND_PLAIN).unwrap();
+        let shadowed = word.shadowed();
+        assert_eq!(shadowed.0, word.0 | LAYOUT_SHADOW_BIT);
+        assert_eq!(shadowed.unshadowed(), word);
+        assert_eq!((word.row_bits(), shadowed.row_bits()), (7, 7));
+        assert_eq!(LayoutWord(FUNCTION_LAYOUT_WORD).row_bits(), 0x03ff_fff6);
+        assert!(is_unshadowed_record_word(word.0) && !is_unshadowed_record_word(shadowed.0));
+        assert!(is_unshadowed_record_word(0) && is_unshadowed_record_word(LAYOUT_ORDINARY_END - 1));
+        assert!(!is_unshadowed_record_word(LAYOUT_ORDINARY_END));
+    }
+
+    #[test]
+    fn receiver_admission_excludes_its_bound() {
+        let word = LayoutWord::new(LayoutRow(17), LAYOUT_BAND_ORDINARY, LAYOUT_KIND_PLAIN).unwrap();
+        assert_eq!((word.flat_index(7), word.flat_index(8)), (None, Some(7)));
+        assert_eq!(
+            (word.ordinary_row(7), word.ordinary_row(8)),
+            (None, Some(LayoutRow(7)))
+        );
+    }
+
+    #[test]
+    fn each_family_word_has_its_own_may_differ_word() {
+        for row in 0..FUNCTION_FAMILY_ROWS {
+            let family = FUNCTION_LAYOUT_WORD + row;
+            let differs = function_differs_word(family);
+            assert_eq!(differs, FUNCTION_DIFFERS_LAYOUT_WORD + row);
+            assert!(is_function_differs_word(differs) && !is_function_differs_word(family));
+            assert_eq!(
+                LayoutWord(differs).row_bits(),
+                LayoutWord(family).row_bits()
+            );
+        }
+        assert!(!is_function_differs_word(LAYOUT_EXOTIC_END));
+    }
+
+    #[test]
+    fn intrinsic_function_words_name_their_family_and_row_4_is_the_dictionary() {
+        for index in 0..FUNCTION_FAMILY_ROWS {
+            let expected = if index == 4 {
+                FUNCTION_DICTIONARY_LAYOUT_WORD
+            } else {
+                FUNCTION_LAYOUT_WORD + index
+            };
+            assert_eq!(intrinsic_function_layout_word(index), expected);
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn an_intrinsic_function_word_past_the_family_rows_is_refused() {
+        intrinsic_function_layout_word(FUNCTION_FAMILY_ROWS);
+    }
+
+    #[test]
+    fn realm_member_slots_follow_the_declared_bags() {
+        assert_eq!(
+            realm_constructor_member_slot("prototype"),
+            Some(CONSTRUCTOR_BAG_PROTOTYPE_SLOT)
+        );
+        assert_eq!(realm_constructor_member_slot("length"), None);
+        for (key, slot) in [
+            ("hasOwnProperty", OBJECT_PROTO_HAS_OWN_SLOT),
+            ("apply", FUNCTION_PROTO_APPLY_SLOT),
+            ("bind", FUNCTION_PROTO_BIND_SLOT),
+            ("call", FUNCTION_PROTO_CALL_SLOT),
+        ] {
+            assert_eq!(realm_own_member_slot(key), Some(slot));
+        }
+        assert_eq!(realm_own_member_slot("toString"), None);
     }
 }
 

@@ -307,9 +307,8 @@ pub(crate) fn temporal_locale_string_at(
                 || minute_opt.is_some()
                 || second_opt.is_some()
                 || fractional_digits.is_some();
-            let need_defaults = !has_style
-                && !(want_date && has_date_field)
-                && !(want_time && has_time_field);
+            let need_defaults =
+                !has_style && !(want_date && has_date_field) && !(want_time && has_time_field);
             fn pick(given: Option<&str>, default_on: bool) -> Option<&str> {
                 given.or(if default_on { Some("numeric") } else { None })
             }
@@ -368,7 +367,7 @@ pub(crate) fn temporal_locale_string_at(
             era_opt.as_deref(),
             day_period_opt.as_deref(),
             fractional_digits,
-            use_24h,
+            if use_24h { "h23" } else { "h12" },
         ),
     };
     string_value(&result)

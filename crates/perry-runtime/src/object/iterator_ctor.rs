@@ -72,13 +72,13 @@ pub(crate) fn install_prototype_accessors(proto: *mut ObjectHeader) {
 /// once the global bootstrap creates it.
 fn install_constructor_accessor(proto: *mut ObjectHeader) {
     let get = native_fn(
-        crate::fn_info!(iterator_constructor_getter_thunk, 0; with_name("get constructor"), with_declared(0)),
+        crate::fn_info!(#[realm("%IteratorPrototype%.constructor.<get>")] export crate::object::iterator_ctor::iterator_constructor_getter_thunk, 0; with_name("get constructor"), with_declared(0)),
         "get constructor",
         0,
         Some(f64::from_bits(crate::value::TAG_UNDEFINED)),
     );
     let set = native_fn(
-        crate::fn_info!(iterator_constructor_setter_thunk, 1; with_name("set constructor"), with_declared(1)),
+        crate::fn_info!(#[realm("%IteratorPrototype%.constructor.<set>")] export crate::object::iterator_ctor::iterator_constructor_setter_thunk, 1; with_name("set constructor"), with_declared(1)),
         "set constructor",
         1,
         None,
@@ -156,6 +156,13 @@ extern "C" fn iterator_constructor_getter_thunk(
     closure: *const ClosureHeader,
     _this: JsThis,
 ) -> f64 {
+    let bound = crate::closure::js_closure_get_capture_f64(closure, 0);
+    if JSValue::from_bits(bound.to_bits()).is_pointer() {
+        return bound;
+    }
+    // `%Iterator%` is unborn: this read observes it, and its birth binds the
+    // getter (`bind_constructor`).
+    crate::array::intrinsic_prototype_addr(crate::object::BuiltinConstructorIdentity::Iterator);
     crate::closure::js_closure_get_capture_f64(closure, 0)
 }
 

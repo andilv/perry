@@ -45,6 +45,7 @@ fn ir_opts() -> CompileOptions {
         imported_func_has_rest: std::collections::HashSet::new(),
         imported_func_synthetic_arguments: std::collections::HashSet::new(),
         imported_func_rest_and_arguments: std::collections::HashSet::new(),
+        imported_func_receivers: std::collections::HashMap::new(),
         imported_func_return_types: std::collections::HashMap::new(),
         imported_vars: std::collections::HashSet::new(),
         output_type: "executable".to_string(),
@@ -73,6 +74,7 @@ fn ir_opts() -> CompileOptions {
         module_deferred_init_deps: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
+        program_may_register_loader_hooks: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -102,7 +104,8 @@ fn module_with_boxed_local() -> Module {
         params: Vec::new(),
         return_type: Type::Any,
         body: vec![
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: ACC,
                 name: "acc".to_string(),
@@ -110,7 +113,8 @@ fn module_with_boxed_local() -> Module {
                 mutable: true,
                 init: Some(Expr::Array(Vec::new(), None)),
             },
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: BUMP,
                 name: "bump".to_string(),
@@ -138,7 +142,8 @@ fn module_with_boxed_local() -> Module {
                     is_strict: false,
                 }),
             },
-            Stmt::Let { lexical: false,
+            Stmt::Let {
+                lexical: false,
                 byte_offset: 0,
                 id: PLAIN,
                 name: "plain".to_string(),
@@ -152,6 +157,7 @@ fn module_with_boxed_local() -> Module {
                 args: Vec::new(),
                 type_args: Vec::new(),
                 byte_offset: 0,
+                callee_text: None,
             }),
             Stmt::Return(Some(Expr::LocalGet(PLAIN)), 0),
         ],

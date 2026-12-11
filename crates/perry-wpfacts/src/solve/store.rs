@@ -249,7 +249,12 @@ impl Model {
     /// other key may name any key (`None`: E5 HARD on `o`, the accessors
     /// under every key), once. The node only grows: the named defines made
     /// before stay.
-    pub(in crate::solve) fn keyed_names(&mut self, n: NodeId, x: NodeId, kind: u8) -> Vec<Option<Atom>> {
+    pub(in crate::solve) fn keyed_names(
+        &mut self,
+        n: NodeId,
+        x: NodeId,
+        kind: u8,
+    ) -> Vec<Option<Atom>> {
         if let Some(&a) = self.key_nodes.get(&n) {
             return match self.keyed_done.insert((n, x, kind)) {
                 true => vec![Some(a)],
@@ -311,6 +316,16 @@ impl Model {
                     if self.delete_keyed.insert((n, o, a)) {
                         self.cons(o, Cons::DeleteKey { key: a, reason });
                     }
+                }
+            }
+            // DEL-SYM-WALK: a key that holds Symbols only (no object, whose
+            // ToPrimitive may give a String, no other primitive) deletes a
+            // Symbol-keyed property alone (`Cons::DeleteSym`). A key that
+            // grows past Symbols takes the rules below as well (their own
+            // done-tags). `PERRY_FACTS_DELSYM=0`: off.
+            None if del_sym_walk_on() && kn.pts.is_empty() && kn.prim == prim::SYMBOL => {
+                if self.keyed_done.insert((n, o, 6)) {
+                    self.cons(o, Cons::DeleteSym { reason });
                 }
             }
             None if enum_subject => {
@@ -375,7 +390,11 @@ impl Model {
             .native_writes
             .range((t, None)..=(t, Some(Atom::MAX)))
             .filter(|(_, w)| {
-                w.opaque || w.accessor || !w.stored.is_empty() || !w.getters.is_empty() || !w.setters.is_empty()
+                w.opaque
+                    || w.accessor
+                    || !w.stored.is_empty()
+                    || !w.getters.is_empty()
+                    || !w.setters.is_empty()
             })
             .map(|(&(_, k), _)| k)
             .collect();
@@ -383,11 +402,25 @@ impl Model {
             self.enum_delete_written(t, k);
         }
         let w = self.enum_key_watch(t);
-        self.cons(w, Cons::DeleteEnumWhen { t, key: None, reason });
+        self.cons(
+            w,
+            Cons::DeleteEnumWhen {
+                t,
+                key: None,
+                reason,
+            },
+        );
         if !self.enum_obj(t) {
             let w = self.node_l("enum-delete-top-written");
             builtins::enum_top_written_any(self, t, w);
-            self.cons(w, Cons::DeleteEnumWhen { t, key: None, reason });
+            self.cons(
+                w,
+                Cons::DeleteEnumWhen {
+                    t,
+                    key: None,
+                    reason,
+                },
+            );
         }
     }
 
@@ -641,6 +674,9 @@ impl Model {
             let region = self.thrown;
             return self.proxy_store(p, key, src, site, region);
         }
+        // Rule EE-STORE: a write into an emitter's runtime map reaches its
+        // listener cells.
+        builtins::ee_store(self, t, key, src, site);
         // A host object of strings (`process.env`): the runtime's [[Set]]
         // hook (`process_env_set_field` -> `js_setenv`) runs before any
         // other step and stores ToString(v), never `v` (a program
@@ -898,7 +934,7 @@ impl Model {
             if builtins::global_object(self, t)
                 && (builtins::global_user_key(self, &self.atoms[a as usize])
                     || builtins::program_global_fn(self, &self.atoms[a as usize]))
-                && !builtins::native_written(self, t, a)
+                && !builtins::native_written_but_program_accessor(self, t, a)
             {
                 let g = self.tok(TokKind::Builtin(BuiltinNs::GlobalThis));
                 let f = builtins::global_field(self, g, a);
@@ -1005,7 +1041,7 @@ impl Model {
                 }
                 let cp = self.cp(t);
                 let origin = self.store_recv.unwrap_or(t);
-                if self.callthis_done.insert((cp, u32::MAX, origin)) {
+                if self.store_top_done.insert((cp, origin, src)) {
                     self.cons(cp, Cons::StoreTopProto { origin, src });
                 }
                 return;
@@ -1439,7 +1475,8 @@ impl Model {
             Key::Any(_) => false,
         };
         if let TokKind::Obj(tm, ctx) = self.toks[t as usize]
-            && !realm_set && matches!(self.tmpls[tm as usize].kind, TmplKind::BObj { .. })
+            && !realm_set
+            && matches!(self.tmpls[tm as usize].kind, TmplKind::BObj { .. })
         {
             self.builtin_property_writes
                 .entry(tm)
@@ -1468,15 +1505,34 @@ impl Model {
                     let w = match self.toks[t as usize] {
                         TokKind::ClassObj(_) => self.class_writers.entry((tm, a)),
                         TokKind::Proto(_) => self.proto_writers.entry((tm, a)),
-                        _ => self.writers.entry((tm, a)),
+                        _ => {
+                            let key = &self.atoms[a as usize];
+                            if key != crate::model::NUM_KEY
+                                && key != crate::model::ELEM
+                                && !crate::solve::numeric_key(key)
+                            {
+                                if let Some(tpl) = self.tmpls.get_mut(tm as usize) {
+                                    tpl.named_writes = true;
+                                }
+                            }
+                            self.writers.entry((tm, a))
+                        }
                     }
                     .or_default();
                     if ctor {
+                        // The birth sites stay a short list: its scan is work.
+                        if !self.work_sabotage {
+                            self.work.set(self.work.get() + 1 + w.ctor.len() as u64);
+                        }
                         if !w.ctor.contains(&site) {
                             w.ctor.push(site);
                         }
-                    } else if !w.post.contains(&site) {
-                        w.post.push(site);
+                    } else {
+                        // One set probe.
+                        if !self.work_sabotage {
+                            self.work.set(self.work.get() + 1);
+                        }
+                        w.post.insert(site);
                     }
                     // A store effect's key exists in the defining unit's layout.
                     // A rule 3 store (`gen::proto_first`) makes its key on the
@@ -1531,9 +1587,11 @@ impl Model {
                     if birth {
                         w.ctor.push(site);
                     } else {
-                        if !w.post.contains(&(site, key)) {
-                            w.post.push((site, key));
+                        // One set probe.
+                        if !self.work_sabotage {
+                            self.work.set(self.work.get() + 1);
                         }
+                        w.post.insert((site, key));
                         // A store effect (DECISIONS 188): its defining unit
                         // opens the key set, performing it.
                         if !effect {
@@ -1548,8 +1606,14 @@ impl Model {
         // definition runs none: [[DefineOwnProperty]] calls no setter
         // (ECMA-262 10.1.6.3), so no setter's throw reaches any region. A
         // class field is one (DefineField, 10.2.10: CreateDataPropertyOrThrow),
-        // as is every `own_define_site`.
-        if !self.own_define_site(site) {
+        // as is every `own_define_site`. A class private field's store is
+        // PrivateSet (ECMA-262 7.3.32; PrivateFieldAdd 7.3.31 for its
+        // initializer): it finds the element in the object's own
+        // [[PrivateElements]] and never reads [[Prototype]], so no setter on
+        // the chain, and no prototype the model holds as unknown, gets the
+        // value or the receiver.
+        let private = matches!(key, Key::Named(a) if self.is_private_atom(a));
+        if !private && !self.own_define_site(site) {
             self.builtin_field_use(
                 t,
                 key,
@@ -1566,10 +1630,10 @@ impl Model {
             let region = self.store_region.unwrap_or(self.thrown);
             self.chain_set_rule(self.store_recv.unwrap_or(t), t, key, src, region);
         }
-        if !self.is_array_like(t) {
+        if !private && !self.is_array_like(t) {
             let cp = self.cp(t);
             let origin = self.store_recv.unwrap_or(t);
-            if self.callthis_done.insert((cp, u32::MAX, origin)) {
+            if self.store_top_done.insert((cp, origin, src)) {
                 self.cons(cp, Cons::StoreTopProto { origin, src });
             }
         }
@@ -1671,7 +1735,10 @@ impl Model {
 
     fn non_enumerable_define(&self, site: SiteId) -> bool {
         self.hidden_data_defines.contains(&site)
-            || self.stores.get(site as usize).and_then(|s| s.define_attrs)
+            || self
+                .stores
+                .get(site as usize)
+                .and_then(|s| s.define_attrs)
                 .is_some_and(|attrs| attrs & perry_abi::LAYOUT_KEY_NON_ENUMERABLE != 0)
     }
 
@@ -1680,4 +1747,10 @@ impl Model {
             .get(site as usize)
             .is_some_and(|s| s.desc.starts_with("defineProperty"))
     }
+}
+
+/// DEL-SYM-WALK (`Model::delete_keyed`): `PERRY_FACTS_DELSYM=0` turns it off.
+fn del_sym_walk_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_DELSYM").as_deref() != Ok("0"))
 }

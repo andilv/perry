@@ -91,12 +91,22 @@ fn skinroot1_control_loop_back_edge_reaches_the_read() {
 /// `Color.setStyle`: the hoisted `function handleAlpha` is a `let` with a
 /// closure; a shared version node gave every run of `setStyle` every run's
 /// `handleAlpha` closure, each a new run of `handleAlpha` and of the
-/// logging function it calls. Pinned by bounded counts: every version node
-/// belongs to a function, and the runs of the nested function are at most
-/// the runs of `setStyle`, for k = 2, 3, 4 call sites.
+/// logging function it calls. Pinned for k = 2, 3, 4 call sites: every
+/// version node belongs to a function, and no run of `handleAlpha` binds a
+/// closure of another `setStyle` run. Without R-FN-BIRTH
+/// (`fnbirth_off`) the calls bind the one template token and the nested
+/// runs are at most the runs of `setStyle`. With it each `setStyle` run
+/// makes its own `handleAlpha` object, and a call of a capture-free
+/// sibling keeps its run per call site (FN-SIBLING-SITE): each object has
+/// exactly one run per call site in the body (`handleAlpha(s[4])`,
+/// `handleAlpha(s[5])`), so the nested runs are 2 per `setStyle` run. A
+/// shared version would bind every run's object at every run's sites.
 #[test]
 fn skinroot3_versions_are_per_run_nodes() {
-    for k in 2..=4 {
+    for (off, k) in [true, false]
+        .into_iter()
+        .flat_map(|o| (2..=4).map(move |k| (o, k)))
+    {
         let calls: String = (0..k).map(|i| format!("setStyle(json.a{i}); ")).collect();
         let src = format!(
             "const json: any = JSON.parse(process.argv[2] ?? \"{{}}\");\n\
@@ -112,6 +122,7 @@ fn skinroot3_versions_are_per_run_nodes() {
         g.link_exports();
         g.walk_all();
         g.feed_parent_values();
+        g.m.fnbirth_off = off;
         let versions: Vec<usize> = (0..g.m.labels.len())
             .filter(|&n| matches!(g.m.labels[n], "assigned" | "assigned-end"))
             .collect();
@@ -142,9 +153,27 @@ fn skinroot3_versions_are_per_run_nodes() {
             unowned, 0,
             "k={k}: every version node is a node of its body"
         );
+        if off {
+            assert!(
+                inner <= outer.max(1),
+                "k={k} off: one handleAlpha run per setStyle run: {inner} > {outer}"
+            );
+            continue;
+        }
+        let mut per_obj: std::collections::BTreeMap<crate::model::Tok, usize> = Default::default();
+        for i in g.m.sum.insts.iter() {
+            if g.m.funcs[i.f as usize].name.contains("handleAlpha") {
+                *per_obj.entry(i.tok).or_default() += 1;
+            }
+        }
+        assert_eq!(
+            per_obj.len(),
+            outer,
+            "k={k}: one handleAlpha object per setStyle run: {per_obj:?}"
+        );
         assert!(
-            inner <= outer.max(1),
-            "k={k}: one handleAlpha run per setStyle run: {inner} > {outer}"
+            per_obj.values().all(|&n| n == 2),
+            "k={k}: each handleAlpha object runs once per call site of its own setStyle run: {per_obj:?}"
         );
     }
 }
@@ -185,7 +214,10 @@ fn reactssr5_control_branch_write_after_the_comma_test_reaches_the_read() {
     let v = go_calls(&format!(
         "{CLASSES}function h() {{ let b: any; if (((b = new M()), json.c)) {{ if (json.e) b = new N(); b.go(); }} }}\nh();\n"
     ));
-    assert!(!mono(&v[0]), "the N written in the branch reaches b.go(): {v:?}");
+    assert!(
+        !mono(&v[0]),
+        "the N written in the branch reaches b.go(): {v:?}"
+    );
 }
 
 /// Control: after the `if`, a read sees every write (the comma test's and
@@ -195,7 +227,10 @@ fn reactssr5_control_read_after_the_if_keeps_both() {
     let v = go_calls(&format!(
         "{CLASSES}function h() {{ let b: any; if (((b = new M()), json.c)) {{ b = new N(); }} b.go(); }}\nh();\n"
     ));
-    assert!(!mono(&v[0]), "both writes reach the read after the if: {v:?}");
+    assert!(
+        !mono(&v[0]),
+        "both writes reach the read after the if: {v:?}"
+    );
 }
 
 /// Control: a write that is not a leading element of the test (inside a
@@ -265,4 +300,136 @@ fn reactssr6_control_conditional_assignment_in_the_test_is_no_version() {
         "{CLASSES}function h() {{ let b: any = new N(); if (json.z && (b = new M())) {{ b.go(); }} }}\nh();\n"
     ));
     assert!(!mono(&v[0]), "the write may not run: {v:?}");
+}
+
+/// REACTSSR7 (rule PARAM-ENTRY): a parameter is bound to its argument
+/// before the body's first statement runs (ECMA-262 10.2.11
+/// FunctionDeclarationInstantiation steps 24-26), so until the body's first
+/// write of it a read sees only what the calls pass, as after a statement
+/// `let p = arg;`. react-dom-server's minified `trackUsedThenable(
+/// thenableState, thenable, index)` reuses all three parameters: its first
+/// statement `index = thenableState[index]` read every value
+/// `thenableState = thenable` later writes, and the cycle through
+/// `thenable = index` filled `thenable` with every value any key read of
+/// those objects reaches.
+#[test]
+fn red_reactssr7_param_read_before_its_first_write_is_the_argument() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h(b: any) {{ b.go(); if (json.c) {{ b = new N(); }} }}\nh(new M());\n"
+    ));
+    assert!(mono(&v[0]), "the entry read sees only the argument: {v:?}");
+}
+
+/// The `trackUsedThenable` shape: reads before the write in one arm of a
+/// `?:` (the other arm, the test) see the argument; the read after the write
+/// in the arm sees the written value.
+#[test]
+fn red_reactssr7_param_written_in_a_conditional_arm() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h(s: any, t: any) {{ s.go(); json.c ? s.go() : ((s = t), s.go()); }}\nh(new M(), new N());\n"
+    ));
+    assert!(mono(&v[0]) && mono(&v[1]), "reads before the write: {v:?}");
+    assert!(mono(&v[2]), "the read after the write in the arm: {v:?}");
+}
+
+/// Control: a read after the write keeps the argument and the write.
+#[test]
+fn reactssr7_control_read_after_the_write_keeps_both() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h(b: any) {{ if (json.c) {{ b = new N(); }} b.go(); }}\nh(new M());\n"
+    ));
+    assert!(!mono(&v[0]), "both reach the read after the if: {v:?}");
+}
+
+/// Control: a read in a loop before the loop's write of the parameter sees
+/// the back edge's value too.
+#[test]
+fn reactssr7_control_loop_back_edge_reaches_the_entry_read() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h(b: any) {{ for (let i = 0; i < json.n; i++) {{ b.go(); b = new N(); }} }}\nh(new M());\n"
+    ));
+    assert!(!mono(&v[0]), "the second iteration reads N: {v:?}");
+}
+
+/// Control: a closure that writes the parameter may run before the read.
+#[test]
+fn reactssr7_control_closure_written_param_keeps_all() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h(b: any) {{ const f = () => {{ b = new N(); }}; f(); b.go(); }}\nh(new M());\n"
+    ));
+    assert!(!mono(&v[0]), "f writes N before the read: {v:?}");
+}
+
+/// Control: what `.call` passes reaches the entry read (the argument node is
+/// the parameter's interface).
+#[test]
+fn reactssr7_control_call_argument_reaches_the_entry_read() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h(b: any) {{ b.go(); b = new M(); }}\nh(new M());\nh.call(null, new N());\n"
+    ));
+    assert!(
+        !mono(&v[0]),
+        "the N passed by .call reaches the read: {v:?}"
+    );
+}
+
+/// ACCREGION3 (rule STMT-COMMA): a statement whose whole expression is a
+/// comma expression runs every element before the next statement of its
+/// list (ECMA-262 13.16.1, 14.2.2), so a direct write `x = v` among the
+/// leading elements is what the following statements read until the next
+/// write of `x`, as after a statement `x = v;`. react-dom-server's minified
+/// `renderElement` does `for (fallback in ((newProps = {}), props)) "ref"
+/// !== fallback && (newProps[fallback] = props[fallback]);` (the for-in
+/// head is lowered to `let obj = ((newProps = {}), props)`): the stores
+/// went under an unknown key into the join of every write of `newProps`
+/// (props, context values, caught errors), `runtime:Error` among them.
+#[test]
+fn red_accregion3_comma_statement_write_is_what_the_next_statements_read() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any = new N(); if (json.a) {{ b.go(); }} ((b = new M()), json.c); b.go(); }}\nh();\n"
+    ));
+    assert!(
+        mono(&v[1]),
+        "the read after the comma statement reads the M: {v:?}"
+    );
+}
+
+/// The comma expression as a declaration's initializer.
+#[test]
+fn red_accregion3_comma_initializer_write_is_what_the_next_statements_read() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any = new N(); if (json.a) {{ b.go(); }} const t = ((b = new M()), json.c); b.go(); }}\nh();\n"
+    ));
+    assert!(
+        mono(&v[1]),
+        "the read after the declaration reads the M: {v:?}"
+    );
+}
+
+/// The comma expression as a `for-in` head (the react-dom-server shape).
+#[test]
+fn red_accregion3_comma_for_in_head_write_is_what_the_body_reads() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any = new N(); if (json.a) {{ b.go(); }} for (const k in ((b = new M()), json.o)) {{ b.go(); }} }}\nh();\n"
+    ));
+    assert!(mono(&v[1]), "the loop body reads the M: {v:?}");
+}
+
+/// Control: a write that is not a leading element (inside a `&&`, it may
+/// not run) gives the next statements no version.
+#[test]
+fn accregion3_control_conditional_write_in_a_comma_statement_is_no_version() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any = new N(); ((json.z && (b = new M())), json.c); b.go(); }}\nh();\n"
+    ));
+    assert!(!mono(&v[0]), "the write may not run: {v:?}");
+}
+
+/// Control: a later write in the list reaches the read.
+#[test]
+fn accregion3_control_later_write_after_the_comma_statement_reaches_the_read() {
+    let v = go_calls(&format!(
+        "{CLASSES}function h() {{ let b: any; ((b = new M()), json.c); if (json.e) b = new N(); b.go(); }}\nh();\n"
+    ));
+    assert!(!mono(&v[0]), "the N written later reaches b.go(): {v:?}");
 }

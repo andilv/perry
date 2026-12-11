@@ -421,6 +421,16 @@ pub(super) fn constant(ts: &[Token<'_>]) -> Result<Value, String> {
             ("value", string(binding)),
         ]));
     }
+    // `release(NAME)`: the string constant NAME of the Node release Perry
+    // presents (`perry_abi::node_release`), the one declaration of it.
+    if ts.len() == 4 && ts[0].text == "release" && ts[1].text == "(" && ts[3].text == ")" {
+        let value = perry_abi::node_release::constant(ts[2].text)
+            .ok_or_else(|| format!("unknown Node release constant: {}", ts[2].text))?;
+        return Ok(object([
+            ("kind", string("string")),
+            ("value", string(value)),
+        ]));
+    }
     if ts.len() == 1 {
         if let Some(value) = &ts[0].string {
             return Ok(object([
@@ -913,7 +923,10 @@ pub(super) fn callable(
         .and_then(|family| family.get("no_prototype"))
             == Some(&Value::Bool(true));
     if no_prototype && facts.instance.is_some() {
-        return Err(format!("{}: a no_prototype family has no instance", facts.name));
+        return Err(format!(
+            "{}: a no_prototype family has no instance",
+            facts.name
+        ));
     }
     if facts.births.contains(&prototype)
         || (kind == "constructor" && facts.births.contains(&instance))
@@ -949,8 +962,7 @@ pub(super) fn callable(
     // A built-in getter or setter is not a constructor (ECMA-262 10.3, 10.4.1):
     // it has no [[Construct]] and no own `prototype`. Its body says so
     // (FN_NON_CONSTRUCTOR), so the runtime and this declaration agree.
-    if matches!(kind, "getter" | "setter") && keys.iter().any(|k| k.string() == Some("prototype"))
-    {
+    if matches!(kind, "getter" | "setter") && keys.iter().any(|k| k.string() == Some("prototype")) {
         return Err(format!(
             "{}: a built-in getter/setter is not a constructor; give its body FN_NON_CONSTRUCTOR \
              and drop constructible",

@@ -34,6 +34,57 @@ fn promise_resolve_reject(m: &mut Model, name: &str, call: CallId) {
     ret_tok(m, call, p);
 }
 
+/// ECMA-262 27.2.1.5 NewPromiseCapability(C): a Promise static called with a
+/// constructor `this` other than `%Promise%` (`Promise.resolve.call(C, v)`,
+/// `Promise.all.call(Z, [])`, `Sub.resolve(v)`) runs `new C(executor)` using
+/// the modeled capability executor so `resolve`/`reject` callbacks receive the
+/// `settled` value and the `rejected` reason without leaking `TOP`.
+fn promise_capability_this(m: &mut Model, call: CallId, settled: NodeId, rejected: NodeId) {
+    let promise_tok = m.tok(TokKind::Builtin(BuiltinNs::Promise));
+    let c = m.calls[call as usize].clone();
+    let this = match (m.cur_this, c.this) {
+        (Some(t), _) if t == promise_tok => return,
+        (Some(t), _) => {
+            let n = m.node_l("promise-cap-this");
+            m.add_tok(n, t);
+            n
+        }
+        (None, ThisArg::Tok(t)) if t == promise_tok => return,
+        (None, ThisArg::Tok(t)) => {
+            let n = m.node_l("promise-cap-this");
+            m.add_tok(n, t);
+            n
+        }
+        (None, ThisArg::Node(n)) => n,
+        (None, ThisArg::Undef) => return,
+    };
+    let executor = collections::capability_executor(m, call, settled, rejected);
+    let ex = m.node_l("promise-cap-executor");
+    m.add_tok(ex, executor);
+    let made = m.node_l("promise-cap-made");
+    if let Some(mc) = m.solver_call_keyed(
+        call,
+        (crate::summary::MK_PROMISE_CAP, 0, 0),
+        Some(this),
+        CallSite {
+            ordered_spreads: Vec::new(),
+            first_arg_fixed: false,
+            spread_pos: None,
+            this: ThisArg::Undef,
+            args: vec![ex],
+            spread: vec![],
+            ret: made,
+            site: c.site,
+            region: m.calls[call as usize].region,
+            fwd_of: None,
+            top_recv: false,
+        },
+    ) {
+        m.promise_cap_calls.insert(mc);
+        m.cons(this, Cons::NewProgram { call: mc });
+    }
+}
+
 pub(in crate::builtins) fn ns_method(
     m: &mut Model,
     ns: BuiltinNs,
@@ -61,7 +112,10 @@ pub(crate) fn process_listener_registered(m: &mut Model, call: CallId) {
     // The event name: a constant first argument (`Model::call_lit`, its
     // ToString), else any event.
     let event = match c.spread.is_empty() {
-        true => m.call_lit.get(&call).map(|&a| m.atoms[a as usize].to_string()),
+        true => m
+            .call_lit
+            .get(&call)
+            .map(|&a| m.atoms[a as usize].to_string()),
         false => None,
     };
     let args = process_host_args(m, call, event.as_deref());
@@ -190,7 +244,16 @@ fn process_emitter(m: &mut Model, name: &str, call: CallId, event_may_be_error: 
         }
     }
     let p = m.tok(TokKind::Builtin(BuiltinNs::Process));
-    native_protocol::event_emitter_method(m, p, ThisArg::Undef, event_may_be_error, name, call)
+    // Its listeners are the runtime's registry (`PROCESS_EMITTER`), no `_events`.
+    native_protocol::event_emitter_method(
+        m,
+        p,
+        ThisArg::Undef,
+        event_may_be_error,
+        false,
+        name,
+        call,
+    )
 }
 
 /// The declaration of what a call of the process object's own method `name`
@@ -391,9 +454,44 @@ pub(in crate::builtins) fn ns_method_inner(
                 stream_write(m, ns, call)
             })
         }
-        (BuiltinNs::Stdout | BuiltinNs::Stderr | BuiltinNs::Stdin, n) => {
+        // STDOUT-CHAIN: `process.stdout` / `process.stderr` is one of two
+        // layouts (`members::stdio_layouts`). A key they do not hold alike
+        // calls each layout's value: none where the layout lacks the key or
+        // holds a primitive (TypeError, ECMA-262 7.3.13 Call), the declared
+        // effects of the realm function it holds, an unknown call where the
+        // realm declares none.
+        (BuiltinNs::Stdout | BuiltinNs::Stderr, n)
+            if !matches!(members::ns_member(ns, n), Some(Some(_)))
+                && members::stdio_layouts(ns, n).is_some() =>
+        {
+            let (_, layouts) = members::stdio_layouts(ns, n).expect("guarded");
             host_call(m, ns, n, n, call, |m| {
-                unknown_method_proto(m, call, &format!("argument of host {ns:?}.{n}"), None, true)
+                for has in layouts {
+                    stdio_layout_call(m, ns, n, has, call);
+                }
+            })
+        }
+        // A stream method whose effects the runtime declares at its body
+        // (`process.stdout.emit`: `process_stream_emit_stub` calls no listener,
+        // keeps no argument and returns true) runs that declaration.
+        (BuiltinNs::Stdout | BuiltinNs::Stderr | BuiltinNs::Stdin, n) => {
+            let stream = match ns {
+                BuiltinNs::Stdout => "stdout",
+                BuiltinNs::Stderr => "stderr",
+                _ => "stdin",
+            };
+            let declared = (!m.unit_mode)
+                .then(|| effects::declared_static(&format!("process.{stream}.{n}")))
+                .flatten();
+            host_call(m, ns, n, n, call, |m| match declared {
+                Some(e) => effects::run_function(m, e, call),
+                None => unknown_method_proto(
+                    m,
+                    call,
+                    &format!("argument of host {ns:?}.{n}"),
+                    None,
+                    true,
+                ),
             })
         }
         (BuiltinNs::Other, "setTimeout" | "setInterval" | "setImmediate" | "queueMicrotask") => {
@@ -411,8 +509,10 @@ pub(in crate::builtins) fn ns_method_inner(
         // Function constructor does. Without the interpreter it runs no
         // program code.
         (BuiltinNs::Other, "eval") if m.interp_linked => {
-            set_dyn_eval(m, "E14 indirect eval call");
-            unknown_method(m, call, "E14 dynamic code");
+            if !indirect_eval(m, call) {
+                set_dyn_eval(m, "E14 indirect eval call");
+                unknown_method(m, call, "E14 dynamic code");
+            }
         }
         // The runtime's `gc([force])`: the argument is ignored.
         (BuiltinNs::Other, "gc") => ret_prim(m, call, prim::UNDEF),
@@ -542,7 +642,13 @@ pub(in crate::builtins) fn ns_method_inner(
             // Own enumerable values only (EnumerableOwnProperties): no
             // inherited member is among them.
             if let Some(o) = arg(m, call, 0) {
-                m.cons(o, Cons::OwnValues { dst: fa });
+                m.cons(
+                    o,
+                    Cons::OwnValues {
+                        dst: fa,
+                        region: m.thrown,
+                    },
+                );
             }
             m.add_prim(fa, prim::STR);
             ret_tok(m, call, arr);
@@ -564,7 +670,13 @@ pub(in crate::builtins) fn ns_method_inner(
                 let k0 = m.index_slot(pair, 0);
                 m.edge(ks, k0);
                 let vs = m.node_l("ownvalues");
-                m.cons(o, Cons::OwnValues { dst: vs });
+                m.cons(
+                    o,
+                    Cons::OwnValues {
+                        dst: vs,
+                        region: m.thrown,
+                    },
+                );
                 let v1 = m.index_slot(pair, 1);
                 m.edge(vs, v1);
                 m.add_tok(fa, pair);
@@ -655,6 +767,7 @@ pub(in crate::builtins) fn ns_method_inner(
                         Cons::Load {
                             key: ek,
                             dst: inner,
+                            region: m.thrown,
                         },
                     );
                     m.cons(inner, Cons::Spread { into: t, site });
@@ -704,13 +817,21 @@ pub(in crate::builtins) fn ns_method_inner(
             }
             let ek = m.elem_key();
             for &s in &c.spread {
-                m.cons(s, Cons::Load { key: ek, dst: subs });
+                m.cons(
+                    s,
+                    Cons::Load {
+                        key: ek,
+                        dst: subs,
+                        region: m.thrown,
+                    },
+                );
                 if c.args.is_empty() {
                     m.cons(
                         s,
                         Cons::Load {
                             key: ek,
                             dst: cooked,
+                            region: m.thrown,
                         },
                     );
                 }
@@ -733,13 +854,76 @@ pub(in crate::builtins) fn ns_method_inner(
                 ret_tok(m, call, pb);
             }
         }
+        // Rule SYMFOR-CALL (ECMA-262 20.4.2.2, the GlobalSymbolRegistry):
+        // `Symbol.for(key)` is ToString(key), then the one registry Symbol
+        // for that String: a Symbol, never a String or `undefined`. A
+        // constant key (`Model::call_lit`, ToString of a primitive constant)
+        // names it (rule SYM-ID, `@@__perry_sf_<key>`, the identity the
+        // HIR's `Expr::SymbolFor` gets in `Gen::symbol_kids`): the same key
+        // gives the same Symbol, another key another one. A computed key
+        // gives a Symbol of unknown identity.
+        (BuiltinNs::Symbol, "for") if !m.symfor_sabotage => {
+            implicit_args(m, call, "ToString", Protocol::ToPrimitive);
+            let ret = m.calls[call as usize].ret;
+            match m.call_lit.get(&call).copied() {
+                Some(a) => {
+                    let name = format!("{}{}", crate::model::SF_PREFIX, &m.atoms[a as usize]);
+                    let sy = m.atom(&name);
+                    let syms = m.str_set(&[sy]);
+                    m.add_sy(ret, &[], prim::SYMBOL, STRS_NONE, syms);
+                }
+                None => m.add_prim(ret, prim::SYMBOL),
+            }
+        }
+        // `Symbol.keyFor(sym)` (20.4.2.6): the registry key of a registered
+        // Symbol, else `undefined`; a non-Symbol argument throws a TypeError
+        // with no conversion. It returns no Symbol.
+        (BuiltinNs::Symbol, "keyFor") if !m.symfor_sabotage => {
+            ret_prim(m, call, prim::STR | prim::UNDEF);
+        }
         (BuiltinNs::Symbol, _) => {
             implicit_args(m, call, "ToString", Protocol::ToPrimitive);
             ret_prim(m, call, prim::SYMBOL | prim::STR | prim::UNDEF);
         }
-        (BuiltinNs::Promise, "resolve" | "reject") => promise_resolve_reject(m, name, call),
+        (BuiltinNs::Promise, "resolve" | "reject") => {
+            promise_resolve_reject(m, name, call);
+            let a = arg(m, call, 0).unwrap_or_else(|| {
+                let u = m.node_l("promise-cap-undef");
+                m.add_prim(u, prim::UNDEF);
+                u
+            });
+            let (settled, rejected) = if name == "resolve" {
+                (a, m.caught)
+            } else {
+                (m.node_l("promise-cap-unresolved"), a)
+            };
+            promise_capability_this(m, call, settled, rejected);
+        }
         (BuiltinNs::Promise, "all" | "allSettled" | "race" | "any") => {
-            promise_combinator(m, call, name)
+            promise_combinator(m, call, name);
+            let p = site_tmpl(m, call, "Promise");
+            let settled = promise_value(m, p);
+            // Item rejections, and what acquiring the iterator throws.
+            let rejected = m.node_l("promise-cap-rejected");
+            let r = promise_reason(m, p);
+            m.edge(r, rejected);
+            m.edge(m.caught, rejected);
+            promise_capability_this(m, call, settled, rejected);
+        }
+        (BuiltinNs::Promise, "withResolvers" | "try") => {
+            let settled = m.node_l("promise-cap-any");
+            m.add_top(settled, |_| "Promise static capability value".into());
+            let caught = m.caught;
+            promise_capability_this(m, call, settled, caught);
+            // The rest stays the generic summary of an unmodeled static: the
+            // receiver is the static's own, given to no one.
+            unknown_method_at(
+                m,
+                call,
+                &format!("argument of builtin {ns:?}.{name}"),
+                None,
+                Recv::Own,
+            );
         }
         // An Array of the target's own keys.
         (BuiltinNs::Reflect, "ownKeys") => {
@@ -771,8 +955,11 @@ pub(in crate::builtins) fn ns_method_inner(
         }
         // `Function.call(t, ...)` is the constructor's call on the rest.
         (BuiltinNs::Function, "call") if !function_ctor_runs_code(m, call, 1, false) => {}
+        // `Function.call(t, ...)`: the constructor runs on the rest (DYN-SRC).
+        (BuiltinNs::Function, "call")
+            if dynamic_function(m, call, 1, "E14 Function(...) value call") => {}
         (BuiltinNs::Function, "call" | "apply" | "bind") => {
-            // `Function.call(...)`: the Function constructor runs (E14).
+            // `Function.apply`/`bind`: the Function constructor runs (E14).
             set_dyn_eval(m, "E14 Function(...) value call");
             unknown_method(m, call, "E14 dynamic code");
         }
@@ -828,6 +1015,22 @@ pub(in crate::builtins) fn ns_method_inner(
                 m,
                 call,
                 "argument of builtin node:async_hooks.createHook",
+                None,
+                true,
+            )
+        }
+        // A reached call of the native `executionAsyncResource`: inside a
+        // resource's scope it returns that resource (perry-runtime
+        // `swap_resource_value`, node's `executionAsyncResource()`), so every
+        // value declared `async_resource` may come back to the program
+        // through a call whose result is unknown: they escape as they do to
+        // an enabled hook's `init`.
+        (BuiltinNs::Module("node:async_hooks"), "executionAsyncResource") => {
+            async_hook_may_run(m, "a reached call of async_hooks.executionAsyncResource");
+            unknown_method_proto(
+                m,
+                call,
+                "argument of builtin node:async_hooks.executionAsyncResource",
                 None,
                 true,
             )
@@ -904,4 +1107,28 @@ fn statics_ignore_this(ns: BuiltinNs) -> bool {
         ns,
         BuiltinNs::Object | BuiltinNs::Reflect | BuiltinNs::Math | BuiltinNs::Json
     )
+}
+
+/// STDOUT-CHAIN: a call of what one layout of a stdio write stream holds
+/// under `n` (`members::stdio_layouts`).
+fn stdio_layout_call(m: &mut Model, ns: BuiltinNs, n: &str, has: members::StdioHas, call: CallId) {
+    use perry_hir::realm_manifest::RealmOwnValue as V;
+    let why = format!("argument of host {ns:?}.{n}");
+    match has {
+        members::StdioHas::Absent | members::StdioHas::TtyOwn(members::Mem::Prim(_)) => {}
+        members::StdioHas::Realm(p, _) => match p.value {
+            V::Undefined | V::Null | V::Boolean | V::Number | V::String | V::Symbol => {}
+            // A method of the TTY chain (`node:stream.Readable.prototype.pause`)
+            // runs its prototype declaration where the runtime makes one.
+            V::Reference(r) => match (!m.unit_mode)
+                .then(|| effects::declared_static(r).or_else(|| effects::declared_proto_method(r)))
+                .flatten()
+            {
+                Some(e) => effects::run_function(m, e, call),
+                None => unknown_method_proto(m, call, &why, None, true),
+            },
+            _ => unknown_method_proto(m, call, &why, None, true),
+        },
+        _ => unknown_method_proto(m, call, &why, None, true),
+    }
 }

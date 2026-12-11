@@ -49,8 +49,8 @@ impl LeafVerdict {
     fn addr(&mut self, addr: usize) {
         if let Some(h) = crate::arena::exact_young_leaf_header(addr) {
             unsafe {
-                if (*h).gc_flags & GC_FLAG_MARKED == 0 {
-                    (*h).gc_flags |= GC_FLAG_MARKED;
+                if !crate::gc::mark_state::is_marked(h) {
+                    crate::gc::mark_state::set_marked(h);
                     self.marked.push(h);
                 }
             }
@@ -103,10 +103,10 @@ mod oracle {
                     self.addr(forwarding_address(h) as usize);
                     return;
                 }
-                if (*h).gc_flags & GC_FLAG_MARKED != 0 {
+                if crate::gc::mark_state::is_marked(h) {
                     return;
                 }
-                (*h).gc_flags |= GC_FLAG_MARKED;
+                crate::gc::mark_state::set_marked(h);
                 self.marked.push(h);
                 if gc_type_rewrite_descriptor_kind((*h).obj_type) != GcRewriteDescriptorKind::Leaf {
                     self.work.push(h);
@@ -165,13 +165,16 @@ mod oracle {
             .map(|&h| h as usize)
             .collect();
         for &h in &trace.marked {
-            unsafe { (*h).gc_flags &= !GC_FLAG_MARKED };
+            unsafe { crate::gc::mark_state::clear_marked(h) };
         }
         leaves
     }
 }
 
 pub(super) fn collect() {
+    // R-LIMIT-COUNTS-PROMOTION: the open full's limit, asked with what this
+    // service can promote, before anything below holds the collector.
+    super::minor_in_cycle::ask_limit_before_minor();
     // Must precede the root scan, and runs while allocation is still legal.
     super::roots::ensure_stack_maps_built();
     let _in_alloc = InAlloc(GC_FLAGS.with(|flags| {
@@ -179,6 +182,11 @@ pub(super) fn collect() {
         flags.set(previous | GC_FLAG_IN_ALLOC);
         previous & GC_FLAG_IN_ALLOC
     }));
+    // R-MINOR-IN-CYCLE (TRIGFULL1): inside an open budgeted full the young
+    // leaves read live through the full's young TAMS; the service judges them
+    // by its own verdict, and a leaf it promotes is live for the full. Dropped
+    // last, after the retirement below.
+    let _open_full = super::minor_in_cycle::enter_without_malloc_sweep();
     let _step = super::allocation_pacing::CollectorStepGuard::enter();
     let _change =
         super::heap_generation::HeapChange::begin(super::heap_generation::HeapChangeKind::Sweep);
@@ -220,15 +228,15 @@ pub(super) fn collect() {
         for h in crate::arena::young_leaf_headers() {
             if super::leaf_escape::has_escaped(h) {
                 escaped += 1;
-                if (*h).gc_flags & GC_FLAG_MARKED == 0 {
-                    (*h).gc_flags |= GC_FLAG_MARKED;
+                if !crate::gc::mark_state::is_marked(h) {
+                    crate::gc::mark_state::set_marked(h);
                     verdict.marked.push(h);
                 }
             }
         }
         #[cfg(any(test, debug_assertions))]
         for &leaf in &precise {
-            let live = (*(leaf as *const GcHeader)).gc_flags & GC_FLAG_MARKED != 0;
+            let live = crate::gc::mark_state::is_marked(leaf as *const GcHeader);
             assert!(
                 live,
                 "leaf verdict dropped a leaf the precise service proves live: leaf {leaf:#x}"
@@ -247,7 +255,7 @@ pub(super) fn collect() {
         // Retirement unmaps or pools dead headers before this clear; only
         // marked survivors are present here, so every address remains valid.
         for &h in &verdict.marked {
-            (*h).gc_flags &= !GC_FLAG_MARKED;
+            crate::gc::mark_state::clear_marked(h);
         }
         LEAF_SERVICES.with(|c| c.set(c.get() + 1));
         if gc_trace_enabled() {
@@ -422,7 +430,9 @@ mod tests {
                 crate::arena::HeapGeneration::Old
             );
             assert_eq!(
-                (*header_from_user_ptr(live as *const u8)).gc_flags & GC_FLAG_MARKED,
+                u8::from(crate::gc::mark_state::is_marked(header_from_user_ptr(
+                    live as *const u8
+                ))),
                 0
             );
         })

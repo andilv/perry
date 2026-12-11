@@ -48,7 +48,8 @@ pub fn tok_store(m: &mut Model, t: Tok, _key: Key, src: NodeId) {
     crate::family_reach::tok(m, t, _key);
     // This exact slot is read by the two runtime stack getters. Other
     // units or unseen modules may call them outside the current solve.
-    if !m.foreign_code() && matches!(m.toks[t as usize], TokKind::Builtin(BuiltinNs::Error))
+    if !m.foreign_code()
+        && matches!(m.toks[t as usize], TokKind::Builtin(BuiltinNs::Error))
         && matches!(_key, Key::Named(a) if m.atoms[a as usize] == "prepareStackTrace")
     {
         return;
@@ -481,6 +482,24 @@ pub(super) fn realm_born_method(
                     {
                         effects::run_native(m, e, t, call)
                     }
+                    // Rule EE-BORN: a method of the runtime's
+                    // `EventEmitter.prototype` (node_stream_event_emitter.rs)
+                    // runs the C5 contract on a realm-born emitter (an HTTP
+                    // server), as on every other emitter (`native_method`):
+                    // `emit` calls the kept listeners, `removeListener`
+                    // returns the emitter (the once wrapper's removal step).
+                    Some(_)
+                        if holder.name == EE_PROTO
+                            && ee_born_on()
+                            && native_protocol::event_emitter_method(
+                                m,
+                                t,
+                                ThisArg::Tok(t),
+                                native_protocol::emit_event_may_be_error(m, call),
+                                true,
+                                name,
+                                call,
+                            ) => {}
                     _ => unknown_method(m, call, why),
                 },
                 RealmOwnValue::Accessor { .. } | RealmOwnValue::Other => {
@@ -492,6 +511,90 @@ pub(super) fn realm_born_method(
             }
         }
     }
+}
+
+/// Rule EE-BORN on every dispatch path: member `identity` of the realm's
+/// `EventEmitter.prototype` called on receiver `r`, an object a realm
+/// declaration made (`fresh(P)`, an HTTP server) whose declared chain finds
+/// that member on `EventEmitter.prototype`. A realm-born emitter is
+/// realm-born whichever path calls into it (a method call, the member read
+/// as a value and called, a declaration's `calls(field(result, on))`): its
+/// `_events` is the runtime's map, none of the program's (EE-REALM), so the
+/// member's declared steps on a program map (`addListener`'s
+/// `_addListener`) are no model of it; the C5 contract is. `Some(name)`:
+/// the member's key.
+pub(crate) fn ee_born_member(m: &Model, identity: &str, r: Tok) -> Option<&'static str> {
+    let name = identity.strip_prefix(EE_PROTO)?.strip_prefix('.')?;
+    if !ee_born_on() {
+        return None;
+    }
+    let TokKind::Obj(tm, _) = m.toks[r as usize] else {
+        return None;
+    };
+    // A program class whose chain ends in node's EventEmitter: its
+    // instance's `_events` is the map the declared initializer made for it
+    // (`EventEmitter.init` per receiver; rule EE-STORE pairs it), a runtime
+    // map as a realm-born emitter's is.
+    if ee_class_instance(m, tm) {
+        let ee = members::realm_entry(EE_PROTO)?;
+        return ee.own.iter().find(|p| p.key == name).map(|p| p.key);
+    }
+    let TmplKind::BObj { what, .. } = m.tmpls[tm as usize].kind else {
+        return None;
+    };
+    let born = members::realm_born(what)?;
+    match members::realm_chain_find(born, name) {
+        members::RealmFind::Own(p, holder) if holder.name == EE_PROTO => Some(p.key),
+        _ => None,
+    }
+}
+
+/// Is `tm` a program class whose parent chain ends in the realm's
+/// EventEmitter (`native_parent`), with no accessor of the chain under
+/// `_events` to take init's [[Set]] of it?
+fn ee_class_instance(m: &Model, tm: TmplId) -> bool {
+    if !matches!(m.tmpls[tm as usize].kind, TmplKind::Class { .. }) {
+        return false;
+    }
+    let events = m.atom_index.get("_events");
+    if events.is_some_and(|a| m.tmpls[tm as usize].accessor_keys.contains(a)) {
+        return false;
+    }
+    let mut at = Some(tm);
+    while let Some(t) = at {
+        if let Some((_, np)) = &m.tmpls[t as usize].native_parent {
+            return np == "EventEmitter";
+        }
+        at = m.tmpls[t as usize].parent;
+    }
+    false
+}
+
+/// EE-BORN's call (`ee_born_member`): the C5 contract on realm-born
+/// emitter `r`; a member C5 has no arm for runs its declaration `e`.
+pub(crate) fn ee_born_call(
+    m: &mut Model,
+    e: &'static perry_hir::realm_manifest::RealmEntry,
+    name: &str,
+    r: Tok,
+    call: CallId,
+) {
+    let may_be_error = native_protocol::emit_event_may_be_error(m, call);
+    if !native_protocol::event_emitter_method(m, r, ThisArg::Tok(r), may_be_error, true, name, call)
+    {
+        effects::run_native(m, e, r, call);
+    }
+}
+
+/// The realm's `EventEmitter.prototype` (rule EE-BORN).
+const EE_PROTO: &str = "node:events.EventEmitter.prototype";
+
+/// Rule EE-BORN's switch: `PERRY_FACTS_EEBORN=0` leaves a realm-born
+/// emitter's `EventEmitter.prototype` methods without declared effects
+/// unknown.
+fn ee_born_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_EEBORN").as_deref() != Ok("0"))
 }
 
 /// The wrapper kind a `new Number(x)` / `new String(x)` / `new Boolean(x)`
@@ -921,7 +1024,14 @@ pub(super) fn proto_method_inner(m: &mut Model, p: Tok, origin: Tok, key: Key, c
                     let key = Key::Named(m.atom(&format!("{WK_PREFIX}toStringTag")));
                     let dst = m.node_l("tostringtag-read");
                     m.nodes[dst as usize].sink = true;
-                    m.cons(recv, Cons::Load { key, dst });
+                    m.cons(
+                        recv,
+                        Cons::Load {
+                            key,
+                            dst,
+                            region: m.thrown,
+                        },
+                    );
                     ret_prim(m, call, prim::STR);
                 }
                 m.add_tok(recv, origin);
@@ -1022,12 +1132,20 @@ pub(crate) fn annexb_define(m: &mut Model, origin: Tok, call: CallId, setter: bo
     // holds finitely many, else under any key (`Cons::AccessorKeyed`,
     // DEF-KEY). The accessor rule installs only a callable getter
     // (step 2: IsCallable(getter), else a TypeError and no define).
+    // Rule ACC-KEY-BFN: a builtin function is such an object too (an
+    // ordinary object, 10.3; B.2.2.2 defines on it what it defines on any
+    // receiver): its computed-key define writes the names the key spells,
+    // not an any-key accessor on every builtin function the receiver may
+    // be (the CASCADE rule: no any-key write onto a builtin object the
+    // key does not reach).
+    let bfn = matches!(m.toks[origin as usize], TokKind::BuiltinFn(_)) && !m.acc_bfn_sabotage;
     let realm = own
         && c.spread.is_empty()
-        && matches!(
-            m.toks[origin as usize],
-            TokKind::Builtin(_) | TokKind::NativeProto(..)
-        );
+        && (bfn
+            || matches!(
+                m.toks[origin as usize],
+                TokKind::Builtin(_) | TokKind::NativeProto(..)
+            ));
     let lit = realm && m.call_lit.contains_key(&call);
     if modeled || own {
         let key = if own && !lit {
