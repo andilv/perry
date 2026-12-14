@@ -33,6 +33,10 @@ permissions:
 jobs:
   build:
     strategy:
+      # Every leg builds independently: a failing leg (a musl-only link
+      # break, say) must not cancel the others — the surviving artifacts
+      # still ship, and the failed leg reports red on its own.
+      fail-fast: false
       matrix:
         include:
           - os: macos-14
