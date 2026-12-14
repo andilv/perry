@@ -70,6 +70,7 @@ fn empty_opts() -> CompileOptions {
         module_init_deps: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
+        performance_now_is_clock: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -187,6 +188,7 @@ fn module_with_large_pointer_array_literal(element_count: usize) -> Module {
         class_family_syntax: None,
         requested_modules: Vec::new(),
         locally_redeclared_imports: Vec::new(),
+        imported_globals: Vec::new(),
     }
 }
 
@@ -280,6 +282,7 @@ fn module_with_large_local_array_push(element_count: usize) -> Module {
         class_family_syntax: None,
         requested_modules: Vec::new(),
         locally_redeclared_imports: Vec::new(),
+        imported_globals: Vec::new(),
     }
 }
 
@@ -477,7 +480,8 @@ fn apush_region_from_inbounds(ir: &str) -> ApushRegion {
     // A call-site stack check (`expr::stack_guard`, 36a74ffa6a) may sit on an
     // edge into a calling block of the push (the bookkeeping block calls the
     // layout note): every edge into that block enters `stack_guard.call.*`
-    // first, and the check rejoins it. The walk passes through those blocks
+    // first, and the check falls through into it (its overflow arm ends in
+    // `unreachable`). The walk passes through those blocks
     // (they hold no marker) so the push's own blocks behind them stay in the
     // region.
     let mut order: Vec<String> = Vec::new();

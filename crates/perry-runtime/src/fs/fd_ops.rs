@@ -205,8 +205,21 @@ fn register_opened_file(file: impl Into<FdEntry>, path_str: &str, append_mode: b
 /// `fs.WriteStream` open. Path validation (the throwing kind) already ran on
 /// the constructing turn, so this takes the decoded Rust path and never
 /// throws; the caller turns an `Err` into the stream's `'error'` event.
-pub(crate) fn fs_open_path_str_result(path_str: &str, flags: &str) -> Result<i32, std::io::Error> {
-    let (opts, append_mode) = open_options_from_flag_str(flags);
+/// `mode` is node's `{ mode }`, the `open(2)` mode argument: it applies only
+/// when the open creates the file.
+pub(crate) fn fs_open_path_str_mode_result(
+    path_str: &str,
+    flags: &str,
+    mode: Option<u32>,
+) -> Result<i32, std::io::Error> {
+    let (mut opts, append_mode) = open_options_from_flag_str(flags);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode & 0o7777);
+    }
+    #[cfg(not(unix))]
+    let _ = (&mut opts, mode);
     let file = opts.open(crate::agent_state::os_path_str(path_str))?;
     Ok(register_opened_file(file, path_str, append_mode))
 }
@@ -225,6 +238,8 @@ pub extern "C" fn js_fs_open_sync(path_value: f64, flags_value: f64) -> f64 {
     }
 }
 
+// node closeSync: validate the fd, the close.
+crate::realm_decl! { "node:fs.closeSync", effects = { coerce(arg(0), ShallowInspect); stores(fresh); returns(prim(undefined)) } }
 /// `fs.closeSync(fd)` — close a registry fd.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_fs_close_sync(fd_value: f64) -> i32 {
@@ -690,6 +705,8 @@ pub extern "C" fn js_fs_write_sync_options_dispatch(
     }
 }
 
+// node readvSync: the fd validated, the read into each buffer, the byte count; it calls no program function.
+crate::realm_decl! { "node:fs.readvSync", effects = { coerce(arg(0), ShallowInspect); coerce(arg(2), ShallowInspect); stores_bytes(elems(arg(1))); stores(fresh); returns(prim(num)) } }
 /// `fs.readvSync(fd, buffers[, position])` — deterministic Buffer[] subset.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_fs_readv_sync(fd_value: f64, buffers_value: f64, position_value: f64) -> f64 {
@@ -787,6 +804,8 @@ pub extern "C" fn js_fs_readv_sync(fd_value: f64, buffers_value: f64, position_v
     })
 }
 
+// node writevSync: the fd validated, each buffer written, the byte count; it calls no program function.
+crate::realm_decl! { "node:fs.writevSync", effects = { coerce(arg(0), ShallowInspect); coerce(arg(2), ShallowInspect); reads(elems(arg(1))); stores(fresh); returns(prim(num)) } }
 /// `fs.writevSync(fd, buffers[, position])` — deterministic Buffer[] subset.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_fs_writev_sync(fd_value: f64, buffers_value: f64, position_value: f64) -> f64 {
@@ -932,6 +951,8 @@ pub extern "C" fn js_fs_statfs_sync(path_value: f64) -> f64 {
     js_fs_statfs_sync_options(path_value, f64::from_bits(crate::value::TAG_UNDEFINED))
 }
 
+// node statfsSync: getValidatedPath, options.bigint, the StatFs record.
+crate::realm_decl! { "node:fs.statfsSync", effects = { path(arg(0)); reads(field(arg(1), bigint)); stores(fresh); returns(fresh(Object.prototype, fields = {type: prim(num | bigint), bsize: prim(num | bigint), frsize: prim(num | bigint), blocks: prim(num | bigint), bfree: prim(num | bigint), bavail: prim(num | bigint), files: prim(num | bigint), ffree: prim(num | bigint)})) } }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_fs_statfs_sync_options(path_value: f64, options_value: f64) -> f64 {
     // #2921 — Node validates `path` and surfaces filesystem errors instead of

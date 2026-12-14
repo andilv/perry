@@ -142,6 +142,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("llvm.fptosi.sat.i32.f64", I32, &[DOUBLE]);
     module.declare_function("llvm.sqrt.f64", DOUBLE, &[DOUBLE]);
     module.declare_function("llvm.floor.f64", DOUBLE, &[DOUBLE]);
+    module.declare_function("llvm.roundeven.f64", DOUBLE, &[DOUBLE]);
     module.declare_function("llvm.ceil.f64", DOUBLE, &[DOUBLE]);
     module.declare_function("llvm.fabs.f64", DOUBLE, &[DOUBLE]);
     module.declare_function("llvm.copysign.f64", DOUBLE, &[DOUBLE, DOUBLE]);
@@ -893,6 +894,13 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_string_replace_all_string", I64, &[I64, I64, I64]);
     module.declare_function("js_string_equals", I32, &[I64, I64]);
     module.declare_function("js_string_equals_value", I32, &[DOUBLE, DOUBLE]);
+    for name in [
+        "js_string_slice_eq",
+        "js_string_substring_eq",
+        "js_string_substr_eq",
+    ] {
+        module.declare_function(name, I32, &[DOUBLE, DOUBLE, DOUBLE, DOUBLE]);
+    }
     module.declare_function("js_string_compare", I32, &[I64, I64]);
     // Repsel Phase 3a (canonical-Str locals): boxed-operand variants for the
     // non-proven-heap compare arms. `js_jsvalue_equals` content-compares
@@ -1666,6 +1674,9 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // class_id from the value (ClassRef payload or ObjectHeader.class_id)
     // and wires the (child, parent) edge into CLASS_REGISTRY.
     module.declare_function("js_register_class_parent_dynamic", VOID, &[I32, DOUBLE]);
+    // R-HERITAGE-UNBORN: (class id, global name bytes, length) -> 1 when the
+    // definition needed no read of the global (no realm global yet).
+    module.declare_function("js_class_heritage_unborn_global", I32, &[I32, PTR, I32]);
     // Read back the parent VALUE stashed by `js_register_class_parent_dynamic`
     // at decl time, so `super()` resolves the parent from the module-init scope
     // instead of re-evaluating its extends expression in the constructor scope.
