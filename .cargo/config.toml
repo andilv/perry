@@ -51,7 +51,7 @@ rustflags = ["-C", "force-unwind-tables=yes", "-Z", "use-sync-unwind=yes"]
 # binary pure static musl. (The release pipeline's musl legs are exempt: they
 # build inside Alpine with a musl-built LLVM, so llvm-inprocess stays ON.)
 [target.aarch64-unknown-linux-musl]
-rustflags = ["-L", "native=/usr/lib/aarch64-linux-musl", "-C", "force-unwind-tables=yes", "-Z", "use-sync-unwind=yes"]
+rustflags = ["-L", "native=/usr/lib/aarch64-linux-musl", "-C", "force-unwind-tables=yes", "-Z", "use-sync-unwind=yes", "-C", "link-arg=-lgcc"]
 
 # A specific-triple table also shadows any cfg-table flags, and — like every
 # target table — replaces `[build]` entirely, so the full list is repeated.
@@ -59,11 +59,17 @@ rustflags = ["-L", "native=/usr/lib/aarch64-linux-musl", "-C", "force-unwind-tab
 # `Error.stack` walked the `rbp` chain, but the capture now steps frames by
 # their unwind tables (`perry-runtime/src/eh_walker_trace.rs`), so frame
 # pointers are pure cost (~3% of runtime instructions; tsc +2.6%, Zod +3.4%).
+# `-lgcc`: rustc's musl link passes only `-lunwind -lc` under
+# `-nodefaultlibs`, and with `build-std-features = []` compiler_builtins
+# carries no C intrinsics — mimalloc's C objects (the compiler binary's
+# global allocator) call `__popcountdi2`, which gcc's libgcc.a provides. The
+# gnu link gets libgcc from rustc's default set; musl must ask for it.
 [target.x86_64-unknown-linux-musl]
 rustflags = [
   "-L", "native=/usr/lib/x86_64-linux-musl",
   "-C", "force-unwind-tables=yes",
   "-Z", "use-sync-unwind=yes",
+  "-C", "link-arg=-lgcc",
 ]
 
 # Ubuntu gcc 13 defaults to -D_FORTIFY_SOURCE=3, and on aarch64 its codegen
