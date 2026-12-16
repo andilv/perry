@@ -28,15 +28,16 @@ mod set_cells;
 pub use set_cells::*;
 mod realm_cells;
 pub use realm_cells::*;
-pub mod layouts;
+pub mod builtin_records;
 pub mod facts;
+pub mod layouts;
 pub use layouts::*;
 pub mod realm_header;
 pub mod realm_phase;
 pub use realm_phase::{
-    realm_accessor_global, realm_core_global, realm_data_global, realm_global_position, realm_rest_global,
-    realm_value_global, REALM_CORE_GLOBALS, REALM_GLOBAL_KEYS, REALM_REST_GLOBALS,
-    REALM_REST_NAMES, REALM_UNBOUND_POISON, REALM_VALUE_GLOBALS,
+    realm_accessor_global, realm_core_global, realm_data_global, realm_global_position,
+    realm_rest_global, realm_value_global, REALM_CORE_GLOBALS, REALM_GLOBAL_KEYS,
+    REALM_REST_GLOBALS, REALM_REST_NAMES, REALM_UNBOUND_POISON, REALM_VALUE_GLOBALS,
 };
 
 /// `object::shapes::SHAPE_ID_BASE`: the first ShapeId.
@@ -256,8 +257,17 @@ pub const BUILTIN_NAMESPACES: [&str; 15] = [
     "console", "Math", "JSON", "Reflect", "Object", "Number", "String", "Array", "Promise", "Date",
     "Symbol", "BigInt", "Atomics", "Intl", "Boolean",
 ];
-/// Builtin prototype families plus builtin namespaces: the intrinsic slots.
-pub const INTRINSIC_FAMILIES: usize = BUILTIN_PROTO_FAMILIES + BUILTIN_NAMESPACES.len();
+/// The intrinsic slot of `%DataView.prototype%`, after the namespaces. The
+/// prototype is a runtime prototype outside DEC 250's lock (sealed under the
+/// runtime family): the program may patch it as in node, and any write,
+/// define, delete or relink of it sets its own shadow bit. A compiled DataView
+/// accessor (`lower_call/dataview_intrinsic.rs`) reads that bit through this
+/// slot. The pristine stand-in until the thread realm builds the prototype
+/// (it is lazy: no DataView exists before it).
+pub const INTRINSIC_DATA_VIEW_PROTO: usize = BUILTIN_PROTO_FAMILIES + BUILTIN_NAMESPACES.len();
+/// Builtin prototype families, builtin namespaces and `%DataView.prototype%`:
+/// the intrinsic slots.
+pub const INTRINSIC_FAMILIES: usize = INTRINSIC_DATA_VIEW_PROTO + 1;
 
 /// The intrinsic family of builtin namespace `name`, if it is one.
 pub fn builtin_namespace_family(name: &str) -> Option<usize> {
@@ -284,6 +294,12 @@ pub const AGENT_PTR_SHAPE_DIR: usize = 0;
 /// that form: the front adds the floor back inside its load displacements,
 /// and the site passes the value its test already holds.
 pub const RECEIVER_HANDLE_FLOOR: usize = 0x20_0000;
+/// `perry/ui` window and state ids. They have their own bands so that a member access whose
+/// receiver is not bound at compile time identifies the object from the id alone.
+pub const UI_WINDOW_ID_BAND_START: usize = 0xE_0000;
+pub const UI_WINDOW_ID_BAND_END: usize = 0xF_0000;
+pub const UI_STATE_ID_BAND_START: usize = 0xF_0000;
+pub const UI_STATE_ID_BAND_END: usize = 0x10_0000;
 
 /// Object model step 5 (case 2c): the size of one ordinary-band shape record
 /// (`perry-runtime` `object/shapes_store.rs` `ShapeRecord`). Record `id` of
@@ -419,6 +435,14 @@ pub const PACKED_F64_LOOP_MAX_CAPACITY: u32 = 16_000_000;
 /// byte). Emitted byte-access guards accept exactly these two.
 pub const GC_TYPE_BUFFER: u8 = 0x4c;
 pub const GC_TYPE_BUFFER_UINT8ARRAY: u8 = 0x40;
+/// `gc::GC_TYPE_BUFFER_DATA_VIEW`: a `DataView` (always a view, so its header
+/// type byte carries `BYTES_TYPE_VIEW` too). Emitted DataView accessors
+/// (`lower_call/dataview_intrinsic.rs`) admit exactly this brand.
+pub const GC_TYPE_BUFFER_DATA_VIEW: u8 = 0x4d;
+/// `gc::GC_TYPE_BUFFER_ARRAY_BUFFER`: an `ArrayBuffer` owner. An emitted
+/// DataView `buffer` read answers a view's owner of exactly this type
+/// (`property_get/data_view_named.rs`).
+pub const GC_TYPE_BUFFER_ARRAY_BUFFER: u8 = 0x4e;
 /// Header-less symbols must be screened before trusting a buffer layout.
 pub const SYMBOL_HEADER_MAGIC: u32 = 0x5359_4D42;
 /// `SymbolHeader.registered` bits. `SYMBOL_GLOBAL_REGISTRY`: born by
@@ -1443,6 +1467,7 @@ pub struct WasmEhCheckpoint {
     pub private_member_access_hints: u64,
     pub namespace_override: u64,
     pub to_primitive: u64,
+    pub ui_owner: u64,
 }
 
 /// One canonical key's immutable attribute word, including cumulative prefix

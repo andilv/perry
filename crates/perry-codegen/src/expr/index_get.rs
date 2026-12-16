@@ -62,9 +62,10 @@ pub(crate) use foreign_counter::{
 use foreign_counter::{affine_packed_loop_read, emit_affine_index_i64, foreign_packed_loop_read};
 pub(super) mod inline_dyn_typed_array;
 
+pub(super) use guarded_array::packed_f64_loop_fact;
 use guarded_array::{
     lower_guarded_array_index_get, lower_packed_f64_loop_index_get,
-    lower_region_validated_array_index_get, packed_f64_loop_fact,
+    lower_region_validated_array_index_get,
 };
 pub(super) use inline_dyn_typed_array::lower_inline_dyn_typed_array_get;
 mod runtime_key;
@@ -163,9 +164,22 @@ pub(crate) fn numeric_index_has_integer_array_index_proof(ctx: &FnCtx<'_>, index
 
 use super::proven_view_access::bitand_has_nonnegative_i32_mask;
 
+/// `cond` goes on to a new block `name`, else to `other`; the new block is
+/// current.
+pub(crate) fn branch(ctx: &mut FnCtx<'_>, cond: &str, name: &str, other: &str) {
+    let on = ctx.new_block(name);
+    let on_l = ctx.block_label(on);
+    ctx.block().cond_br(cond, &on_l, other);
+    ctx.current_block = on;
+}
+
 /// Load the packed-loop counter's i32 shadow slot and apply the constant
 /// index offset.
-fn load_packed_loop_index_i32(ctx: &mut FnCtx<'_>, i32_slot: &str, offset: i32) -> String {
+pub(super) fn load_packed_loop_index_i32(
+    ctx: &mut FnCtx<'_>,
+    i32_slot: &str,
+    offset: i32,
+) -> String {
     let idx_i32 = ctx.block().load(I32, i32_slot);
     match offset.cmp(&0) {
         std::cmp::Ordering::Equal => idx_i32,
@@ -487,10 +501,10 @@ pub(crate) fn lower_numeric_index_get_for_number_context(
         let number = super::rest_elems::Want::Number;
         return super::rest_elems::lower_read(ctx, expr, floor, number).map(Some);
     }
-    if let Some(v) = const_array::try_lower(ctx, expr)? {
+    if let Some(v) = crate::try_lower!(ctx, const_array::try_lower(ctx, expr))? {
         return Ok(Some(v));
     }
-    if let Some(v) = walk_read::try_lower(ctx, expr)? {
+    if let Some(v) = crate::try_lower!(ctx, walk_read::try_lower(ctx, expr))? {
         return Ok(Some(v));
     }
     // The floor's own witness first: a key past it is that claim's miss,
@@ -499,7 +513,7 @@ pub(crate) fn lower_numeric_index_get_for_number_context(
     elem_floor::witness(ctx, expr)?;
     array_rep::witness(ctx, expr)?;
     // b2: a loop's descriptor read (`descriptor_read`).
-    if let Some(v) = descriptor_read::try_lower(ctx, expr, true)? {
+    if let Some(v) = crate::try_lower!(ctx, descriptor_read::try_lower(ctx, expr, true))? {
         return Ok(Some(v));
     }
     if let Some(v) = super::held_len::lower_read(ctx, object, index, *element_offset, true)? {
@@ -726,7 +740,7 @@ pub(crate) fn lower_unknown_local_index_get_for_number_context(
     let Expr::LocalGet(id) = object.as_ref() else {
         return Ok(None);
     };
-    if let Some(v) = walk_read::try_lower(ctx, expr)? {
+    if let Some(v) = crate::try_lower!(ctx, walk_read::try_lower(ctx, expr))? {
         return Ok(Some(v));
     }
     // The floor's own witness first: a key past it is that claim's miss,
@@ -866,21 +880,15 @@ fn lower_bounded_array_index_get_checked(
     // the receiver is lazy. Issue #233: also detect FORWARDED arrays; the
     // slow path's `clean_arr_ptr` follows the chain.
     //
-    // #7574: the test is now POSITIVE — `obj_type == GC_TYPE_ARRAY` — instead
-    // of "not lazy". `is_array_expr` is satisfied by a DECLARED `Type::Array`,
-    // and a declared type is a hint, never a layout fact (CLAUDE.md, *Known
-    // Limitations*), so `const a: number[] = new MyArr()` (a `class X extends
-    // Array` instance — a plain `ObjectHeader`) reached the raw
-    // `gep + load double` at `handle + 8 + idx*8`, i.e. straight into
-    // `parent_class_id ‖ field_count`, then the `keys_array` and `meta`
-    // POINTERS — reading two live GC child edges out as user doubles. The
-    // sibling tier in `index_get/guarded_array.rs` has always tested
-    // `GC_TYPE_ARRAY` here; this one only excluded lazy arrays.
+    // #7574: the test is POSITIVE — `obj_type == GC_TYPE_ARRAY` — not "not lazy": a DECLARED
+    // `Type::Array` is a hint, never a layout fact (CLAUDE.md, *Known Limitations*), so
+    // `const a: number[] = new MyArr()` (a `class X extends Array` instance, a plain
+    // `ObjectHeader`) must not reach the raw `gep + load double`, which would read the
+    // `keys_array` and `meta` POINTERS out as user doubles. `index_get/guarded_array.rs` tests
+    // `GC_TYPE_ARRAY` the same way.
     //
-    // Strictly more restrictive than the old test (`GC_TYPE_LAZY_ARRAY` is 9,
-    // so `!= GC_TYPE_ARRAY` subsumes `== GC_TYPE_LAZY_ARRAY`): no receiver that
-    // used to take the slow path now takes the fast one. It is also one
-    // instruction CHEAPER — a single `icmp ne` replaces `icmp eq` + `or`.
+    // `GC_TYPE_LAZY_ARRAY` is 9, so `!= GC_TYPE_ARRAY` subsumes `== GC_TYPE_LAZY_ARRAY`, and a
+    // single `icmp ne` does the whole test.
     let gc_type_addr = blk.sub(I64, &arr_handle, "8");
     let gc_type_ptr = blk.inttoptr(I64, &gc_type_addr);
     let gc_type = blk.load(I8, &gc_type_ptr);
@@ -965,6 +973,7 @@ fn with_confined_read<'a, T>(
 pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     let _fallback = crate::fallback_diag::enter_expr(ctx, expr);
     let _consumed = crate::facts_consumed::enter(expr, &ctx.func.name);
+    crate::verify_facts::dead_site(ctx, expr);
     if let Some(v) = lower_for_in_key(ctx, expr)? {
         return Ok(v);
     }
@@ -975,10 +984,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         let value = super::rest_elems::Want::Value;
         return super::rest_elems::lower_read(ctx, expr, floor, value);
     }
-    if let Some(v) = const_array::try_lower(ctx, expr)? {
+    if let Some(v) = crate::try_lower!(ctx, const_array::try_lower(ctx, expr))? {
         return Ok(v);
     }
-    if let Some(v) = walk_read::try_lower(ctx, expr)? {
+    if let Some(v) = crate::try_lower!(ctx, walk_read::try_lower(ctx, expr))? {
         return Ok(v);
     }
     // The floor's own witness first: a key past it is that claim's miss,
@@ -987,7 +996,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     elem_floor::witness(ctx, expr)?;
     array_rep::witness(ctx, expr)?;
     // b2: a loop's descriptor read (`descriptor_read`).
-    if let Some(v) = descriptor_read::try_lower(ctx, expr, false)? {
+    if let Some(v) = crate::try_lower!(ctx, descriptor_read::try_lower(ctx, expr, false))? {
         return Ok(v);
     }
     // Step 4b / array S3: a planned-bare element read inside a loop region.
@@ -1038,16 +1047,18 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 }
             }
             // #10509: must precede every receiver-proof tier below.
-            if let Some(v) =
-                crate::codegen::arguments::try_lower_elided_arguments_index_get(ctx, object, index)?
-            {
+            if let Some(v) = crate::try_lower!(
+                ctx,
+                crate::codegen::arguments::try_lower_elided_arguments_index_get(ctx, object, index)
+            )? {
                 return Ok(v);
             }
             // A field declared as a typed array: the declared kind selects the
             // inline owner-brand proof (expr/typed_element.rs).
-            if let Some(value) =
-                super::typed_element::try_lower_read(ctx, object, index, *element_offset, false)?
-            {
+            if let Some(value) = crate::try_lower!(
+                ctx,
+                super::typed_element::try_lower_read(ctx, object, index, *element_offset, false)
+            )? {
                 return Ok(value);
             }
             // A declared array keeps its own tier order below.
@@ -1161,10 +1172,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 }
                 // Same proven view, a Number/BigInt/undefined key of unproven
                 // shape: one run-time index test (expr/proven_view_guarded.rs).
-                if let Some(v) = super::try_lower_proven_view_guarded_load(ctx, object, index)? {
+                if let Some(v) = crate::try_lower!(
+                    ctx,
+                    super::try_lower_proven_view_guarded_load(ctx, object, index)
+                )? {
                     return Ok(v);
                 }
-                if let Some(value) = super::ta_element_read::try_lower(ctx, object, index, false)? {
+                if let Some(value) = crate::try_lower!(
+                    ctx,
+                    super::ta_element_read::try_lower(ctx, object, index, false)
+                )? {
                     return Ok(value);
                 }
                 if typed_array_index_needs_runtime_key(ctx, object.as_ref(), index.as_ref()) {
@@ -1180,12 +1197,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         }
                     }
                     return rooting::with_operands_rooted(ctx, &[object, index], |ctx, vals| {
-                        // An unproven index on a DECLARED typed array used to go
-                        // straight to `js_typed_array_index_get_dynamic` (a
-                        // registry kind lookup, receiver classification and
-                        // address extraction per read: 299 instructions), while
-                        // the same read through `any` takes the guarded inline
-                        // typed-array arm (60). Use that arm: its exit is the
+                        // An unproven index on a DECLARED typed array takes the guarded inline typed-array arm
+                        // (60 instructions), not `js_typed_array_index_get_dynamic` (a registry kind lookup,
+                        // receiver classification and address extraction per read: 299 instructions); a read
+                        // through `any` takes the same arm. Its exit is the
                         // complete dynamic `[[Get]]`, which covers views,
                         // buffers, non-canonical keys and a lying annotation.
                         let result =
@@ -1215,9 +1230,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // element in-bounds, `TAG_UNDEFINED` OOB), replacing the per-read
                 // runtime call. Gated on a proven integer index; guard misses
                 // (view/detached/wrong-kind) defer to the memory-safe helper.
-                if let Some(value) =
-                    super::ta_param_f64_read::try_lower_ta_param_f64_read(ctx, object, index)?
-                {
+                if let Some(value) = crate::try_lower!(
+                    ctx,
+                    super::ta_param_f64_read::try_lower_ta_param_f64_read(ctx, object, index)
+                )? {
                     return Ok(value);
                 }
 
@@ -1253,7 +1269,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     Ok(result)
                 });
             }
-            if let Some(value) = super::ta_element_read::try_lower(ctx, object, index, false)? {
+            if let Some(value) = crate::try_lower!(
+                ctx,
+                super::ta_element_read::try_lower(ctx, object, index, false)
+            )? {
                 return Ok(value);
             }
             if is_uint8array_receiver(ctx, object) && is_numeric_expr(ctx, index) {
@@ -1380,7 +1399,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // they already do; callers that expect i32 (via the #49
             // `lower_expr_as_i32` path) collapse the `fptosi(sitofp)`
             // round-trip during instcombine.
-            if let Some(v) = try_lower_flat_const_index_get(ctx, object, index)? {
+            if let Some(v) =
+                crate::try_lower!(ctx, try_lower_flat_const_index_get(ctx, object, index))?
+            {
                 return Ok(v);
             }
 
@@ -1416,7 +1437,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     ))
                 });
             }
-            if let Some(value) = super::string_window::try_lower_index_get(ctx, object, index)? {
+            if let Some(value) = crate::try_lower!(
+                ctx,
+                super::string_window::try_lower_index_get(ctx, object, index)
+            )? {
                 return Ok(value);
             }
             // #6750 follow-up: a masked-window fact (dense range-loop or

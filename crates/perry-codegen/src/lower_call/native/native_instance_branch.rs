@@ -7,6 +7,10 @@
         let blk = ctx.block();
         let handle = unbox_to_i64(blk, &recv_val);
         if let Some(sig) = perry_ui_instance_method_lookup(method) {
+            let expanded = (sig.method == "drawImage")
+                .then(|| crate::lower_call::ui_tables::draw_image_args(args))
+                .flatten();
+            let args = expanded.as_deref().unwrap_or(args);
             let uniform_padding =
                 sig.method == "setPadding" && args.len() == 1 && sig.args.len() == 4;
             if sig.method == "setPadding" && !uniform_padding && args.len() != sig.args.len() {
@@ -90,9 +94,8 @@
             }
             return ui_result;
         }
-        // Unknown instance method — fail the compile. Previously this
-        // lowered the args for side effects and returned TAG_UNDEFINED,
-        // which silently swallowed styling calls like `label.setColor(...)`
+        // Unknown instance method — fail the compile. Lowering the args for side effects and
+        // returning TAG_UNDEFINED would silently swallow styling calls like `label.setColor(...)`
         // and `btn.setCornerRadius(...)` (see types/perry/ui/index.d.ts
         // for the real method surface — styling uses the free-function
         // `textSetColor(widget, r, g, b, a)` / `setCornerRadius(widget, r)`

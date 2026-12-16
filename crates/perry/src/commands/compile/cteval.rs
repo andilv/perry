@@ -3,7 +3,7 @@
 //! On by default; `PERRY_CTEVAL=0` turns it off and `PERRY_CTEVAL=1` asks
 //! for it explicitly (perry-codegen `cteval::Mode`). `start` installs the
 //! codegen collector for a plain host program (no Worker, no top-level await,
-//! no `--target`, Linux x86_64, the runner archives installed). After
+//! no `--target`, Linux x86_64 glibc, the runner archives installed). After
 //! codegen, `runner_object` solves the candidate set (perry-codegen
 //! `cteval`), writes the verdicts (`<exe>.cteval.tsv`) and the runner object
 //! the link adds. After the link, `run` runs the program with
@@ -22,8 +22,8 @@ mod format_read;
 
 use super::CompilationContext;
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
 use perry_codegen::codegen::cteval::{self, Collector};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,7 +44,10 @@ const RUNNER_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// `<name><suffix>` of a runner's runtime archive: `libperry_runtime.a` ->
 /// `libperry_runtime_cteval.a` (also the `_instr` variants).
 fn runner_archive(archive: &Path) -> Result<PathBuf> {
-    let name = archive.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let name = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
     let (stem, ext) = name
         .rsplit_once('.')
         .with_context(|| format!("runtime archive with no extension: {}", archive.display()))?;
@@ -144,13 +147,20 @@ pub(super) fn start(
         return Ok(None);
     }
     let tla = ctx.native_modules.values().any(|m| m.has_top_level_await);
-    let host = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let host = cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    ));
     let off = [
         (tla, "the program has top-level await"),
         (target.is_some(), "a --target build"),
-        (!host, "the host is not Linux x86_64"),
+        (!host, "the host is not Linux x86_64 glibc"),
         (!output_is_executable, "the output is not an executable"),
-        (ctx.needs_geisterhand, "the program links the geisterhand runtime"),
+        (
+            ctx.needs_geisterhand,
+            "the program links the geisterhand runtime",
+        ),
     ];
     if let Some((_, why)) = off.iter().find(|(on, _)| *on) {
         if explicit {
@@ -210,7 +220,9 @@ impl Session {
         // Sabotage switch for the gate's tests only: the runner links the
         // program's archives, with no funnel check.
         if std::env::var_os("PERRY_CTEVAL_NO_GATE").is_some() {
-            eprintln!("[cteval] PERRY_CTEVAL_NO_GATE: the runner links the program's runtime archives");
+            eprintln!(
+                "[cteval] PERRY_CTEVAL_NO_GATE: the runner links the program's runtime archives"
+            );
             return Ok((runtime.to_path_buf(), stdlib.cloned()));
         }
         let runner = |archive: &Path| -> Result<PathBuf> {
@@ -241,7 +253,10 @@ impl Session {
         if self.explicit {
             return PathBuf::from(format!("{}{suffix}", exe.display()));
         }
-        let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = exe
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         dir.join(format!("{name}{suffix}"))
     }
 
@@ -285,7 +300,8 @@ impl Session {
     /// writes the image unit's object into `dir` when a module is imaged.
     pub(super) fn run(&self, exe: &Path, dir: &Path) -> Result<Option<PathBuf>> {
         // A bare relative name would be looked up in PATH.
-        let exe = &std::path::absolute(exe).with_context(|| format!("resolve {}", exe.display()))?;
+        let exe =
+            &std::path::absolute(exe).with_context(|| format!("resolve {}", exe.display()))?;
         let out = std::path::absolute(self.report(exe, dir, ".cteval"))?;
         let _ = std::fs::remove_file(&out);
         let started = std::time::Instant::now();
@@ -295,7 +311,10 @@ impl Session {
             .spawn()
             .with_context(|| format!("run {}", exe.display()))?;
         let st = loop {
-            if let Some(st) = child.try_wait().with_context(|| format!("wait for {}", exe.display()))? {
+            if let Some(st) = child
+                .try_wait()
+                .with_context(|| format!("wait for {}", exe.display()))?
+            {
                 break st;
             }
             if started.elapsed() > RUNNER_LIMIT {
@@ -323,25 +342,41 @@ impl Session {
             .filter_map(|l| l.split('\t').nth(1))
             .collect();
         if self.explicit {
-            eprintln!("[cteval] runner {ms} ms; {head}; captured clean {}", imaged.len());
+            eprintln!(
+                "[cteval] runner {ms} ms; {head}; captured clean {}",
+                imaged.len()
+            );
         }
-        let img = format_read::decode(&std::fs::read(&out).with_context(|| format!("read {}", out.display()))?)
-            .map_err(|e| anyhow::anyhow!("cteval image {}: {e}", out.display()))?;
+        let img = format_read::decode(
+            &std::fs::read(&out).with_context(|| format!("read {}", out.display()))?,
+        )
+        .map_err(|e| anyhow::anyhow!("cteval image {}: {e}", out.display()))?;
         // The inits that tripped (the dispatch gate) or threw keep their
         // normal init.
-        let trips: BTreeMap<String, String> = std::fs::read_to_string(format!("{}.trips", out.display()))
-            .with_context(|| format!("read {}.trips", out.display()))?
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .map(|(m, why)| (m.to_owned(), why.to_owned()))
-            .collect();
+        let trips: BTreeMap<String, String> =
+            std::fs::read_to_string(format!("{}.trips", out.display()))
+                .with_context(|| format!("read {}.trips", out.display()))?
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(m, why)| (m.to_owned(), why.to_owned()))
+                .collect();
         if self.explicit && !trips.is_empty() {
-            eprintln!("[cteval] {} candidate inits tripped at run time", trips.len());
+            eprintln!(
+                "[cteval] {} candidate inits tripped at run time",
+                trips.len()
+            );
         }
         let units = self.collector.units();
         let verdicts = cteval::solve(&units, &cteval::declared);
         let order = cteval::ordered(&units, &verdicts);
-        let plan = plan(&img, &cteval::runner_roots(&units, &order), &verdicts, &order, &trips, exe)?;
+        let plan = plan(
+            &img,
+            &cteval::runner_roots(&units, &order),
+            &verdicts,
+            &order,
+            &trips,
+            exe,
+        )?;
         let rep = self.report(exe, dir, ".cteval.image.tsv");
         let mut w = std::io::BufWriter::new(std::fs::File::create(&rep)?);
         writeln!(w, "module\tstatus\tcells\tbytes")?;
@@ -403,7 +438,9 @@ fn global_symbols(exe: &Path) -> Result<(u64, Vec<(u64, u64, String)>)> {
             [a, t, n] => (*a, None, *t, *n),
             _ => continue,
         };
-        let Ok(addr) = u64::from_str_radix(addr, 16) else { continue };
+        let Ok(addr) = u64::from_str_radix(addr, 16) else {
+            continue;
+        };
         if name == "__executable_start" {
             start = Some(addr);
         }
@@ -602,9 +639,21 @@ fn plan(
     let mut report = Vec::new();
     for m in order {
         let cells = &reach[m];
-        let bytes: usize = cells.iter().map(|&c| img.cells.get(c as usize).map_or(0, |c| c.size as usize)).sum();
+        let bytes: usize = cells
+            .iter()
+            .map(|&c| img.cells.get(c as usize).map_or(0, |c| c.size as usize))
+            .sum();
         let w = &why[m];
-        report.push((m.clone(), if w.is_empty() { "imaged".to_owned() } else { format!("not-imaged {w}") }, cells.len(), bytes));
+        report.push((
+            m.clone(),
+            if w.is_empty() {
+                "imaged".to_owned()
+            } else {
+                format!("not-imaged {w}")
+            },
+            cells.len(),
+            bytes,
+        ));
         if w.is_empty() {
             for &c in cells {
                 owner.entry(c).or_insert_with(|| m.clone());

@@ -1,11 +1,8 @@
 //! turnloop P6: Perry's **outbound** HTTP/1.1 on turnloop handles.
 //!
-//! P1 put Perry's sockets on turnloop and P5 put the HTTP/1.1 *server* codec and
-//! TLS there. This is the client half: `fetch`, `axios` and anything else that
-//! issues an outbound request is a state machine driven by `NET_*` completions
-//! on the agent's own `turnloop::Loop` rather than a `reqwest` future driven by
-//! a tokio tick. Since lane G of the tokio removal it is the ONLY transport:
-//! `perry-stdlib` no longer depends on `reqwest` at all.
+//! The client half: `fetch`, `axios` and anything else that issues an outbound
+//! request is a state machine driven by `NET_*` completions on the agent's own
+//! `turnloop::Loop`. It is the ONLY outbound transport in `perry-stdlib`.
 //!
 //! # What drives what
 //!
@@ -37,12 +34,12 @@
 //!
 //! # What is refused
 //!
-//! A thread without a loop of its own is not refused: since turnloop P10
-//! `submit` posts to the thread that owns the agent's loop (`posted`). What is
-//! left is a genuine absence of a loop for the whole agent — a host where
+//! A thread without a loop of its own is not refused: `submit` posts to the
+//! thread that owns the agent's loop (`posted`). What is left is a genuine
+//! absence of a loop for the whole agent — a host where
 //! `Loop::new` failed — plus three request-shaped refusals the owner would make
-//! identically (`Declined`). Each used to fall back to a `reqwest` future; each
-//! now rejects the caller's promise with Node's error for the same input
+//! identically (`Declined`). Each
+//! rejects the caller's promise with Node's error for the same input
 //! (`fetch::transport_error::Rejection`).
 //!
 //! Every policy decision — redirects, the pool, the per-phase deadlines, the
@@ -93,6 +90,8 @@ mod content_decoding;
 mod exchange;
 mod port_policy;
 mod posted;
+#[cfg(target_os = "wasi")]
+pub(crate) mod web;
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -159,12 +158,9 @@ pub(crate) enum Declined {
     /// that will not parse. The error is the policy layer's
     /// (`UND_ERR_NOT_SUPPORTED` / `ERR_INVALID_URL`).
     ///
-    /// The `https://`-proxy half used to fall back to reqwest, which could
-    /// speak TLS to a proxy. That configuration now rejects: carrying it needs
-    /// `turnloop_http::client::ProxyEnvironment::proxy_for` to accept an
-    /// `https` proxy and this engine to run TLS-in-TLS. A `socks5://` proxy
-    /// loses nothing — reqwest was built without its `socks` feature, so it
-    /// failed there too.
+    /// Serving an `https://` proxy needs
+    /// `turnloop_http::client::ProxyEnvironment::proxy_for` to accept one and
+    /// this engine to run TLS-in-TLS.
     Proxy(turnloop_http::Error),
     /// A URL, method, or destination port refused by Fetch policy.
     Unsupported(turnloop_http::Error),
@@ -351,6 +347,10 @@ fn cancel_dead_sources() {
 }
 
 pub(crate) fn cancel_source(ctx: usize) {
+    #[cfg(target_os = "wasi")]
+    if web::abort(0, |owner, _| owner == ctx) > 0 {
+        return;
+    }
     let id = ENGINE.with(|e| {
         e.borrow()
             .requests
@@ -790,6 +790,13 @@ fn prepare(spec: &RequestSpec) -> Result<Prepared, Declined> {
 /// Only a genuine absence of a loop — a host where `Loop::new` failed —
 /// is refused.
 pub(crate) fn submit(spec: RequestSpec, sink: Sink) -> Result<(), Declined> {
+    #[cfg(target_os = "wasi")]
+    {
+        web::check(&spec)?;
+        if web::submit(&spec, sink) {
+            return Ok(());
+        }
+    }
     let direct = tl::available();
     if !direct && !posted::available() {
         // No loop anywhere for this agent. Refuse BEFORE preparing the request: `prepare` reaches
@@ -888,6 +895,8 @@ pub(crate) fn abort_signal(signal_ptr: usize, abort_reason: usize) -> usize {
             .remove(&signal_ptr)
             .unwrap_or_default()
     });
+    #[cfg(target_os = "wasi")]
+    web::abort(abort_reason, |_, key| key == Some(signal_ptr));
     let n = ids.len();
     for id in ids {
         exchange::abort(id, abort_reason);
@@ -919,9 +928,8 @@ fn abort_signal_here(signal_ptr: usize) {
 pub(super) fn proxy_for(url: &url::Url) -> Result<Option<url::Url>, Declined> {
     // `undici.setGlobalDispatcher(new ProxyAgent(uri, token))` is a process-wide
     // override rather than an environment variable, and it wins over the
-    // environment for every origin — undici's own rule, and what the reqwest
-    // client that preceded this engine did (`fetch_client()` returned the proxied client
-    // unconditionally once one was installed). `NO_PROXY` does not apply to it.
+    // environment for every origin — undici's own rule. `NO_PROXY` does not
+    // apply to it.
     if let Some((uri, token)) = global_dispatcher_proxy() {
         let mut parsed = url::Url::parse(&uri).map_err(|_| Declined::Proxy(INVALID_PROXY))?;
         if parsed.scheme() != "http" || parsed.host_str().is_none() {

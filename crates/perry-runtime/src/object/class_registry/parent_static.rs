@@ -107,7 +107,7 @@ pub(crate) fn dynamic_value_class_id(value: f64) -> u32 {
 ///      factory might return when it constructs and returns an
 ///      object) — read `class_id` from the ObjectHeader.
 /// Anything else (closures, primitives, null/undefined) is a no-op:
-/// the class stays parentless, identical to the pre-#711 behavior.
+/// the class stays parentless.
 /// Self-registration (`parent_cid == class_id`) is rejected so a
 /// recursive helper that returns its receiver can't create a cycle — and the
 /// VALUE stash below applies the same rejection (`is_self_heritage_value`).
@@ -611,8 +611,7 @@ pub(crate) fn template_dynamic_parent_value(class_id: u32) -> f64 {
 
 /// #1789: stamp a freshly-allocated object as a heap "class object" (the
 /// value a class EXPRESSION evaluates to). Transitions the authoritative
-/// ShapeId descriptor kind. #8113 deleted the `object_type` compatibility
-/// mirror this also used to write; the descriptor kind is the only record.
+/// ShapeId descriptor kind, which is the only record of it (#8113).
 /// Called by codegen right after `js_object_alloc` in the `ClassExprFresh`
 /// lowering.
 #[unsafe(no_mangle)]
@@ -1193,21 +1192,27 @@ pub(crate) fn lookup_static_method_owner_bytes(
 pub(crate) fn class_method_bind_length_bytes(class_id: u32, name: &[u8]) -> Option<u32> {
     // Exact spec length (default-aware) when codegen recorded it; walk the
     // parent chain so an inherited method's `.length` resolves too.
+    // R-CLASS-RECORD-STATIC: the table holds run-time registrations; a
+    // class's static record carries its declared methods' lengths.
     if let Ok(guard) = CLASS_METHOD_BIND_LENGTHS.read() {
-        if let Some(map) = guard.as_ref() {
-            let mut cid = class_id;
-            let mut depth = 0usize;
-            while cid != 0 && depth < 32 {
-                if let Some(&len) = map.get(&(cid, name.to_vec())) {
-                    return Some(len);
+        let map = guard.as_ref();
+        let mut cid = class_id;
+        let mut depth = 0usize;
+        while cid != 0 && depth < 32 {
+            if let Some(&len) = map.and_then(|map| map.get(&(cid, name.to_vec()))) {
+                return Some(len);
+            }
+            if let Some(len) = super::declarations::class_declaration(cid)
+                .and_then(|decl| decl.record_method_bind_length(name))
+            {
+                return Some(len);
+            }
+            match get_parent_class_id(cid) {
+                Some(p) if p != 0 && p != cid => {
+                    cid = p;
+                    depth += 1;
                 }
-                match get_parent_class_id(cid) {
-                    Some(p) if p != 0 && p != cid => {
-                        cid = p;
-                        depth += 1;
-                    }
-                    _ => break,
-                }
+                _ => break,
             }
         }
     }

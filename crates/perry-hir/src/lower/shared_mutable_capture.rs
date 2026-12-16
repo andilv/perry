@@ -409,7 +409,7 @@ fn rewrite_member_scoped(
 /// otherwise an unrelated same-numbered local in a sibling closure would be
 /// index-rewritten (`local[0]` on a non-array → `undefined`), which 500'd
 /// every route of the Next.js standalone server (#6089). An ambiguous id is
-/// skipped: its capture stays a split cell (the lesser, pre-#6054 behavior)
+/// skipped: its capture stays a split cell (the safer outcome)
 /// instead of corrupting unrelated code.
 fn retain_unambiguous(ids: &mut HashSet<LocalId>, census: &DeclCensus) {
     if std::env::var("PERRY_5951_TRACE").as_deref() == Ok("1") {
@@ -1755,8 +1755,7 @@ fn rewrite_expr(expr: &mut Expr, shared: &HashSet<LocalId>, index_uses: &HashSet
             // no appended captures, so all of its args are values.
             let first_capture = args.len().saturating_sub(*cap_args_appended as usize);
             for (i, a) in args.iter_mut().enumerate() {
-                if i >= first_capture
-                    && matches!(a, Expr::LocalGet(id) if index_uses.contains(id))
+                if i >= first_capture && matches!(a, Expr::LocalGet(id) if index_uses.contains(id))
                 {
                     continue; // auto-appended capture argument: keep the array handle
                 }

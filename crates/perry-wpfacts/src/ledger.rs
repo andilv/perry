@@ -216,6 +216,8 @@ pub(crate) fn route(why: &str) -> Option<Route> {
             || starts("super() outside a known class")
             || starts("method registered on an unresolved class")
             || starts("result of unmodeled HIR construct")
+            || starts("result of a WebAssembly construct")
+            || starts(crate::gen_expr::WASM_OPERAND)
         {
             Route::Unmodeled
         } else if w.contains("unknown function")
@@ -437,6 +439,10 @@ pub(crate) fn classify(origin: &str) -> Option<Unknown> {
             || starts("native module ref")
             // A declared member no arm models (`unmodelled_member`).
             || starts("undescribed realm member")
+            // R-UNSTATED: an absence no self-checked realm declaration
+            // confirms, a parameter past a model-made call's arguments.
+            || starts("unstated absent key")
+            || starts("parameter past a model-made call")
             || starts("result of native module")
             // What a registered native handle's property dispatcher returns.
             || starts("registered native handle property result")
@@ -456,6 +462,8 @@ pub(crate) fn classify(origin: &str) -> Option<Unknown> {
             ReflectiveOperation
         } else if starts("result of unmodeled HIR construct")
             || starts(crate::gen_expr::UNMODELED_OPERAND)
+            || starts(crate::gen_expr::WASM_OPERAND)
+            || starts("result of a WebAssembly construct")
             || starts("untransformed yield")
             || starts("async/generator")
             || starts("literal chunk object outside its birth")

@@ -1,9 +1,10 @@
 use crate::array::ArrayHeader;
 use crate::closure::{js_closure_alloc, ClosureHeader};
+use crate::node_submodules::consumers::raw_ptr_from_value;
 use crate::object::{
     js_object_alloc, js_object_get_field_by_name_f64, js_object_set_field_by_name, ObjectHeader,
 };
-use crate::value::{JSValue, POINTER_MASK, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED};
+use crate::value::{JSValue, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED};
 
 const KEY_COMMANDS: &[u8] = b"__perryReplCommands";
 const KEY_PROMPT: &[u8] = b"__perryReplPrompt";
@@ -52,39 +53,8 @@ fn set_field(obj: *mut ObjectHeader, name: &str, value: f64) {
     js_object_set_field_by_name(obj, key(name), value);
 }
 
-fn raw_ptr_from_value(value: f64) -> usize {
-    let bits = value.to_bits();
-    let jsval = JSValue::from_bits(bits);
-    if jsval.is_pointer() || jsval.is_string() || jsval.is_bigint() {
-        return (bits & POINTER_MASK) as usize;
-    }
-    0
-}
-
-unsafe fn gc_type_for_ptr(raw: usize) -> Option<u8> {
-    if raw < crate::gc::GC_HEADER_SIZE + 0x1000 {
-        return None;
-    }
-    let header = (raw as *const u8).sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
-    let gc_type = (*header).obj_type;
-    if gc_type <= crate::gc::GC_TYPE_MAX {
-        Some(gc_type)
-    } else {
-        None
-    }
-}
-
 fn object_ptr_from_value(value: f64) -> Option<*mut ObjectHeader> {
-    let raw = raw_ptr_from_value(value);
-    if raw < 0x10000 || crate::buffer::is_registered_buffer(raw) {
-        return None;
-    }
-    unsafe {
-        if !matches!(gc_type_for_ptr(raw), Some(crate::gc_object_type_pat!())) {
-            return None;
-        }
-    }
-    Some(raw as *mut ObjectHeader)
+    unsafe { crate::object::native_call_method::object_ptr_from_value(value) }
 }
 
 fn get_prop(value: f64, name: &str) -> f64 {
@@ -100,14 +70,14 @@ fn set_hidden_value(object: f64, name: &[u8], value: f64) {
     }
 }
 
-fn get_hidden_value(object: f64, name: &[u8]) -> f64 {
+pub(crate) fn get_hidden_value(object: f64, name: &[u8]) -> f64 {
     let Some(obj) = object_ptr_from_value(object) else {
         return undefined();
     };
     js_object_get_field_by_name_f64(obj as *const ObjectHeader, hidden_key(name))
 }
 
-fn string_to_rust(value: f64) -> Option<String> {
+pub(crate) fn string_to_rust(value: f64) -> Option<String> {
     let jsval = JSValue::from_bits(value.to_bits());
     if !jsval.is_any_string() {
         return None;
@@ -181,7 +151,7 @@ fn call_method(receiver: f64, name: &str, args: &[f64]) -> f64 {
     call_function(method, receiver, args)
 }
 
-fn listener_event_key(prefix: &[u8], event: f64) -> Option<*mut crate::StringHeader> {
+pub(crate) fn listener_event_key(prefix: &[u8], event: f64) -> Option<*mut crate::StringHeader> {
     let event = string_to_rust(event)?;
     let mut bytes = prefix.to_vec();
     bytes.extend_from_slice(event.as_bytes());

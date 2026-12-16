@@ -204,8 +204,18 @@ fn store_generator_state_slot(
         let offset = super::private_resume_frame::slot_offset(ctx, &capture_idx);
         let address = ctx.block().add(I64, closure_ptr, &offset.to_string());
         let ptr = ctx.block().inttoptr(I64, &address);
-        // GC_STORE_AUDIT(POINTER_FREE): the emitted value's construction,
-        // never a source annotation, proves this write publishes no edge.
+        // The value publishes no edge, but the slot's old word may be one:
+        // the SATB arm logs it while a cycle marks
+        // (`private_resume_frame::store_slot`'s shape).
+        super::write_barrier::emit_satb_numeric_overwrite_barrier(
+            ctx,
+            closure_ptr,
+            &address,
+            &bits,
+            "gen_slot.num",
+        );
+        // GC_STORE_AUDIT(BARRIERED): the SATB arm above ran first; the value's
+        // construction proves this write publishes no edge.
         ctx.block().store(I64, &bits, &ptr);
         return Ok(());
     }
@@ -546,6 +556,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
         Expr::String(s) => {
             // A marked short literal is its inline string (`short_string`).
             if let Some(inline) = super::short_string::inline_literal(expr, s) {
+                return Ok(inline);
+            }
+            // Every other literal of at most five ASCII bytes is its inline
+            // string too: one representation per short ASCII text, so `===`
+            // against a runtime short string is a bit compare.
+            if let Some(inline) = super::short_string::canonical_literal(s) {
                 return Ok(inline);
             }
             let idx = ctx.strings.intern(s);

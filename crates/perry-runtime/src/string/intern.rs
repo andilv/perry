@@ -45,7 +45,7 @@ crate::perry_thread_local! {
 
 #[path = "atom_entry.rs"]
 mod atom_entry;
-use atom_entry::AtomEntry;
+use atom_entry::{AtomEntry, ATOM_ENTRY_LAYOUT};
 
 /// Residual canonical index for runtime-created static keys and unloadable
 /// output. Executable literals are linker-coalesced image objects and do not
@@ -81,7 +81,7 @@ struct ProbeView {
 }
 
 /// Where an [`AtomTable`]'s slots live. `Image`: the program's driver-laid
-/// slot array (`perry_atom_slots`, writable data, `PerryAtomImageV2::slots`),
+/// slot array (`perry_atom_slots`, writable data, `PerryAtomImageV5::slots`),
 /// claimed by the first agent at birth (`intern_birth.rs`); `Heap`: a
 /// Rust-heap buffer. Both are the same weak table: inserts write a slot in
 /// place, the full's metadata rewrite and prune visit every slot of either,
@@ -124,6 +124,12 @@ impl Drop for AtomTable {
     fn drop(&mut self) {
         crate::object::shapes::retract_agent_atoms(self.probe_addr());
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many probing seeds (`seed_if_absent`) this thread ran.
+    pub(super) static SEED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl AtomTable {
@@ -242,7 +248,9 @@ impl AtomTable {
     ) -> Option<*const StringHeader> {
         let atom = self.probe_from(from, bytes, hash).ok()?;
         #[cfg(test)]
-        if self.slots.is_image() && image_storage_sabotaged(ImageStorageSabotage::HiddenLookupSkipsShade) {
+        if self.slots.is_image()
+            && image_storage_sabotaged(ImageStorageSabotage::HiddenLookupSkipsShade)
+        {
             return Some(atom);
         }
         if !is_image_string(atom) {
@@ -291,6 +299,8 @@ impl AtomTable {
     /// Reuse the miss's vacant slot instead of repeating the hash probe.
     /// Growth invalidates that slot and uses the ordinary insertion path.
     unsafe fn seed_if_absent(&mut self, bytes: &[u8], hash: u64, atom: *const StringHeader) {
+        #[cfg(test)]
+        SEED_PROBES.with(|probes| probes.set(probes.get() + 1));
         let Err(vacant) = self.probe_from(atom as usize, bytes, hash) else {
             return;
         };
@@ -343,7 +353,8 @@ impl AtomTable {
             AtomSlots::Heap(vec![AtomEntry::default(); cap]),
         );
         #[cfg(test)]
-        if old.is_image() && image_storage_sabotaged(ImageStorageSabotage::GrowthDropsImageEntries) {
+        if old.is_image() && image_storage_sabotaged(ImageStorageSabotage::GrowthDropsImageEntries)
+        {
             self.len = 0;
             self.sync_probe();
             return;
@@ -378,8 +389,11 @@ impl AtomTable {
                 self.replace_from(&old);
             }
             AtomSlots::Image(slots) => {
-                let live: Vec<AtomEntry> =
-                    slots.iter().filter(|e| e.string_ptr != 0).copied().collect();
+                let live: Vec<AtomEntry> = slots
+                    .iter()
+                    .filter(|e| e.string_ptr != 0)
+                    .copied()
+                    .collect();
                 slots.fill(AtomEntry::default());
                 self.replace_from(&live);
             }
@@ -398,11 +412,17 @@ impl AtomTable {
     /// `slots` or `hidden` changed: refresh what lookups and the probe read
     /// (the agent's table published the probe's view at its birth).
     fn sync_probe(&mut self) {
-        let seen: &[AtomEntry] = if self.hidden { &[] } else { &self.slots };
+        // Derived from the buffer, not from `&self.slots`: the next insert
+        // writes a slot in place, which ends any borrow of the slice.
+        let seen: *const [AtomEntry] = match &mut self.slots {
+            _ if self.hidden => &[],
+            AtomSlots::Heap(v) => std::ptr::slice_from_raw_parts(v.as_mut_ptr(), v.len()),
+            AtomSlots::Image(s) => &raw const **s,
+        };
         self.seen = seen;
         (self.probe.slots, self.probe.mask) = match seen.len() {
             0 => (std::ptr::null(), 0),
-            len => (seen.as_ptr(), len - 1),
+            len => (seen.cast(), len - 1),
         };
     }
 }
@@ -620,8 +640,13 @@ pub(crate) unsafe fn key_first_atom(key: *const StringHeader) -> (*const StringH
     let hash = crate::object::key_bytes_hash(bytes.as_ptr(), bytes.len());
     let word = key_word_of_hash(hash);
     // A shared string's text is immutable, and an image string is not this
-    // agent's to write.
-    if word >= KEY_WORD_MIN && (*key).refcount == 0 && !super::is_image_string(key) {
+    // agent's to write. Nor is an empty string: `""` may be the headerless
+    // static `PERRY_EMPTY_STRING`, and its atom is seeded at birth anyway.
+    if word >= KEY_WORD_MIN
+        && !bytes.is_empty()
+        && (*key).refcount == 0
+        && !super::is_image_string(key)
+    {
         (*(key as *mut StringHeader)).refcount = word;
     }
     match atom_lookup(bytes, hash) {
@@ -639,7 +664,7 @@ crate::perry_thread_local! {
 
 #[path = "intern_birth.rs"]
 mod birth;
-pub(crate) use birth::agent_atoms_born;
+pub(crate) use birth::{agent_atoms_born, program_colour_image};
 
 /// The atom for `bytes`, without allocating. `None` when no atom exists — or
 /// when the agent's table is already torn down.
@@ -705,6 +730,10 @@ pub extern "C" fn js_string_pool_atom(
     hash: u64,
     is_wtf8: i32,
 ) -> *mut StringHeader {
+    if len == 0 && is_wtf8 == 0 {
+        // The empty text's atom is the runtime image seeded at birth.
+        return crate::object::runtime_layouts::empty_string_atom() as *mut StringHeader;
+    }
     if is_wtf8 != 0 || len == 0 || len > INTERN_MAX_BYTE_LEN || bytes.is_null() {
         return image_string(bytes, len);
     }
@@ -1200,7 +1229,9 @@ pub(crate) unsafe fn atom_colour(key: *const StringHeader) -> Option<(u32, u32)>
 
 /// Give this agent's atom of `bytes` colour `(bit, slot)`; returns that atom.
 /// A colour that does not fit (`bit >= 127`, `slot >= 256`) stays unset, so
-/// those keys never enter a mask.
+/// those keys never enter a mask. One caller: the per-atom loop of
+/// `layout_probe::seed_colours`.
+#[inline]
 pub(crate) unsafe fn set_atom_colour(
     bytes: &[u8],
     hash: u64,
@@ -1757,15 +1788,25 @@ fn intern_prefix_grows_and_nothing_lives_above_the_width() {
         let above_width = || {
             INTERN_TABLE.with(|c| unsafe {
                 let live = c.live_len();
-                (*c.get()).iter().skip(live).filter(|e| e.string_ptr != 0).count()
+                (*c.get())
+                    .iter()
+                    .skip(live)
+                    .filter(|e| e.string_ptr != 0)
+                    .count()
             })
         };
         intern_all();
-        assert!(INTERN_TABLE.with(|c| c.bits()) > Table::START_BITS, "3000 names grow the table");
+        assert!(
+            INTERN_TABLE.with(|c| c.bits()) > Table::START_BITS,
+            "3000 names grow the table"
+        );
         assert_eq!(above_width(), 0);
         discard_weak_interns();
         INTERN_TABLE.with(|c| unsafe {
-            assert!((*c.get()).iter().all(|e| e.string_ptr == 0), "discard empties every slot");
+            assert!(
+                (*c.get()).iter().all(|e| e.string_ptr == 0),
+                "discard empties every slot"
+            );
         });
         intern_all();
         assert_eq!(above_width(), 0);

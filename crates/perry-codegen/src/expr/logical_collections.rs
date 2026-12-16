@@ -45,21 +45,21 @@ pub(crate) mod for_in_live;
 pub(crate) mod for_in_slot;
 
 use anyhow::{bail, Result};
-use perry_hir::types::Type as HirType;
 use perry_hir::{Expr, ObjectPart};
 
 use crate::lower_conditional::lower_logical;
 use crate::nanbox::{double_literal, POINTER_MASK_I64, TAG_UNDEFINED};
 use crate::rooting::{self, Arg, Repr};
-use crate::type_analysis::{map_static_type_args, string_value_is_runtime_guaranteed};
+use crate::type_analysis::string_value_is_runtime_guaranteed;
 use crate::types::{DOUBLE, I32, I64, PTR};
 
 #[path = "array_callback_loop.rs"]
 pub(super) mod array_callback_loop;
 
+use super::math_simple::{is_static_number_key_map, is_static_string_key_map};
 use super::{
     emit_string_literal_global, i32_bool_to_nanbox, lower_expr, lower_js_args_array,
-    nanbox_pointer_inline, nanbox_string_inline, record_collection_number_key_fallback,
+    nanbox_pointer_inline, nanbox_string_result, record_collection_number_key_fallback,
     record_collection_number_key_selected, record_collection_string_key_fallback,
     record_collection_string_key_selected, unbox_str_handle, unbox_to_i64, FnCtx,
 };
@@ -189,20 +189,6 @@ pub(crate) fn emit_private_site_guard(
         .phi(DOUBLE, &[(obj, &probe_l), (&slow, &slow_end)])
 }
 
-fn is_static_string_key_map(ctx: &FnCtx<'_>, map: &Expr) -> bool {
-    matches!(
-        map_static_type_args(ctx, map),
-        Some([HirType::String | HirType::StringLiteral(_), _])
-    )
-}
-
-fn is_static_number_key_map(ctx: &FnCtx<'_>, map: &Expr) -> bool {
-    matches!(
-        map_static_type_args(ctx, map),
-        Some([HirType::Number | HirType::Int32, _])
-    )
-}
-
 fn guarded_map_number_key_delete(ctx: &mut FnCtx<'_>, map_handle: &str, key_box: &str) -> String {
     let guard_raw = ctx
         .block()
@@ -313,7 +299,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         } => {
             // I32 at rest: `a[k] ?? <int32>` is the slot's word or the literal.
             if matches!(op, perry_hir::LogicalOp::Coalesce) {
-                if let Some(v) = super::rest_elems::try_lower_default_i32(ctx, left, right)? {
+                if let Some(v) = crate::try_lower!(
+                    ctx,
+                    super::rest_elems::try_lower_default_i32(ctx, left, right)
+                )? {
                     return Ok(ctx
                         .block()
                         .sitofp(crate::types::I32, &v, crate::types::DOUBLE));
@@ -508,7 +497,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // js_array_some returns a NaN-tagged TAG_TRUE/TAG_FALSE as f64,
         // so we forward it directly without conversion.
         Expr::ArraySome { array, callback } => {
-            if let Some(value) = array_callback_loop::try_lower(ctx, expr)? {
+            if let Some(value) = crate::try_lower!(ctx, array_callback_loop::try_lower(ctx, expr))?
+            {
                 return Ok(value);
             }
             // #7615 slice 2: same callback window as `ArrayFilter` above.
@@ -527,7 +517,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
 
         // -------- arr.every(callback) -> boolean --------
         Expr::ArrayEvery { array, callback } => {
-            if let Some(value) = array_callback_loop::try_lower(ctx, expr)? {
+            if let Some(value) = crate::try_lower!(ctx, array_callback_loop::try_lower(ctx, expr))?
+            {
                 return Ok(value);
             }
             // #7615 slice 2: same callback window as `ArrayFilter` above.
@@ -564,7 +555,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     "js_array_join_value",
                     &[(I64, &arr_handle), (DOUBLE, &sep_box)],
                 );
-                Ok(nanbox_string_inline(blk, &result))
+                Ok(nanbox_string_result(blk, &result))
             })
         }
 
@@ -1517,7 +1508,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // source's lowering AND across every `js_object_assign_one` call —
             // that helper reads every own key of the source, so an accessor
             // there runs arbitrary user code inside the helper. `Expr::Object`
-            // has rooted its accumulator since #6951; this arm never copied it.
+            // roots its accumulator the same way (#6951).
             //
             // Unconditional whenever there is a source: the user-code re-entry
             // is inside the callee, so no property of the *source expression*

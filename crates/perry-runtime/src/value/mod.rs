@@ -109,7 +109,7 @@ pub use handle::{
 };
 
 // ----- Basic NaN-box pack / unpack FFI -----
-pub(crate) use nanbox::nanbox_string_key;
+pub(crate) use nanbox::{bool_value, nanbox_string_key, value_addr};
 pub use nanbox::{
     js_checkpoint, js_debug_val, js_ffi_arg_ptr, js_get_string_pointer_unified, js_nanbox_bigint,
     js_nanbox_get_bigint, js_nanbox_get_handle, js_nanbox_get_pointer,
@@ -127,6 +127,7 @@ pub use dynamic_arith::{
 };
 
 // ----- Dynamic index get/set + bare-NaN check -----
+pub(crate) use dyn_index::{finite_nonnegative_i32_index, finite_nonnegative_u32_index};
 pub use dyn_index::{
     js_dyn_index_get, js_dyn_index_set, js_dyn_index_set_strict, js_is_undefined_or_bare_nan,
 };
@@ -139,16 +140,18 @@ pub use to_string::{
 pub(crate) use to_string_array::{
     array_prototype_to_string, call_array_prototype_to_string_method,
 };
-pub(crate) use to_string_primitive::{
-    exotic_instance_to_primitive, function_to_primitive_for_add,
-    function_to_string_method_result, ordinary_to_primitive_for_toprimitive, ordinary_to_primitive_number_for_add,
-    to_primitive_number, OrdinaryToPrimitiveOutcome,
-};
-pub(crate) use to_string_primitive::{to_primitive_levels_check_marks, to_primitive_levels_unwind_to};
 #[cfg(any(test, target_os = "wasi"))]
 pub(crate) use to_string_primitive::to_primitive_levels_restore_depth;
+pub(crate) use to_string_primitive::{
+    exotic_instance_to_primitive, function_to_primitive_for_add, function_to_string_method_result,
+    ordinary_to_primitive_for_toprimitive, ordinary_to_primitive_number_for_add,
+    to_primitive_number, OrdinaryToPrimitiveOutcome,
+};
 #[cfg(test)]
 pub(crate) use to_string_primitive::{test_push_catch_to_primitive, to_primitive_levels_depth};
+pub(crate) use to_string_primitive::{
+    to_primitive_levels_check_marks, to_primitive_levels_unwind_to,
+};
 pub(crate) use to_string_radix::coerce_validate_radix;
 pub use to_string_radix::js_jsvalue_to_string_radix;
 

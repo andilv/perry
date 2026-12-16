@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One function-pointer slot. `F` must be a plain `fn` pointer type.
 pub struct Hook<F: Copy> {
+    /// An exposed address, not an `AtomicPtr`: LLVM turns a call through a
+    /// pointer static with one stored value into a direct call, and that
+    /// reference links the optional subsystem into every program.
     bits: AtomicUsize,
     _f: PhantomData<F>,
 }
@@ -41,8 +44,16 @@ impl<F: Copy> Hook<F> {
     pub fn set(&self, f: F) {
         const { assert!(std::mem::size_of::<F>() == std::mem::size_of::<usize>()) };
         // SAFETY: `F` is a fn pointer of pointer size (asserted above).
-        let bits: usize = unsafe { std::mem::transmute_copy(&f) };
-        self.bits.store(bits, Ordering::Release);
+        let ptr: *const () = unsafe { std::mem::transmute_copy(&f) };
+        self.bits.store(ptr.expose_provenance(), Ordering::Release);
+    }
+
+    /// The slot's value where perry's install selection guarantees one: an
+    /// empty slot is a defect in that selection, so it aborts.
+    #[inline]
+    pub(crate) fn installed(&self) -> F {
+        self.get()
+            .expect("perry: runtime entry reached without its install")
     }
 
     /// The slot's value, without the unit-test fallback of [`Hook::get`]:
@@ -54,8 +65,9 @@ impl<F: Copy> Hook<F> {
         if bits == 0 {
             None
         } else {
-            // SAFETY: only `set` stores non-zero bits, and it stores an `F`.
-            Some(unsafe { std::mem::transmute_copy(&bits) })
+            let ptr = std::ptr::with_exposed_provenance::<()>(bits);
+            // SAFETY: only `set` stores non-zero bits, and it exposes an `F`.
+            Some(unsafe { std::mem::transmute_copy(&ptr) })
         }
     }
 
@@ -75,8 +87,9 @@ impl<F: Copy> Hook<F> {
         if bits == 0 {
             None
         } else {
-            // SAFETY: only `set` stores non-zero bits, and it stores an `F`.
-            Some(unsafe { std::mem::transmute_copy(&bits) })
+            let ptr = std::ptr::with_exposed_provenance::<()>(bits);
+            // SAFETY: only `set` stores non-zero bits, and it exposes an `F`.
+            Some(unsafe { std::mem::transmute_copy(&ptr) })
         }
     }
 }
@@ -181,11 +194,18 @@ pub extern "C" fn js_runtime_install_compiled() {
     js_runtime_install_date();
     js_runtime_install_perf_hooks();
     js_runtime_install_os();
+    js_runtime_install_process_stdio();
     crate::wasi_hook_slots::install();
     js_runtime_install_messaging();
     js_runtime_install_event_target();
     js_runtime_install_navigator();
     js_runtime_install_typedarray();
+    js_runtime_install_byte_dispatch();
+    js_runtime_install_promise_api();
+    js_runtime_install_iterator_helpers();
+    js_runtime_install_string_dispatch();
+    js_runtime_install_collection_dispatch();
+    js_runtime_install_native_globals();
     #[cfg(feature = "dyn-eval")]
     js_runtime_install_dyn_eval();
     #[cfg(feature = "bun-cli-utils")]
@@ -280,7 +300,7 @@ pub(crate) static NODE_TEST_ROOT_SCANNER: Hook<crate::gc::MutableRootScanner> = 
 pub extern "C" fn js_runtime_install_node_api_host() {
     js_runtime_install_bigint();
     js_runtime_install_turnloop();
-    js_runtime_install_os();
+    js_runtime_install_process_stdio();
     perry_install_once!({
         crate::node_api_host::install();
     });
@@ -628,6 +648,14 @@ pub extern "C" fn js_runtime_install_os() {
     crate::os_hook_slots::install();
 }
 
+/// K-B1 R-STDIO-VALUE-REACH: the stdio stream objects, for a program that
+/// can hold one as a value (`os_hook_slots::install_stdio`).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_process_stdio() {
+    js_runtime_install_os();
+    crate::os_hook_slots::install_stdio();
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_runtime_install_messaging() {
     crate::messaging_hook_slots::install();
@@ -648,6 +676,36 @@ pub extern "C" fn js_runtime_install_navigator() {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_runtime_install_typedarray() {
     crate::typedarray_hook_slots::install();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_byte_dispatch() {
+    crate::typedarray_hook_slots::install_byte_dispatch();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_promise_api() {
+    crate::promise::api_hooks::install();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_iterator_helpers() {
+    crate::iterator_helpers::hooks::install();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_string_dispatch() {
+    crate::object::install_string_dispatch();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_collection_dispatch() {
+    crate::object::install_collection_dispatch();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_native_globals() {
+    crate::object::native_module::global_hooks::install();
 }
 
 #[cfg(test)]

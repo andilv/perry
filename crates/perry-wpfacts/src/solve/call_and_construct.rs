@@ -74,16 +74,20 @@ impl Model {
         }
         // MATHB1B: the generic-arm call of a namespace pair does not bind
         // the original member: the pair's intrinsic arm is that call
-        // (`Gen::namespace_pair`).
+        // (`Gen::namespace_pair`). Interpreted code replaces no namespace
+        // member (R-INTERP-NS, owner 2026-12-13; the runtime refuses it); a
+        // host object's (`console`, CWN Q2; the stdio streams) it may patch.
         if let Some((ns, key)) = self.ns_pair_of(call) {
             if let TokKind::BuiltinFn(Native::Member { identity, .. }) = self.toks[t as usize] {
                 if identity.rsplit_once('.').is_some_and(|(n, k)| {
                     crate::builtins::ns_by_name(n) == Some(ns) && k == self.atoms[key as usize]
                 }) {
-                    if self.interp_reachable() {
-                        crate::builtins::interp_replaced_pair_call(self, call);
-                    } else if self.interp_linked {
-                        self.ns_pair_replay.push(call);
+                    if crate::derive::callee::interp_patchable_host(ns, &self.atoms[key as usize]) {
+                        if self.interp_reachable() {
+                            crate::builtins::interp_replaced_pair_call(self, call);
+                        } else if self.interp_linked {
+                            self.ns_pair_replay.push(call);
+                        }
                     }
                     return;
                 }
@@ -507,7 +511,9 @@ impl Model {
         if t == TOP {
             self.add_tok(ret, TOP);
         } else {
-            self.add_top_bounded(ret, bound, |_| "result of an opaque builtin function value".into());
+            self.add_top_bounded(ret, bound, |_| {
+                "result of an opaque builtin function value".into()
+            });
         }
         self.add_prim(ret, prim::ALL);
     }
@@ -635,7 +641,16 @@ impl Model {
             let p = self.funcs[f].params[i];
             match caps[i] {
                 Some(env) => self.edge(env, p),
-                None => self.add_prim(p, prim::UNDEF),
+                None => {
+                    self.add_prim(p, prim::UNDEF);
+                    // R-UNSTATED: a call a builtin model makes itself
+                    // (`chain_root`) states no runtime arity: a parameter
+                    // past its arguments holds what the runtime may pass.
+                    if self.chain_root.contains_key(&call) {
+                        self.add_top(p, |_| "parameter past a model-made call".into());
+                        self.add_prim(p, prim::ALL);
+                    }
+                }
             }
         }
         let nspread = self.calls[c].spread.len();
@@ -1930,6 +1945,17 @@ impl Model {
             per_evaluation: false,
             static_methods: Vec::new(),
         });
+        // R-FREEZE-OBJPROTO: a freeze met before this layout is made takes
+        // out the keys a [[Set]] may fail to create (`objproto_set_fails`).
+        if self.objproto_frozen.is_some() {
+            let d: Vec<Atom> = self.tmpls[id as usize]
+                .definite
+                .iter()
+                .copied()
+                .filter(|&a| !self.objproto_set_fails(id, a))
+                .collect();
+            self.tmpls[id as usize].definite = d;
+        }
         self.fn_inst.insert(f, id);
         // DECISIONS 210: a layout made for a function that already left.
         let ft = self.funcs[f as usize].token;

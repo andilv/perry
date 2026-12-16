@@ -80,6 +80,16 @@ unsafe fn dispatch_handle_own_method(
     ))
 }
 
+/// Whether `handle_id` is a `perry/ui` window or state that has no method `method_name`.
+/// Their methods can answer `undefined`, so the result of the call cannot tell.
+unsafe fn is_missing_ui_method(handle_id: usize, method_name: &str) -> bool {
+    crate::value::addr_class::is_ui_object_band(handle_id)
+        && crate::object::handle_property_dispatch().is_some_and(|read| {
+            read(handle_id as i64, method_name.as_ptr(), method_name.len()).to_bits()
+                == crate::value::TAG_UNDEFINED
+        })
+}
+
 /// The native method `method_name` of the handle `raw_ptr` (the method its
 /// prototype supplies), never an own property of the handle.
 unsafe fn dispatch_handle_native_method(
@@ -112,6 +122,14 @@ unsafe fn dispatch_handle_native_method(
                 dispatch_handle_proto_method(raw_ptr, object, method_name, args_ptr, args_len)
             {
                 return v;
+            }
+            if is_missing_ui_method(raw_ptr, method_name) {
+                crate::error::js_throw_type_error_not_a_function(
+                    std::ptr::null(),
+                    0,
+                    method_name.as_ptr(),
+                    method_name.len(),
+                );
             }
         }
         return r;
@@ -909,9 +927,6 @@ pub(super) unsafe fn dispatch_handle(
                     "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf"
                 )
             {
-                // #853: the `is_valid_obj_ptr` guard that used to live after
-                // this return was dead — the early return claims the path
-                // unconditionally. Removed.
                 return Some(
                     crate::object::native_module::call_native_module_dispatch_hook(
                         obj,
@@ -926,14 +941,12 @@ pub(super) unsafe fn dispatch_handle(
             // only implement protocol methods (`next`, `return`, ...), so route
             // helper names through the wrapper before those early-return arms.
             if crate::array::is_builtin_iterator_class_id(obj as usize) {
-                if let Some(result) =
-                    crate::iterator_helpers::maybe_dispatch_helper_on_builtin_iterator(
-                        obj as *mut ObjectHeader,
-                        method_name,
-                        args_ptr,
-                        args_len,
-                    )
-                {
+                if let Some(result) = crate::iterator_helpers::hooks::on_builtin(
+                    obj as *mut ObjectHeader,
+                    method_name,
+                    args_ptr,
+                    args_len,
+                ) {
                     return Some(result);
                 }
             }
@@ -1001,7 +1014,7 @@ pub(super) unsafe fn dispatch_handle(
             // chain it produces: `.map`/`.filter`/`.take`/`.drop`/`.flatMap`/
             // `.toArray`/`.forEach`/`.reduce`/`.some`/`.every`/`.find`/`.next`).
             if (*obj).class_id == crate::iterator_helpers::ITERATOR_HELPER_CLASS_ID {
-                return Some(crate::iterator_helpers::dispatch_iterator_helper_method(
+                return Some(crate::iterator_helpers::hooks::DISPATCH.installed()(
                     obj as *mut ObjectHeader,
                     method_name,
                     args_ptr,
@@ -1012,12 +1025,11 @@ pub(super) unsafe fn dispatch_handle(
             // #2874: an iterator-helper method (`map`/`filter`/`take`/…) on an
             // ordinary object. The builtin runs directly only when the name
             // resolves to it; an override falls through to the scans below.
-            if let Some(result) = crate::iterator_helpers::maybe_dispatch_helper_on_iterator(
+            if let Some(result) = crate::iterator_helpers::hooks::on_iterator(
                 obj as *mut ObjectHeader,
                 method_name,
                 args_ptr,
                 args_len,
-                false,
             ) {
                 return Some(result);
             }

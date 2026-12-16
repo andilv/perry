@@ -46,6 +46,7 @@ mod assign_source_kinds;
 mod assign_to_object;
 mod async_resource_effects;
 mod async_resume_sentinel;
+mod at_most_once;
 mod at_rest;
 mod atomics_rw_decl;
 mod audit1;
@@ -115,8 +116,8 @@ mod core_error_own;
 mod create_exact;
 mod create_props;
 mod creq1;
-mod cryptornd1;
 mod crypto_chain_call;
+mod cryptornd1;
 mod ctor_observed;
 mod ctor_return;
 mod ctor_returns_object;
@@ -125,6 +126,7 @@ mod dce_reach;
 mod dead_arm;
 mod dead_dynamic_import;
 mod dead_fn;
+mod dead_region;
 mod declared_effects;
 mod declared_getter_results;
 mod decls;
@@ -174,8 +176,8 @@ mod field_truthy_filter;
 mod fill_births;
 mod finreg1;
 mod first_store_order;
+mod static_name;
 mod fn_birth;
-mod forin_recursion_fold;
 mod fn_inst_default_proto;
 mod fn_intrinsic_proto;
 mod fn_ohop;
@@ -197,6 +199,8 @@ mod for_of_next_argument;
 mod for_of_yield;
 mod forin_array_keys;
 mod forin_key_string;
+mod forin_recursion_fold;
+mod freeze_objproto;
 mod fresh_static_blocks;
 mod from_args;
 mod function_call_value;
@@ -266,6 +270,8 @@ mod locked_top_define;
 mod locked_top_store;
 mod logical_and;
 mod loop_condition_write;
+mod obs_in_test;
+mod obs_superset_test;
 mod made_root_calls;
 mod map_entry_pairs;
 mod map_identity_ops;
@@ -364,6 +370,7 @@ mod proxy_late_site;
 mod proxy_new_value;
 mod proxy_receiver;
 mod psym_absent;
+mod pts_radix_sort;
 mod pure_reads;
 mod px1;
 mod pxtrap;
@@ -375,6 +382,7 @@ mod raw1;
 mod reach_accessor;
 mod reach_proto_members;
 mod reach_thenable;
+mod rebound_parent;
 mod realm_accessor_call;
 mod realm_accessor_receivers;
 mod realm_chain_computed_key;
@@ -477,6 +485,7 @@ mod url_fresh;
 mod usound2;
 mod uuid_infix_keys;
 mod value_run_context;
+mod wasm_construct_writes_no_intrinsic;
 mod weakref1;
 mod weakref_deref;
 mod weakref_new;
@@ -485,6 +494,7 @@ mod webs;
 mod webs_solver;
 mod work_charge;
 mod worker_value;
+mod worker_thread_values;
 mod wrapper_proto_of;
 mod wrapper_realm_chain;
 mod written_global_ctor;
@@ -1596,8 +1606,7 @@ fn cjs_cache_slot_holds_its_own_record() {
 /// store on what such a read returns (the loader's `child.parent = module`)
 /// is then a store on a record, not on a builtin (E20), and a call of it is
 /// no `Function(...)` call (E14). With `Object.prototype` as the prototype
-/// (`__perry_declared_keys_object`) the same read reaches the builtins: a
-/// store of `__proto__` relinks one and the value's members escape (E6); a
+/// (`__perry_declared_keys_object`) the same read reaches the builtins, and a
 /// store under a key the realm does not read back (`name`, `parent`) is
 /// their own field (rule R1, `realm_reads_store`).
 fn null_proto_read(births: &str, key: &str) -> Option<String> {
@@ -1626,9 +1635,8 @@ fn a_computed_read_of_a_null_prototype_record_stops_at_the_record() {
         null_proto_read("__perry_declared_keys_object", "name"),
         None
     );
-    // The runtime reads by name only (owner 2026-11-24 #1, E20 dropped; DEC
-    // 250): a `__proto__` store into an Object-prototype record escapes
-    // nothing (was E6).
+    // The runtime reads by name only (owner 2026-11-24 #1; DEC 250): a
+    // `__proto__` store into an Object-prototype record escapes nothing.
     assert_eq!(
         null_proto_read("__perry_declared_keys_object", "__proto__"),
         None
@@ -1921,6 +1929,7 @@ mod amp_k3;
 mod amp_loop;
 mod an11;
 mod an13;
+mod unstated;
 mod an4;
 mod an6;
 mod an8;
@@ -1937,8 +1946,11 @@ mod buffer_callee;
 mod builtin_ctor_number_key;
 mod callregion;
 mod case_typeof;
+mod cjs_cache_exact;
 mod cjs_fresh_key;
+mod cjs_module_statics;
 mod cliffd;
+mod computed_proto_writes;
 mod computed_realm_proto;
 mod const_src;
 mod cover3;
@@ -1949,6 +1961,7 @@ mod date_then;
 mod deferred_class_parent;
 mod delsym_walk;
 mod diag_channel_model;
+mod runtime_held;
 mod dyn_src;
 mod elems1;
 mod env1;
@@ -1988,7 +2001,6 @@ mod hostchain;
 mod hostval3;
 mod in1;
 mod key2;
-mod substr1;
 mod key_inherit;
 mod key_sym_ns;
 mod key_sym_read;
@@ -2019,6 +2031,7 @@ mod notunit7;
 mod notunit9;
 mod nsprim;
 mod object_prototype_method_calls;
+mod once_removal;
 mod onchange1;
 mod onchg2;
 mod oproto_red;
@@ -2035,12 +2048,11 @@ mod prim_call;
 mod prim_recv;
 mod proto_recv;
 mod proto_set_own;
-mod spread_proto_define;
-mod computed_proto_writes;
 mod r6next;
 mod r9birth1;
 mod r9birth2;
 mod r9birth3;
+mod rulem1;
 mod r9birth4;
 mod r9birth5;
 mod r9birth6;
@@ -2105,13 +2117,16 @@ mod skinroot9;
 mod sound1;
 mod spread_from_census;
 mod spread_key;
+mod spread_proto_define;
 mod static_field_self_new;
 mod static_species_accessor;
+mod substr1;
 mod super_ctor;
+mod sym_define;
 mod sym_id;
 mod symfor_call;
-mod symkey1;
 mod symglob1;
+mod symkey1;
 mod synth1;
 mod thisbind1;
 mod throw_extent;

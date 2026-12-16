@@ -16,21 +16,10 @@
 //! * [`IdList`] — the value of the per-keys-address family index
 //!   (`ShapeTableInner::families`). One entry per keys array names every
 //!   descriptor id currently indexed under that address. Exact-facts interning
-//!   walks the family and compares the remaining facts against the slab
-//!   record, which is what lets the table drop the second, facts-keyed reverse
-//!   map it used to carry: a family is small by construction — a SHARED keys
-//!   array is immutable, so its descriptors differ only in the birth bound or
-//!   a semantic generation, and an OWNED array retires its growth history
+//!   does not walk it: it scans the `by_facts` bucket. A family is small by
+//!   construction — a SHARED keys array is immutable, so its descriptors differ only in the
+//!   birth bound or a semantic generation, and an OWNED array retires its growth history
 //!   eagerly (`retire_owned_shape_siblings`).
-//!
-//! Measured on the compiled claude-code TUI at idle (`PERRY_GC_CENSUS`), the
-//! previous layout — a `PtrHashMap<u32, Box<ShapeDescriptor>>` beside two
-//! `Vec<u32>`-valued reverse maps — cost ~330 bytes per live descriptor:
-//! a 56-byte record in a 64-byte allocator bin, a 16-byte map entry at 25%
-//! load after `shrink_to(2 * len)`, a 57-byte facts-map bucket, and a 33-byte
-//! keys-map bucket, plus a 16-byte `Vec` buffer per reverse entry. A packed
-//! 32-byte slab record with one 24-byte family bucket per keys array is the
-//! same information at a fraction of the bytes.
 
 use super::{
     ShapeDescriptor, ShapeObjectKind, EXOTIC_SHAPE_ID_BASE, SHAPE_ID_BASE, SITE_SHAPE_ID_END,
@@ -188,8 +177,8 @@ pub(crate) struct ShapeRecord {
     /// Offsets: bound 40, special mask 44, rep 48, extras 56, prototype cell 64.
     position_bound: u32,
     /// For a `REP_SPECIAL` lane, one means ConstFn and zero reserves the
-    /// NoPointer interpretation for P5. This uses the old padding at 44;
-    /// with no special lanes it is zero and old shape identity is unchanged.
+    /// NoPointer interpretation for P5. This uses the padding at 44; with no special lanes it
+    /// is zero and shape identity is unaffected.
     special_constfn_mask: u32,
     /// Charter step 5: the per-slot field representation, two bits per inline
     /// slot 0..32 (`field_rep`). An identity fact under
@@ -422,7 +411,65 @@ const _: () = assert!(std::mem::offset_of!(ShapeRecord, rep) == 48);
 const _: () = assert!(std::mem::offset_of!(ShapeRecord, extras) == 56);
 const _: () = assert!(std::mem::offset_of!(ShapeRecord, proto_cell) == 64);
 
+/// R-LEAF-NO-SCAN: for `n` live inline slots (`n <= 32`), the low bit of each
+/// of the `n` two-bit `rep` lanes. A lane is non-pointer iff either of its
+/// bits is set (`field_rep::non_pointer_slot_bits`), so `n` lanes are all
+/// non-pointer iff `rep | rep >> 1` covers `LEAF_LANES[n]`. A constant of the
+/// lane encoding, indexed by the record's own slot count.
+const LEAF_LANES: [u64; 33] = {
+    let mut masks = [0u64; 33];
+    let mut n = 1;
+    while n <= 32 {
+        masks[n] = (masks[n - 1] << 2) | 1;
+        n += 1;
+    }
+    masks
+};
+const _: () = assert!(LEAF_LANES[32] == 0x5555_5555_5555_5555);
+const _: () = assert!(crate::object::field_rep::REP_SLOTS as usize + 1 == LEAF_LANES.len());
+
 impl ShapeRecord {
+    /// R-LEAF-NO-SCAN (MINORCOST1 S1), the record's half: would a copying
+    /// minor's scan of a receiver carrying this record visit no slot and make
+    /// no note? True iff
+    /// * every one of its `n <= 32` live inline lanes is non-pointer and no
+    ///   lane is a ConstFn (the payload selection is pointer-free);
+    /// * it names no evaluation holder (`extras` is 0 or a tagged rollback
+    ///   parent: no boxed brands);
+    /// * its keys edge is rooted by the shape table for this minor and the
+    ///   old-carrier note would change nothing. A copy that stays young
+    ///   (`copy_young`: the scan makes no note for a nursery receiver) needs
+    ///   only the gate of the minor's table root, `OLD_CARRIER || cache_carrier`
+    ///   (`family_has_root_carrier`); every other receiver needs the note to
+    ///   be a no-op, both old-carrier flags set
+    ///   (`old_generation_carrier_already_noted`), which also roots the keys.
+    ///
+    /// The header and meta conditions are the collector's half
+    /// (`gc::copying_parent_facts::object_is_minor_leaf`).
+    #[inline(always)]
+    pub(crate) fn holds_no_minor_edge(&self, copy_young: bool) -> bool {
+        let Some(&lanes) = LEAF_LANES.get(self.live_inline_slot_count as usize) else {
+            return false;
+        };
+        #[cfg(test)]
+        let lanes = leaf_sabotage::lanes(lanes);
+        const NOTED: u8 = RECORD_FLAG_OLD_CARRIER | RECORD_FLAG_OLD_CARRIER_SEEN;
+        const ROOTED: u8 =
+            RECORD_FLAG_OLD_CARRIER | RECORD_FLAG_CACHE_CARRIER | RECORD_FLAG_EXTERNAL_CARRIER;
+        let flags = self.flags();
+        let rooted = if copy_young {
+            flags & ROOTED != 0
+        } else {
+            flags & NOTED == NOTED
+        };
+        #[cfg(test)]
+        let rooted = rooted || leaf_sabotage::claims_rooted();
+        (self.rep | self.rep >> 1) & lanes == lanes
+            && self.special_constfn_mask == 0
+            && (self.extras == 0 || self.extras & 1 != 0)
+            && rooted
+    }
+
     /// The class family descriptor index plus one (see `family_and_enum`).
     #[inline(always)]
     pub(crate) fn family_desc_index_plus_one(&self) -> u32 {
@@ -576,6 +623,74 @@ impl ShapeRecord {
             .with_summary(0);
         record.set(RECORD_FLAG_EXTERNAL_CARRIER, true);
         record
+    }
+
+    /// R-STATIC-BAND S1: [`Self::plain_seed_template`] with the key-list
+    /// facts of a plain non-empty image list already derived
+    /// (`refresh_key_list_facts(&ListFacts::PLAIN)`), indexed by whether
+    /// every key has its inline slot (`count <= live`, the one input of
+    /// those facts a plain seed varies: `EF_SLOTS`). Every other key-list
+    /// fact is a function of the PLAIN facts, the kind, the prototype and the
+    /// summary only (a non-empty list below 2^28 keys), so an agent derives
+    /// the pair once and [`Self::with_plain_row`] stamps each seed's own
+    /// fields on a copy of one.
+    pub(super) fn plain_seed_list_templates() -> [ShapeRecord; 2] {
+        [0, 1].map(|live| {
+            let mut record = Self::plain_seed_template();
+            // A one-key list: the refreshes read the facts and the counts,
+            // not the keys (a plain list keeps no slots of its own).
+            record.keys = 1;
+            record.logical_key_count = 1;
+            record.live_inline_slot_count = live;
+            record.refresh_key_list_facts(&ListFacts::PLAIN);
+            record.keys = 0;
+            record.logical_key_count = 0;
+            record.live_inline_slot_count = 0;
+            record.position_bound = 0;
+            record
+        })
+    }
+
+    /// R-STATIC-BAND S1: `plain_seed_list_templates()[(count <= live) as
+    /// usize]` carrying one imaged seed (the arguments of [`Self::with_seed_row`]). The positional
+    /// bound of a PLAIN list record is `min(count, live)`: an ordinary
+    /// layout, generation 0, no hole, a keys array, summary 0, and a plain
+    /// list keeps no slots of its own. Equal to [`Self::with_seed_row`] field
+    /// for field (asserted in debug builds and by
+    /// `template_and_row_are_the_written_record`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) fn with_plain_row(
+        mut self,
+        keys: u64,
+        count: u32,
+        live: u32,
+        rep: u64,
+        node: u32,
+        id: ShapeId,
+        word: LayoutWord,
+        colour_mask: [u64; 2],
+        colour_store_mask: [u64; 2],
+    ) -> ShapeRecord {
+        debug_assert!(count != 0 && count < 1 << 28 && keys != 0);
+        self.keys = keys;
+        self.logical_key_count = count;
+        self.live_inline_slot_count = live;
+        self.rep = rep;
+        self.set_keys_node(node);
+        self.shape_id = id;
+        self.layout_word = word;
+        self.position_bound = count.min(live);
+        self.colour_mask = colour_mask;
+        self.colour_store_mask = colour_store_mask;
+        self
+    }
+
+    /// R-STATIC-BAND S4.6 verify: this record with no extras box (two
+    /// records' boxes are separate allocations; their brands compare apart).
+    pub(in crate::object) fn without_extras(mut self) -> ShapeRecord {
+        self.extras = 0;
+        self
     }
 
     /// SEEDLINK S3: [`Self::plain_seed_template`] carrying one imaged seed:
@@ -917,6 +1032,14 @@ impl ShapeRecord {
             k => &extras.tail_to_any[k - 1],
         };
         word.fetch_or(bit, std::sync::atomic::Ordering::AcqRel) & bit == 0
+    }
+
+    /// R-STATIC-BAND S2: `self` and `other` agree in every field but their
+    /// extension pointers, and their extensions hold the same body list.
+    pub(super) fn same_but_extension(&self, other: &ShapeRecord) -> bool {
+        let mut this = *self;
+        this.extras = other.extras;
+        this == *other && self.constfn_infos() == other.constfn_infos()
     }
 
     /// Called only when a record is retired, not when it is copied or rekeyed.
@@ -1268,14 +1391,9 @@ fn fold_constfn_infos(mut h: u64, infos: &[ConstFnSlotInfo]) -> u64 {
 /// no shape carries a brand, and the hash runs on every intern.
 #[cold]
 #[inline(never)]
-fn fold_brands(mut h: u64, brands: &[u64]) -> u64 {
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let fold = |acc: u64, word: u64| (acc ^ word).wrapping_mul(FNV_PRIME);
-    h = fold(h, 0x8_4252_4e44);
-    for &brand in brands {
-        h = fold(h, brand);
-    }
-    h
+fn fold_brands(h: u64, brands: &[u64]) -> u64 {
+    // One fold with the built-in table's keys (`perry_abi::builtin_records`).
+    perry_abi::builtin_records::fold_brands(h, brands)
 }
 
 /// Records per chunk. Ids are minted far faster than they survive — the
@@ -1668,6 +1786,8 @@ impl<const GB: u32> Drop for ShapeSlab<GB> {
 
 #[path = "shapes_store/slab.rs"]
 mod slab;
+#[cfg(test)]
+pub(crate) use slab::written_calls;
 
 /// MEASUREMENT that this structure is judged on, and the test's instrument.
 ///
@@ -1881,32 +2001,124 @@ impl SpillList {
 /// for `families`. **The caller declares the contract**, because the caller is
 /// the one that knows whether its order is load-bearing; a single `remove` that
 /// guessed would be the bug.
-#[derive(Clone, Debug)]
-pub(super) enum IdList {
-    Inline { len: u8, ids: [LayoutWord; 3] },
+///
+/// R-STATIC-BAND S1: `repr(C)`, the band's list (`perry_abi::PerryBandIdListV1`,
+/// asserted): `len` inline words, or `len == SPILLED` with the spill's box in
+/// the bytes of `ids[1..]` (8-aligned). The band writes inline lists only.
+#[repr(C, align(8))]
+pub(super) struct IdList {
+    len: u32,
     // The `Box` is the point: an inline `SpillList` is far wider and would make
     // every bucket pay for it; the spill is the rare case, so its extra
     // indirection is cheaper than those bytes on every family.
-    Spill(Box<SpillList>),
+    ids: [LayoutWord; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<IdList>() == 16);
+const SPILLED: u32 = u32::MAX;
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<IdList>() == 16);
+    assert!(size_of::<IdList>() == size_of::<perry_abi::PerryBandIdListV1>());
+    assert!(align_of::<IdList>() == align_of::<perry_abi::PerryBandIdListV1>());
+    assert!(offset_of!(IdList, len) == offset_of!(perry_abi::PerryBandIdListV1, len));
+    assert!(offset_of!(IdList, ids) == offset_of!(perry_abi::PerryBandIdListV1, ids));
+    assert!(size_of::<LayoutWord>() == 4);
+    assert!(size_of::<*mut SpillList>() <= 8);
+};
 
 impl Default for IdList {
     fn default() -> Self {
-        IdList::Inline {
+        IdList {
             len: 0,
             ids: [LayoutWord(0); 3],
         }
     }
 }
 
+impl Clone for IdList {
+    fn clone(&self) -> Self {
+        match self.spilled() {
+            None => IdList {
+                len: self.len,
+                ids: self.ids,
+            },
+            Some(v) => {
+                let mut out = IdList::default();
+                out.len = SPILLED;
+                out.set_spill_ptr(Box::into_raw(Box::new(v.clone())));
+                out
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for IdList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdList")
+            .field("spilled", &self.is_spilled())
+            .field("ids", &self.as_slice())
+            .finish()
+    }
+}
+
+impl Drop for IdList {
+    fn drop(&mut self) {
+        if self.len == SPILLED {
+            // SAFETY: a spilled list owns the box it names.
+            drop(unsafe { Box::from_raw(self.spill_ptr()) });
+        }
+    }
+}
+
 impl IdList {
+    #[inline(always)]
+    fn spill_ptr(&self) -> *mut SpillList {
+        // SAFETY: bytes 8..16 of an 8-aligned 16-byte list.
+        unsafe {
+            (self as *const Self)
+                .cast::<u8>()
+                .add(8)
+                .cast::<*mut SpillList>()
+                .read()
+        }
+    }
+
+    #[inline(always)]
+    fn set_spill_ptr(&mut self, p: *mut SpillList) {
+        // SAFETY: bytes 8..16 of an 8-aligned 16-byte list.
+        unsafe {
+            (self as *mut Self)
+                .cast::<u8>()
+                .add(8)
+                .cast::<*mut SpillList>()
+                .write(p)
+        }
+    }
+
+    /// Is this list in its spilled form?
+    #[inline]
+    pub(super) fn is_spilled(&self) -> bool {
+        self.len == SPILLED
+    }
+
+    #[inline]
+    pub(super) fn spilled(&self) -> Option<&SpillList> {
+        // SAFETY: a spilled list owns a live box.
+        (self.len == SPILLED).then(|| unsafe { &*self.spill_ptr() })
+    }
+
+    #[inline]
+    fn spilled_mut(&mut self) -> Option<&mut SpillList> {
+        // SAFETY: a spilled list owns a live box.
+        (self.len == SPILLED).then(|| unsafe { &mut *self.spill_ptr() })
+    }
+
     #[inline]
     pub(super) fn as_slice(&self) -> &[LayoutWord] {
-        match self {
-            IdList::Inline { len, ids } => &ids[..*len as usize],
-            IdList::Spill(v) => v.ids.as_slice(),
+        match self.spilled() {
+            None => &self.ids[..self.len as usize],
+            Some(v) => v.ids.as_slice(),
         }
     }
 
@@ -1920,26 +2132,32 @@ impl IdList {
         self.len() == 0
     }
 
+    /// The inline empty list (no word, no spill): an open-addressed table's
+    /// vacant slot (`shapes_facts_index`). A spilled list is never vacant,
+    /// even emptied.
+    #[inline(always)]
+    pub(super) fn is_vacant(&self) -> bool {
+        self.len == 0
+    }
+
     #[inline]
     pub(super) fn contains(&self, id: LayoutWord) -> bool {
-        match self {
-            IdList::Inline { len, ids } => ids[..*len as usize].contains(&id),
-            IdList::Spill(v) => v.position(id).is_some(),
+        match self.spilled() {
+            None => self.ids[..self.len as usize].contains(&id),
+            Some(v) => v.position(id).is_some(),
         }
     }
 
     fn spill(&mut self) -> &mut SpillList {
-        if let IdList::Inline { len, ids } = self {
+        if self.len != SPILLED {
             let v = SpillList {
-                ids: ids[..*len as usize].to_vec(),
+                ids: self.ids[..self.len as usize].to_vec(),
                 pos: crate::fast_hash::new_ptr_hash_map(),
             };
-            *self = IdList::Spill(Box::new(v));
+            self.len = SPILLED;
+            self.set_spill_ptr(Box::into_raw(Box::new(v)));
         }
-        match self {
-            IdList::Spill(v) => v,
-            IdList::Inline { .. } => unreachable!(),
-        }
+        self.spilled_mut().expect("a spilled list")
     }
 
     /// Append `id` unless already present.
@@ -1973,12 +2191,12 @@ impl IdList {
     /// array moves) must keep using [`push_back`]: those ids can already be in
     /// the destination list.
     pub(super) fn append_unchecked(&mut self, id: LayoutWord) {
-        match self {
-            IdList::Inline { len, ids } if (*len as usize) < ids.len() => {
-                ids[*len as usize] = id;
-                *len += 1;
-            }
-            _ => self.spill().push(id),
+        // `SPILLED` is above every inline length.
+        if (self.len as usize) < self.ids.len() {
+            self.ids[self.len as usize] = id;
+            self.len += 1;
+        } else {
+            self.spill().push(id);
         }
     }
 
@@ -1989,20 +2207,17 @@ impl IdList {
         if self.contains(id) {
             return;
         }
-        match self {
-            IdList::Inline { len, ids } if (*len as usize) < ids.len() => {
-                ids.copy_within(0..*len as usize, 1);
-                ids[0] = id;
-                *len += 1;
+        if (self.len as usize) < self.ids.len() {
+            self.ids.copy_within(0..self.len as usize, 1);
+            self.ids[0] = id;
+            self.len += 1;
+        } else {
+            let v = self.spill();
+            v.ids.insert(0, id);
+            if v.indexed() {
+                v.pos.clear();
             }
-            _ => {
-                let v = self.spill();
-                v.ids.insert(0, id);
-                if v.indexed() {
-                    v.pos.clear();
-                }
-                v.maybe_build_index();
-            }
+            v.maybe_build_index();
         }
     }
 
@@ -2010,12 +2225,10 @@ impl IdList {
     /// freshly published word (rows are never reissued, see
     /// [`Self::append_unchecked`]). An empty list is the common case.
     pub(super) fn push_front_fresh(&mut self, id: LayoutWord) {
-        if let IdList::Inline { len, ids } = self {
-            if *len == 0 {
-                ids[0] = id;
-                *len = 1;
-                return;
-            }
+        if self.len == 0 {
+            self.ids[0] = id;
+            self.len = 1;
+            return;
         }
         self.push_front(id);
     }
@@ -2024,9 +2237,9 @@ impl IdList {
     /// whether it was there. For a list whose order is load-bearing —
     /// `by_facts`, where the first entry is the canonical answer.
     pub(super) fn remove_ordered(&mut self, id: LayoutWord) -> bool {
-        match self {
-            IdList::Inline { len, ids } => Self::remove_inline(len, ids, id),
-            IdList::Spill(v) => v.remove_ordered(id).is_some(),
+        match self.spilled_mut() {
+            None => Self::remove_inline(&mut self.len, &mut self.ids, id),
+            Some(v) => v.remove_ordered(id).is_some(),
         }
     }
 
@@ -2036,16 +2249,16 @@ impl IdList {
     /// This is the change: on a spilled list it moves ONE element instead of
     /// the whole tail.
     pub(super) fn remove_unordered(&mut self, id: LayoutWord) -> bool {
-        match self {
+        match self.spilled_mut() {
             // Three entries: the inline shift is a single register move and
             // there is nothing to gain from disturbing the order.
-            IdList::Inline { len, ids } => Self::remove_inline(len, ids, id),
-            IdList::Spill(v) => v.remove_unordered(id).is_some(),
+            None => Self::remove_inline(&mut self.len, &mut self.ids, id),
+            Some(v) => v.remove_unordered(id).is_some(),
         }
     }
 
     #[inline]
-    fn remove_inline(len: &mut u8, ids: &mut [LayoutWord; 3], id: LayoutWord) -> bool {
+    fn remove_inline(len: &mut u32, ids: &mut [LayoutWord; 3], id: LayoutWord) -> bool {
         let n = *len as usize;
         note_scan(n);
         let Some(pos) = ids[..n].iter().position(|&x| x == id) else {
@@ -2061,26 +2274,26 @@ impl IdList {
     /// Replace `old` with `new` in place (keeps its position); returns
     /// whether `old` was present.
     pub(super) fn replace(&mut self, old: LayoutWord, new: LayoutWord) -> bool {
-        match self {
-            IdList::Inline { len, ids } => {
-                let n = *len as usize;
+        match self.spilled_mut() {
+            None => {
+                let n = self.len as usize;
                 note_scan(n);
-                match ids[..n].iter().position(|&x| x == old) {
+                match self.ids[..n].iter().position(|&x| x == old) {
                     Some(pos) => {
-                        ids[pos] = new;
+                        self.ids[pos] = new;
                         true
                     }
                     None => false,
                 }
             }
-            IdList::Spill(v) => v.replace(old, new),
+            Some(v) => v.replace(old, new),
         }
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        match self {
-            IdList::Inline { .. } => 0,
-            IdList::Spill(v) => {
+        match self.spilled() {
+            None => 0,
+            Some(v) => {
                 std::mem::size_of::<SpillList>()
                     + v.ids.capacity() * 4
                     // The index is the structure's memory cost and is reported
@@ -2100,7 +2313,7 @@ mod special;
 
 #[path = "shapes_store_symbol_presence.rs"]
 mod symbol_presence;
-use symbol_presence::ListFacts;
+pub(super) use symbol_presence::ListFacts;
 
 #[path = "shapes_store/transitions.rs"]
 mod transitions;
@@ -2220,4 +2433,59 @@ impl OwnedChunks {
 #[cfg(test)]
 pub(super) fn snap_image_chunks_next_cell() -> usize {
     CHUNKS.next.as_ptr() as usize
+}
+
+/// Test-only sabotage of [`ShapeRecord::holds_no_minor_edge`]. Witness:
+/// `gc::tests::copying_leaf_queue`.
+#[cfg(test)]
+pub(crate) mod leaf_sabotage {
+    use std::cell::Cell;
+
+    thread_local! {
+        static IGNORE_TOP_LANE: Cell<bool> = const { Cell::new(false) };
+        static CLAIM_ROOTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The lane mask, minus its top lane when sabotaged: a pointer lane at
+    /// the end of the object reads as non-pointer.
+    pub(super) fn lanes(lanes: u64) -> u64 {
+        if IGNORE_TOP_LANE.with(Cell::get) && lanes != 0 {
+            lanes & !(1u64 << (63 - lanes.leading_zeros()))
+        } else {
+            lanes
+        }
+    }
+
+    /// Every record reads as rooted and noted.
+    pub(super) fn claims_rooted() -> bool {
+        CLAIM_ROOTED.with(Cell::get)
+    }
+
+    pub(crate) struct IgnoreTopLane(bool);
+
+    impl IgnoreTopLane {
+        pub(crate) fn arm() -> Self {
+            Self(IGNORE_TOP_LANE.with(|c| c.replace(true)))
+        }
+    }
+
+    impl Drop for IgnoreTopLane {
+        fn drop(&mut self) {
+            IGNORE_TOP_LANE.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) struct ClaimRooted(bool);
+
+    impl ClaimRooted {
+        pub(crate) fn arm() -> Self {
+            Self(CLAIM_ROOTED.with(|c| c.replace(true)))
+        }
+    }
+
+    impl Drop for ClaimRooted {
+        fn drop(&mut self) {
+            CLAIM_ROOTED.with(|c| c.set(self.0));
+        }
+    }
 }

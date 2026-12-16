@@ -16,6 +16,7 @@ mod apple_info_plist;
 mod asset_manifest;
 mod asset_modules;
 mod audit_manifest;
+mod cache_files;
 mod bootstrap;
 mod build_cache;
 mod bundle_apple;
@@ -34,11 +35,13 @@ mod cjs_link;
 pub(crate) mod cjs_wrap;
 mod class_imports;
 mod class_tdz;
+mod module_tdz;
 mod codegen_steps;
 mod collect_modules;
 mod collect_modules_helpers;
 mod component_host;
 mod compressed_libs;
+mod cteval;
 mod dynamic_code;
 mod dynamic_reach;
 mod embed;
@@ -53,10 +56,13 @@ mod geisterhand;
 mod harmonyos_shim;
 mod host_config;
 mod i18n_emit;
+mod import_consts;
+mod import_cycles;
 mod init_order;
 mod layout_bands;
 mod library_search;
 mod link;
+mod loader_sites;
 mod lock_scan;
 mod lowering_report;
 mod module_schedule;
@@ -70,7 +76,6 @@ mod parse_cache;
 mod post_link;
 mod precompile_capture;
 mod program_facts;
-mod cteval;
 mod reach_report;
 mod reachability;
 mod size_report;
@@ -91,6 +96,19 @@ mod strip_dedup;
 mod targets;
 mod tool_output;
 mod wasi_flavour;
+
+/// `--target` and `--wasi-preview` as the compiler reads them, with the alias warning printed.
+pub(crate) fn resolve_wasi_target(
+    target: Option<String>,
+    preview: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let resolved = wasi_flavour::resolve(target, preview)?;
+    if let Some(warning) = resolved.warning {
+        eprintln!("{warning}");
+    }
+    Ok(resolved.target)
+}
+pub mod web_target;
 pub mod well_known;
 pub(crate) mod widget_build;
 use android_target::{android_target, is_android_target};

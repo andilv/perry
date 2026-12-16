@@ -132,9 +132,8 @@ pub(super) const UNTRACED_PROMOTION_SURVIVAL_PERMILLE: u64 = 980;
 /// every other one (#7902: a process with a configured heap budget gets a
 /// quarter of it instead).
 ///
-/// GCFIX4: FIXED. It used to grow with old-gen at the last measurement, up to
-/// 512 MB, and the nursery cap grew with the promoted bytes, so after a
-/// live-to-churn flip the run promoted ever larger nurseries of garbage on the
+/// GCFIX4: FIXED, not grown with old-gen at the last measurement. After a
+/// live-to-churn flip a grown budget promotes ever larger nurseries of garbage on the
 /// refill's reading (gcstress `fragment`: 522 MB promoted, 0 bytes live). A
 /// large live old heap is not evidence that the young generation is still
 /// live. Re-measuring after EVERY untraced cycle instead costs a trace of a
@@ -152,6 +151,39 @@ pub(super) const UNTRACED_PROMOTION_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// dead bytes) while capping the marginal case at a fraction of one nursery
 /// before a full collection has to justify continuing.
 pub(super) const PROMOTED_DEAD_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// R-PROBE-BOUNDED: the side cost, in percent, a live workload may pay for the
+/// bounded probe that now precedes every untraced promotion. It is landing
+/// rule 112's bound on a side regression, not a tuning choice.
+pub(super) const BOUNDED_PROBE_SIDE_COST_PERCENT: u64 = 2;
+
+/// R-PROBE-BOUNDED: what tracing a fully-live promoting minor costs over not
+/// tracing it, in percent of the program's instructions: the worst measured
+/// figure of R-PROMOTE-OWN-TRACE (an always-traced promotion; +39..75% on
+/// `30-string-build`, `51-pipeline`, `retain`).
+pub(super) const FULL_TRACE_COST_PERCENT: u64 = 75;
+
+/// R-PROBE-BOUNDED: the byte cap of the bounded probe over `young_bytes`.
+///
+/// `young x 2 / 75` (~2.7% of the young generation), derived, not tuned: 2 is
+/// landing rule 112's 2% bound on a side regression
+/// ([`BOUNDED_PROBE_SIDE_COST_PERCENT`]) and 75 is the measured worst cost of a
+/// full trace of a live promoting minor ([`FULL_TRACE_COST_PERCENT`], 75%). A
+/// probe that marks at most `2/75` of a full trace costs a live workload at most
+/// `2/75 x 75% = 2%` (the probe's mark is a prefix of the full trace it
+/// replaces). It moves with the young generation and nothing else.
+///
+/// What each outcome proves: a mark that ends under the cap measured the
+/// cohort's survival exactly (`< cap / young`, i.e. under ~27 permille), which
+/// is the dying cohort the untraced path must not promote (gchostile
+/// closures 1, strings ~10, async 6-11 permille). A mark that reaches the cap
+/// proves survival at least `cap / young`, which is all the untraced path needs
+/// to know; the untraced budget (`UNTRACED_PROMOTION_BUDGET_BYTES`) stays the
+/// backstop for mixed cohorts between ~27 and 980 permille.
+pub(super) fn bounded_probe_cap_bytes(young_bytes: usize) -> usize {
+    ((young_bytes as u64).saturating_mul(BOUNDED_PROBE_SIDE_COST_PERCENT) / FULL_TRACE_COST_PERCENT)
+        as usize
+}
 
 thread_local! {
     /// Young-survival ratio of the most recent copying minor, in permille.
@@ -176,6 +208,10 @@ thread_local! {
     /// never entered it proves nothing about it.
     static UNTRACED_PROMOTION_CYCLES: Cell<u64> = const { Cell::new(0) };
     static UNTRACED_PROMOTED_OBJECTS: Cell<u64> = const { Cell::new(0) };
+    /// R-PROBE-BOUNDED live-subject counters: probes run, and those that
+    /// reached their cap (the rest measured and evacuated).
+    static BOUNDED_PROBES: Cell<u64> = const { Cell::new(0) };
+    static BOUNDED_PROBES_CAPPED: Cell<u64> = const { Cell::new(0) };
     /// #7937 live-subject counters for the first-cycle attempt and its
     /// rollback.
     static FIRST_CYCLE_PROMOTION_ATTEMPTS: Cell<u64> = const { Cell::new(0) };
@@ -255,14 +291,9 @@ pub(super) fn parse_promote_in_place(raw: Option<&str>) -> bool {
 /// 500 sits in the empty band, which on this reading runs 25 → 992 and would
 /// admit the steady-state 950 too.
 ///
-/// ★ It is set below 950 anyway, and the reason is a MEASURED moving target
-/// rather than a preference: three days earlier `asyncpipe`'s cycle 0 measured
-/// **770‰** over 172 415 objects, i.e. squarely between the modes, and at 950
-/// it would have paid a 172 415-object mark pass and then rolled back. #7959
-/// changed its shape (25‰ over 6 686 objects) and the outlier vanished. A
-/// cycle-0 threshold that only works while the corpus happens to be bimodal is
-/// fitted to a coincidence; this one is justified by its exposure instead —
-/// see above.
+/// ★ It is set below 950 anyway: a cycle-0 threshold that only works while the
+/// corpus happens to be bimodal is fitted to a coincidence, and this one is
+/// justified by its exposure instead — see above.
 pub(super) const FIRST_CYCLE_PROMOTE_SURVIVAL_PERMILLE: u64 = 500;
 
 /// The guards every in-place promotion shares, whatever supplies the ratio.
@@ -524,6 +555,38 @@ fn implied_dead_bytes(promoted_bytes: usize, last_survival_permille: Option<u64>
         .saturating_mul(dead_permille)
         .checked_div(1000)
         .unwrap_or(0) as usize
+}
+
+/// Count a bounded probe and how it ended (R-PROBE-BOUNDED).
+pub(super) fn note_bounded_probe(capped: bool, _marked_bytes: usize) {
+    #[cfg(test)]
+    LAST_BOUNDED_PROBE_MARKED_BYTES.with(|c| c.set(_marked_bytes));
+    BOUNDED_PROBES.with(|c| c.set(c.get().saturating_add(1)));
+    if capped {
+        BOUNDED_PROBES_CAPPED.with(|c| c.set(c.get().saturating_add(1)));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_BOUNDED_PROBE_MARKED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The bytes the last bounded probe on this thread marked before it ended.
+#[cfg(test)]
+pub(super) fn last_bounded_probe_marked_bytes() -> usize {
+    LAST_BOUNDED_PROBE_MARKED_BYTES.with(Cell::get)
+}
+
+/// Bounded probes run on this thread, and those that reached their cap.
+#[cfg(test)]
+pub(super) fn bounded_probes() -> u64 {
+    BOUNDED_PROBES.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn bounded_probes_capped() -> u64 {
+    BOUNDED_PROBES_CAPPED.with(Cell::get)
 }
 
 /// Cycles that promoted without tracing, and the objects they promoted.

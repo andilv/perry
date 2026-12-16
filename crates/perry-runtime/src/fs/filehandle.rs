@@ -6,6 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::closure::ClosureHeader;
+use crate::value::bool_value;
 
 use super::*;
 
@@ -490,14 +491,6 @@ fn undefined_value() -> f64 {
 
 fn null_value() -> f64 {
     f64::from_bits(crate::value::TAG_NULL)
-}
-
-fn bool_value(value: bool) -> f64 {
-    f64::from_bits(if value {
-        crate::value::TAG_TRUE
-    } else {
-        crate::value::TAG_FALSE
-    })
 }
 
 fn boxed_ptr(ptr: *const u8) -> f64 {
@@ -1383,12 +1376,26 @@ pub(crate) extern "C" fn filehandle_write_impl(
     }
 }
 
+/// `FileHandle#readv` / `#writev` reject with the `buffers` validation error
+/// instead of throwing it.
+fn buffers_rejection(buffers: f64) -> Option<f64> {
+    if crate::exception::trap(|| validate_buffer_array(buffers)).is_some() {
+        return None;
+    }
+    let err = crate::exception::js_get_exception();
+    crate::exception::js_clear_exception();
+    Some(promise_rejected_fs(err))
+}
+
 pub(crate) extern "C" fn filehandle_readv_impl(
     closure: *const ClosureHeader,
     _this: crate::closure::JsThis,
     buffers: f64,
     position: f64,
 ) -> f64 {
+    if let Some(rejection) = buffers_rejection(buffers) {
+        return rejection;
+    }
     let fd = filehandle_fd(closure);
     let bytes_read = js_fs_readv_sync(fd as f64, buffers, position);
     unsafe {
@@ -1407,6 +1414,9 @@ pub(crate) extern "C" fn filehandle_writev_impl(
     buffers: f64,
     position: f64,
 ) -> f64 {
+    if let Some(rejection) = buffers_rejection(buffers) {
+        return rejection;
+    }
     let fd = filehandle_fd(closure);
     let bytes_written = crate::fs::writev_sync_inner(fd, buffers, position);
     unsafe {
@@ -1577,8 +1587,7 @@ pub(crate) extern "C" fn filehandle_read_lines_impl(
 
 /// Cross-thread codec for FileHandle values (see `thread::FsThreadCodec`):
 /// keeps the fs surface out of binaries that never create a FileHandle. The
-/// probe unifies the two identity checks the thread serializer used to call
-/// directly.
+/// probe unifies the two identity checks the thread serializer makes.
 static FS_THREAD_CODEC_IMPL: crate::thread_hook_slots::FsThreadCodec =
     crate::thread_hook_slots::FsThreadCodec {
         is_filehandle: fs_codec_is_filehandle,
@@ -1758,15 +1767,20 @@ pub(crate) fn build_detached_filehandle_object() -> f64 {
 /// Build a minimal `fs.promises.FileHandle` object for deterministic parity.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_fs_filehandle_open(path_value: f64, flags_value: f64) -> f64 {
-    let fd = js_fs_open_sync(path_value, flags_value) as i32;
+    let fd = js_fs_open_sync(
+        path_value,
+        flags_value,
+        f64::from_bits(crate::value::TAG_UNDEFINED),
+    ) as i32;
     build_filehandle_object(fd)
 }
 
 pub(crate) unsafe fn js_fs_filehandle_open_result(
     path_value: f64,
     flags_value: f64,
+    mode_value: f64,
 ) -> Result<f64, crate::error::CoreError> {
-    match fs_open_sync_result(path_value, flags_value) {
+    match fs_open_sync_mode_result(path_value, flags_value, mode_value) {
         Ok(fd) => Ok(build_filehandle_object(fd)),
         Err((err, path)) => Err(fs_error(&err, "open", &path)),
     }

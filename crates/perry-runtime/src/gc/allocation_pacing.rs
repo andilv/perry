@@ -157,7 +157,8 @@ fn due_arm(
         if mature < 8 * MIB {
             return None;
         }
-        let headroom = |threshold: usize| threshold.saturating_sub(mature.saturating_sub(lead.mature));
+        let headroom =
+            |threshold: usize| threshold.saturating_sub(mature.saturating_sub(lead.mature));
         // OWNER 2026-10-29 (lane GCT): the next full is due when the mature
         // heap has grown by the live bytes measured at the last full times the
         // growth factor, and while the young generation is measured retaining
@@ -165,9 +166,8 @@ fn due_arm(
         // `MAJOR_PACING_LIVE_GROWTH_RETAINING_MULTIPLIER`. Only that
         // live-derived mature-growth term takes the multiplier; the published
         // (total allocation, nursery garbage included) term stays at twice the
-        // live bytes. The absolute floors are unchanged. The multiplier is
-        // read only once the floor is crossed (the band is never below it), so
-        // a program that has not allocated that much pays nothing for it.
+        // live bytes. The multiplier is read only once the floor is crossed (the band is never
+        // below it), so a program that has not allocated that much pays nothing for it.
         if pacing_owed {
             let growth = super::policy::major_pacing_live_growth_multiplier();
             let band = (128 * MIB).max(debt.live_after_full.saturating_mul(2));

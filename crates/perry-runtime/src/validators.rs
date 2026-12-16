@@ -18,8 +18,7 @@ pub mod received;
 
 use crate::value::JSValue;
 use received::{
-    describe_received, format_received_number, is_numeric, throw_range_error_named,
-    throw_type_error_with_code,
+    format_received_number, is_numeric, throw_range_error_named, throw_type_error_with_code,
 };
 
 /// `Number.MIN_SAFE_INTEGER` / `Number.MAX_SAFE_INTEGER` — the default
@@ -259,17 +258,6 @@ pub fn is_buffer_like(value: f64) -> bool {
     crate::buffer::is_registered_buffer(raw) && crate::buffer::is_data_view(raw)
 }
 
-/// node `validateBuffer(value, name)`.
-pub fn validate_buffer(value: f64, name: &str) {
-    if !is_buffer_like(value) {
-        throw_invalid_arg_type(
-            name,
-            "an instance of Buffer, TypedArray, or DataView",
-            value,
-        );
-    }
-}
-
 /// Validate a value that may be a string OR a `Buffer`/`TypedArray`/
 /// `DataView` (the acceptance set of `hash.update`, `hmac.update`,
 /// `cipher.update`, …). `expected` is the already-formatted clause node uses
@@ -280,60 +268,6 @@ pub fn validate_string_or_buffer_view(value: f64, name: &str, expected: &str) {
         return;
     }
     throw_invalid_arg_type(name, expected, value);
-}
-
-/// node `validateOneOf(value, name, oneOf)` for string-valued options.
-pub fn validate_one_of_str(value: f64, name: &str, one_of: &[&str]) {
-    let v = jv(value);
-    if v.is_any_string() {
-        let content = crate::fs::validate::read_js_string_pub(value);
-        if one_of.contains(&content.as_str()) {
-            return;
-        }
-    }
-    let reason = format!(
-        "must be one of: {}",
-        one_of
-            .iter()
-            .map(|s| format!("'{s}'"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let received = if v.is_any_string() {
-        format!("'{}'", crate::fs::validate::read_js_string_pub(value))
-    } else {
-        describe_received(value)
-    };
-    throw_invalid_arg_value(name, &reason, &received);
-}
-
-/// node `validatePort(port, name)` — throws `RangeError
-/// [ERR_SOCKET_BAD_PORT]` with node's exact sentence (note the trailing
-/// period and the `determineSpecificType`-style `Received` clause).
-pub fn validate_port(value: f64, name: &str) -> u16 {
-    let v = jv(value);
-    let ok_number = is_numeric(v) && {
-        let n = number_value(value);
-        n.fract() == 0.0 && (0.0..65536.0).contains(&n)
-    };
-    if ok_number {
-        return number_value(value) as u16;
-    }
-    // node also accepts numeric strings ("8080").
-    if v.is_any_string() {
-        let content = crate::fs::validate::read_js_string_pub(value);
-        if let Ok(n) = content.trim().parse::<f64>() {
-            if n.fract() == 0.0 && (0.0..65536.0).contains(&n) {
-                return n as u16;
-            }
-        }
-    }
-    let message = format!(
-        "{} should be >= 0 and < 65536. Received {}.",
-        name,
-        describe_received(value)
-    );
-    throw_range_error_named(&message, "ERR_SOCKET_BAD_PORT")
 }
 
 // ============================================================================
@@ -566,6 +500,23 @@ pub extern "C" fn js_http_headers_timeout_range(value: f64) -> ! {
 #[cfg(test)]
 mod http_tests {
     use super::*;
+
+    #[test]
+    fn range_received_matches_node_err_out_of_range() {
+        for (n, want) in [
+            (5.0, "5"),
+            (-0.0, "-0"),
+            (0.5, "0.5"),
+            (1e-7, "1e-7"),
+            (4_294_967_296.0, "4294967296"),
+            (1_099_511_627_776.0, "1_099_511_627_776"),
+            (-5e9, "-5_000_000_000"),
+            (1e20, "100_000_000_000_000_000_000"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            assert_eq!(format_range_received(n), want, "{n}");
+        }
+    }
 
     #[test]
     fn parser_mode_error_slices_inspection_in_utf16() {

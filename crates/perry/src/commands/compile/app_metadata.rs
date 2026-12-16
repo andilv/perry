@@ -67,10 +67,8 @@ fn package_bundle_id_from_input(input: &Path) -> Option<String> {
             let data = fs::read_to_string(&pkg).ok()?;
             let json: serde_json::Value = serde_json::from_str(&data).ok()?;
             if let Some(bundle_id) = json.get("bundleId").and_then(|v| v.as_str()) {
-                // #999: explicit `bundleId` was previously passed straight to
-                // codesign argv; reject obviously-hostile values at read time
-                // with a clear file-path diagnostic instead of silently letting
-                // them through.
+                // #999: an explicit `bundleId` is passed to codesign argv; reject obviously-hostile
+                // values at read time with a clear file-path diagnostic.
                 let label = format!("package.json `bundleId` at {}", pkg.display());
                 return Some(crate::commands::sanitize::validate_bundle_id_or_exit(
                     bundle_id, &label,
@@ -470,6 +468,7 @@ pub(super) fn for_module(
     is_entry: bool,
     output_type: &str,
     native_provider_installs: &[String],
+    imported_const_owners: Vec<(String, String)>,
 ) -> perry_codegen::AppMetadata {
     perry_codegen::AppMetadata {
         module_source_path: Some(path.to_string_lossy().into_owned()),
@@ -483,6 +482,7 @@ pub(super) fn for_module(
         } else {
             Vec::new()
         },
+        imported_const_owners,
         ..app.clone()
     }
 }

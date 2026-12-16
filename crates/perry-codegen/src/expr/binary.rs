@@ -33,10 +33,7 @@ use super::{is_known_i32_range, lower_expr, FnCtx};
 /// All five dynamic-dispatch arms below are this one shape — the operand pair
 /// feeds a runtime helper that runs `ToPrimitive` / `ToNumeric` on both sides,
 /// so a pointer-bearing left operand has to survive the right operand's
-/// evaluation. Before #7615 slice 8 each spelled it out as
-/// `lower_operand_pair_rooted` + a `temp_root_release` on its own `return`
-/// path; that is five chances to place the release wrong, and #7462 is what
-/// one misplaced release costs.
+/// evaluation. One shared helper keeps one place for the release (#7462).
 fn lower_rooted_dynamic_binary(
     ctx: &mut FnCtx<'_>,
     helper: &str,
@@ -406,6 +403,92 @@ fn lower_guarded_numeric_arith(
             .block()
             .phi(DOUBLE, &[(&fast_val, &fast_end), (&slow_val, &slow_end)]))
     })
+}
+
+/// `left <op> right` for a bitwise `op` whose left operand is already its
+/// i32 (`left_i32`, the ToInt32 of a Number) and whose right operand is an
+/// evaluated JS value: the Number result. Neither operand is evaluated here,
+/// so each runs exactly once, left first (`lower_bitwise_binary_value`).
+///
+/// A right Number with `|v| < 2^63` takes the i32 instruction inline (the
+/// guard of [`lower_guarded_numeric_arith`]); anything else goes to the
+/// dynamic helper with the left as the Number `sitofp(left_i32)`, whose
+/// ToInt32 and ToUint32 are those of the left operand. The helper runs the
+/// right operand's ToNumeric (a BigInt right throws the mixed-type
+/// TypeError, as the left is a Number).
+pub(super) fn lower_bitwise_i32_left(
+    ctx: &mut FnCtx<'_>,
+    op: BinaryOp,
+    left_i32: &str,
+    right: &str,
+) -> String {
+    let is_num = emit_is_int64_exact_number(ctx, right);
+    let is_num = if crate::module::cold_paths_enabled() {
+        ctx.block()
+            .call(I1, "llvm.expect.i1", &[(I1, &is_num), (I1, "true")])
+    } else {
+        is_num
+    };
+    let fast_idx = ctx.new_block("bitwise_i32_left.numeric");
+    let slow_idx = ctx.new_block("bitwise_i32_left.dynamic");
+    let merge_idx = ctx.new_block("bitwise_i32_left.merge");
+    let fast_label = ctx.block_label(fast_idx);
+    let slow_label = ctx.block_label(slow_idx);
+    let merge_label = ctx.block_label(merge_idx);
+    ctx.block().cond_br(&is_num, &fast_label, &slow_label);
+
+    ctx.current_block = fast_idx;
+    let fast_val = {
+        let blk = ctx.block();
+        let ri = blk.toint32_fast(right);
+        match op {
+            BinaryOp::BitAnd => {
+                let v = blk.and(I32, left_i32, &ri);
+                blk.sitofp(I32, &v, DOUBLE)
+            }
+            BinaryOp::BitOr => {
+                let v = blk.or(I32, left_i32, &ri);
+                blk.sitofp(I32, &v, DOUBLE)
+            }
+            BinaryOp::BitXor => {
+                let v = blk.xor(I32, left_i32, &ri);
+                blk.sitofp(I32, &v, DOUBLE)
+            }
+            BinaryOp::Shl => {
+                let count = blk.and(I32, &ri, "31");
+                let v = blk.shl(I32, left_i32, &count);
+                blk.sitofp(I32, &v, DOUBLE)
+            }
+            BinaryOp::Shr => {
+                let count = blk.and(I32, &ri, "31");
+                let v = blk.ashr(I32, left_i32, &count);
+                blk.sitofp(I32, &v, DOUBLE)
+            }
+            BinaryOp::UShr => {
+                let count = blk.and(I32, &ri, "31");
+                let v = blk.lshr(I32, left_i32, &count);
+                blk.uitofp(I32, &v, DOUBLE)
+            }
+            _ => unreachable!("bitwise operators only"),
+        }
+    };
+    let fast_end = ctx.block().label.clone();
+    ctx.block().br(&merge_label);
+
+    ctx.current_block = slow_idx;
+    crate::expr::emit_versioned_loop_callback_deopt(ctx);
+    let left_number = ctx.block().sitofp(I32, left_i32, DOUBLE);
+    let slow_val = ctx.block().call(
+        DOUBLE,
+        bigint_dynamic_helper(op),
+        &[(DOUBLE, &left_number), (DOUBLE, right)],
+    );
+    let slow_end = ctx.block().label.clone();
+    ctx.block().br(&merge_label);
+
+    ctx.current_block = merge_idx;
+    ctx.block()
+        .phi(DOUBLE, &[(&fast_val, &fast_end), (&slow_val, &slow_end)])
 }
 
 /// `|v| < 2^63` as an `i1`: the bitwise operators' guard (#10511).
@@ -863,7 +946,9 @@ fn lower_arithmetic_operand(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<(String,
     // an i1. JavaScript arithmetic applies ToNumber, which is exactly an
     // unsigned i1 -> f64 conversion; boxing and calling js_number_coerce only
     // recreates information codegen already proved.
-    if let Some(value) = super::try_lower_proven_boolean_to_number(ctx, expr)? {
+    if let Some(value) =
+        crate::try_lower!(ctx, super::try_lower_proven_boolean_to_number(ctx, expr))?
+    {
         return Ok((value, true));
     }
     // #6884: a statically typed numeric TypedArray read is Number|undefined,
@@ -917,12 +1002,16 @@ fn lower_arithmetic_operand(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<(String,
             let value = super::rest_elems::lower_read(ctx, expr, floor, number)?;
             return Ok((value, true));
         }
-        if let Some(value) = super::ta_element_read::try_lower(ctx, object, index, true)? {
+        if let Some(value) = crate::try_lower!(
+            ctx,
+            super::ta_element_read::try_lower(ctx, object, index, true)
+        )? {
             return Ok((value, true));
         }
-        if let Some(value) =
-            super::ta_param_f64_read::try_lower_ta_f64_read_for_number_context(ctx, object, index)?
-        {
+        if let Some(value) = crate::try_lower!(
+            ctx,
+            super::ta_param_f64_read::try_lower_ta_f64_read_for_number_context(ctx, object, index)
+        )? {
             return Ok((value, true));
         }
         // #7494: the guarded tier above declines outright for a receiver
@@ -948,7 +1037,10 @@ fn lower_arithmetic_operand(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<(String,
         // 12-17% of spectral-norm. ToNumber(undefined) is NaN and that box is
         // the only non-Number the load yields, so one compare + select is the
         // exact conversion.
-        if let Some(raw) = super::try_lower_proven_view_checked_f64_load(ctx, object, index)? {
+        if let Some(raw) = crate::try_lower!(
+            ctx,
+            super::try_lower_proven_view_checked_f64_load(ctx, object, index)
+        )? {
             let blk = ctx.block();
             let bits = blk.bitcast_double_to_i64(&raw);
             let is_undef = blk.icmp_eq(I64, &bits, crate::nanbox::TAG_UNDEFINED_I64);
@@ -991,7 +1083,7 @@ fn lower_arithmetic_operand(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<(String,
     // is a raw double before the load), so claiming one here would be a lie
     // that other consumers of that predicate would read.
     // I32 at rest (PR C): an I32 lane's read is its i32 as a double.
-    if let Some(value) = super::rest_fields::try_lower_number(ctx, expr)? {
+    if let Some(value) = crate::try_lower!(ctx, super::rest_fields::try_lower_number(ctx, expr))? {
         return Ok((value, true));
     }
     let in_element_shape_clone = matches!(expr, Expr::PropertyGet { object, property, .. }
@@ -1059,12 +1151,24 @@ fn operand_needs_residual_coerce(ctx: &FnCtx<'_>, expr: &Expr, fallback_coerced:
 fn lower_operand_as_number(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     let (raw, fallback_coerced) = lower_arithmetic_operand(ctx, expr)?;
     if operand_needs_residual_coerce(ctx, expr, fallback_coerced) {
-        Ok(ctx
-            .block()
-            .call(DOUBLE, "js_number_coerce", &[(DOUBLE, &raw)]))
+        Ok(emit_residual_coerce(ctx, &raw))
     } else {
         Ok(raw)
     }
+}
+
+/// R-COERCE-ARM: the residual ToNumber of an arithmetic operand. A plain
+/// double is its own ToNumber, so only a tagged value (an int32 box, a
+/// string, a boolean, an object with `valueOf`, ...) takes the
+/// `js_number_coerce` call, in a cold arm of its own. The call is a GC
+/// statepoint: on the merge of a conditional, or of a read's inline and slow
+/// arms, every iteration of a loop paid it plus the spills and reloads of
+/// every live GC value around it (`(len === 0 ? first :
+/// view.getUint32(..)) ^ view.getUint32(..)`). The test runs exactly where
+/// the call ran, after both operands are evaluated, so the order of
+/// `valueOf` calls is unchanged.
+fn emit_residual_coerce(ctx: &mut FnCtx<'_>, raw: &str) -> String {
+    super::dispatch::emit_math_to_number(ctx, raw)
 }
 
 /// Repsel Phase 4a.0: number-context lowering of a numeric-proven logical
@@ -1090,7 +1194,10 @@ fn lower_numeric_logical_for_number_context(
 ) -> Result<String> {
     if matches!(op, LogicalOp::Coalesce) {
         // I32 at rest: `a[k] ?? <int32>` is the slot's word or the literal.
-        if let Some(v) = super::rest_elems::try_lower_default_i32(ctx, left, right)? {
+        if let Some(v) = crate::try_lower!(
+            ctx,
+            super::rest_elems::try_lower_default_i32(ctx, left, right)
+        )? {
             return Ok(ctx.block().sitofp(I32, &v, DOUBLE));
         }
         // A canonical raw f64 is a Number, never `null`/`undefined`: `l ?? r`
@@ -1114,7 +1221,10 @@ fn lower_numeric_logical_for_number_context(
         }
         // `a[k] ?? <literal>` over an Array of Numbers: the nullish test
         // is on the read's miss arm only (`index_get::rep_default`).
-        if let Some(v) = crate::expr::index_get::rep_default::try_lower(ctx, left, right, true)? {
+        if let Some(v) = crate::try_lower!(
+            ctx,
+            crate::expr::index_get::rep_default::try_lower(ctx, left, right, true)
+        )? {
             return Ok(v);
         }
         let l_boxed = lower_expr(ctx, left)?;
@@ -1372,19 +1482,30 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // receiver makes the ordinary BitAnd arm choose its fully dynamic
             // BigInt-capable lowering; every guard miss retains that lowering
             // in the peephole's slow arm.
-            if let Some(value) = super::bitset_test::try_lower_u32_bitset_test(ctx, expr)? {
+            if let Some(value) = crate::try_lower!(
+                ctx,
+                super::bitset_test::try_lower_u32_bitset_test(ctx, expr)
+            )? {
                 return Ok(value);
             }
             // Operands the facts hold as int32 words (an I32 lane, an at-rest
             // or int32 element) stay i32 through the operator.
-            if let Some(value) = super::int32_operand::try_lower_bitwise(ctx, *op, left, right)? {
+            if let Some(value) = crate::try_lower!(
+                ctx,
+                super::int32_operand::try_lower_bitwise(ctx, *op, left, right)
+            )? {
                 return Ok(value);
             }
             if matches!(op, BinaryOp::Add) {
                 // CLS D2: Numbers and primitive-kind reads the facts prove:
                 // an fadd of the two ToNumber values, no dynamic helper.
-                if let Some(value) = super::facts_number::try_lower_add(ctx, left, right)? {
+                if let Some(value) =
+                    crate::try_lower!(ctx, super::facts_number::try_lower_add(ctx, left, right))?
+                {
                     return Ok(value);
+                }
+                if let Some(v) = super::oob_nan::try_lower_add(ctx, left, right)? {
+                    return Ok(v); // R-OOB-NAN: element reads in number form, one fadd.
                 }
                 // Use the stricter `is_definitely_string_expr` check for
                 // the string-concat fast path. A union type `string|number`
@@ -1500,8 +1621,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 let both_numeric = crate::type_analysis::is_numeric_expr(ctx, left)
                     && crate::type_analysis::is_numeric_expr(ctx, right);
                 // #8607: a generic registry lookup leaves the counter value
-                // typed as `Any`, so `(prev === null ? 0 : prev) + 1` used to
-                // call the full JS add dispatcher on every pipeline stage.
+                // typed as `Any`, so `(prev === null ? 0 : prev) + 1` needs this arm to avoid the full JS
+                // add dispatcher on every pipeline stage.
                 // Keep its dynamic semantics in a cold arm and let the common
                 // numeric value take the same guarded fadd used for violable
                 // declared-number reads.
@@ -1527,9 +1648,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     // Inside a loop region's F-body the region's facts serve
                     // a run of reads of its receiver (`stmt/region_loop`).
                     if !materialization_hazard && !ctx.region_loop_facts.is_empty() {
-                        if let Some(value) =
-                            crate::stmt::region_loop::try_lower_fact_add_tree(ctx, expr)?
-                        {
+                        if let Some(value) = crate::try_lower!(
+                            ctx,
+                            crate::stmt::region_loop::try_lower_fact_add_tree(ctx, expr)
+                        )? {
                             return Ok(value);
                         }
                     }
@@ -1607,9 +1729,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 if !(l_prim && r_prim) {
                     // CLS D2: Numbers and primitive-kind reads the facts
                     // prove: converted inline, no dynamic helper.
-                    if let Some(value) =
-                        super::facts_number::try_lower_arith(ctx, *op, left, right)?
-                    {
+                    if let Some(value) = crate::try_lower!(
+                        ctx,
+                        super::facts_number::try_lower_arith(ctx, *op, left, right)
+                    )? {
                         return Ok(value);
                     }
                     // Non-BigInt inline fast path (the bcryptjs `_encipher`
@@ -1635,6 +1758,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         // operands, so a pointer-bearing left operand must
                         // survive the right operand's evaluation.
                         let fname = bigint_dynamic_helper(*op);
+                        // R-OOB-NAN: element reads of `- * /` in number form.
+                        if let Some(v) = super::oob_nan::try_lower_arith(ctx, *op, fname, left, right)? {
+                            return Ok(v);
+                        }
                         // `-`, `*` and `/` take the same guarded diamond `+`
                         // got in #9159. The bail above is reached whenever an
                         // operand MIGHT be a BigInt, which for an unproven
@@ -1699,8 +1826,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 return Ok(blk.select(I1, &need_neg, DOUBLE, &neg_result, &result_f));
             }
 
-            let (l_raw, l_fallback_coerced) = lower_arithmetic_operand(ctx, left)?;
-            let (r_raw, r_fallback_coerced) = lower_arithmetic_operand(ctx, right)?;
+            let (l_raw, l_fallback_coerced) =
+                super::oob_nan::arith_operand(ctx, *op, left, lower_arithmetic_operand)?;
+            let (r_raw, r_fallback_coerced) =
+                super::oob_nan::arith_operand(ctx, *op, right, lower_arithmetic_operand)?;
             // Coerce non-numeric operands to numbers for arithmetic.
             // JS: `true + true = 2`, `null + 1 = 1`, etc. Without
             // this, fadd on NaN-tagged booleans propagates the NaN
@@ -1715,8 +1844,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 {
                     super::facts_number::arith_to_number(ctx, left, k, &l_raw)?
                 } else {
-                    ctx.block()
-                        .call(DOUBLE, "js_number_coerce", &[(DOUBLE, &l_raw)])
+                    emit_residual_coerce(ctx, &l_raw)
                 }
             } else {
                 l_raw
@@ -1729,8 +1857,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 {
                     super::facts_number::arith_to_number(ctx, right, k, &r_raw)?
                 } else {
-                    ctx.block()
-                        .call(DOUBLE, "js_number_coerce", &[(DOUBLE, &r_raw)])
+                    emit_residual_coerce(ctx, &r_raw)
                 }
             } else {
                 r_raw

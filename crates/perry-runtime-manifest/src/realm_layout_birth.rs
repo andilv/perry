@@ -17,7 +17,10 @@ fn descriptor(source: &str, name: &str) -> Result<Vec<String>, String> {
             }
             // A trailing `chain_image = ROW` names the layout's chain image
             // row (descriptor data, not birth data).
-            if fields.last().is_some_and(|field| field.starts_with("chain_image=")) {
+            if fields
+                .last()
+                .is_some_and(|field| field.starts_with("chain_image="))
+            {
                 fields.pop();
             }
             return Ok(fields);
@@ -129,6 +132,14 @@ pub(super) fn prototype(expression: &str, entry: &[Token<'_>]) -> Result<Value, 
     .or_else(|_| {
         descriptor(
             include_str!("../../perry-runtime/src/object/runtime_layouts/stream_prototypes.rs"),
+            name,
+        )
+    })
+    .or_else(|_| {
+        descriptor(
+            include_str!(
+                "../../perry-runtime/src/object/runtime_layouts/typed_array_prototypes.rs"
+            ),
             name,
         )
     })?;

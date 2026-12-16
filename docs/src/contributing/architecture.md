@@ -11,7 +11,7 @@ TypeScript (.ts)
     ↓ AST
     ↓ Lower (perry-hir)
     ↓ HIR (High-level IR)
-    ↓ Transform (inline, closure conversion, async lowering)
+    ↓ Transform (inline, async lowering)
     ↓ Program facts and layout planning
     ↓ Codegen (LLVM)
     ↓ Object file (.o)
@@ -27,12 +27,12 @@ Native Executable
 | `perry` | CLI driver, command parsing, compilation orchestration |
 | `perry-parser` | SWC wrapper for TypeScript parsing |
 | `perry-hir` | HIR types and data structures, plus AST→HIR lowering |
-| `perry-transform` | IR passes: function inlining, closure conversion, async lowering |
+| `perry-transform` | IR passes: function inlining, async lowering |
 | `perry-wpfacts` | Value-flow facts and cross-module contracts |
 | `perry-abi` | Shared compiler/runtime value and layout contract |
 | `perry-codegen` | LLVM-based native code generation |
-| `perry-codegen-wasm` | WebAssembly code generation for `--target web` / `--target wasm` (HIR → WASM bytecode + JS bridge) |
-| `perry-codegen-js` | Legacy JavaScript code generator (still present for the JS minifier; the JS-emit `--target web` path was consolidated into `perry-codegen-wasm`) |
+| `perry-codegen-wasm` | WebAssembly code generation for `--target web-legacy`, the previous browser backend (HIR → WASM bytecode + JS bridge); `--target web` links the Preview 1 module instead |
+| `perry-codegen-js` | Legacy JavaScript code generator (still present for the JS minifier; `perry-codegen-wasm` serves `--target web-legacy`) |
 | `perry-codegen-swiftui` | SwiftUI code generation for WidgetKit extensions |
 | `perry-runtime` | Runtime library: NaN-boxed values, GC, arena allocator, objects, arrays, strings |
 | `perry-wasm-host-native` | WebAssembly engine linked by native renderers that enable `perry-runtime/native-host-wasm`. The runtime uses host jobs for asynchronous operations and keeps engine-owned memory alive through ArrayBuffer leases. |
@@ -40,6 +40,7 @@ Native Executable
 | `perry-stdlib` | Runtime-coupled Node.js and Perry standard-library implementations |
 | `perry-ext-*` | Independently linked native bindings selected per program |
 | `perry-ui` / `perry-ui-model` | Shared UI interface and public model metadata |
+| `perry-ui-apple` | Code shared by the macOS, iOS, tvOS, visionOS and watchOS backends, such as the UIKit widgets, menus and pointer input, system services, media playback and microphone capture |
 | `perry-ui-macos` | macOS UI (AppKit) |
 | `perry-ui-ios` | iOS UI (UIKit) |
 

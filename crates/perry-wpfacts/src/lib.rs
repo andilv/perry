@@ -89,7 +89,7 @@ pub use derive::native_calls::{
     url_getter_reads_of,
 };
 pub use derive::{
-    Access, DispatchObligation, ElementFacts, ElementKey, ElementOp, FieldFacts, KindFact,
+    Access, ClassTarget, DispatchObligation, ElementFacts, ElementKey, ElementOp, FieldFacts, KindFact,
     ReceiverValue, SiteFacts, TemplateFacts, Verdict,
 };
 pub use family_reach::{FamilyReach, FamilyVerdict, NativeDispatch};
@@ -670,8 +670,12 @@ fn generate<'a>(
         || std::env::var("PERRY_FACTS_TOPCALLEE").is_ok_and(|v| v == "0");
     g.m.litpos_off = cfg.sabotage.as_deref() == Some("litpos")
         || std::env::var("PERRY_FACTS_LITPOS").is_ok_and(|v| v == "0");
+    g.m.symdef_off = cfg.sabotage.as_deref() == Some("symdef")
+        || std::env::var("PERRY_FACTS_SYMDEF").is_ok_and(|v| v == "0");
     g.m.obsbirth_off = matches!(cfg.sabotage.as_deref(), Some("obsbirth" | "sharedalone"))
         || std::env::var("PERRY_FACTS_OBS_BIRTH").is_ok_and(|v| v == "0");
+    g.m.obsall_off = matches!(cfg.sabotage.as_deref(), Some("obsall" | "obsbirth" | "sharedalone"))
+        || std::env::var("PERRY_FACTS_OBS_ALL").is_ok_and(|v| v == "0");
     g.m.mixed_key_sabotage = cfg.sabotage.as_deref() == Some("mixedkey");
     g.m.acc_bfn_sabotage = cfg.sabotage.as_deref() == Some("accbfn");
     g.m.groups_arg_sabotage = cfg.sabotage.as_deref() == Some("groupsarg");
@@ -1029,15 +1033,7 @@ fn activation_pass<'a>(
         sabotage,
         ..Default::default()
     };
-    let (mut g, _, _) = generate(
-        sorted,
-        cfg,
-        None,
-        None,
-        Some(act),
-        Hold::Midway,
-        t0,
-    );
+    let (mut g, _, _) = generate(sorted, cfg, None, None, Some(act), Hold::Midway, t0);
     crate::diagnostics::keysnap_plan(&mut g);
     g.m.solve();
     while !g.m.aborted && g.walk_activated() {
@@ -1134,15 +1130,8 @@ fn compute_act<'a>(
         let activation = act.as_ref().map(|a| a.on.len());
         let again = act.clone();
         rounds += act.as_ref().is_some_and(|a| a.fixed) as usize;
-        let (mut g, mut gen_ms, mut t1) = generate(
-            &sorted,
-            cfg,
-            published,
-            view,
-            act.take(),
-            Hold::Once,
-            t0,
-        );
+        let (mut g, mut gen_ms, mut t1) =
+            generate(&sorted, cfg, published, view, act.take(), Hold::Once, t0);
         crate::diagnostics::keysnap_plan(&mut g);
         let activation =
             activation.map(|n| format!("active={n} functions={} rounds={rounds}", g.m.funcs.len()));
@@ -1964,4 +1953,13 @@ fn dyn_src_on() -> bool {
 fn throw_extent_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PERRY_FACTS_THROWEXT").map_or(true, |v| v != "0"))
+}
+
+/// R-UNSTATED (UNMODEL3): what a builtin description does not state is
+/// unknown. `dst` reads a key a wpfacts description calls absent that no
+/// self-checked realm declaration confirms absent: it holds ⊤ and every
+/// primitive beside `undefined`, as the unknown-member arm does.
+pub(crate) fn unstated_value(m: &mut model::Model, dst: model::NodeId, what: &str) {
+    m.add_top(dst, |_| format!("unstated absent key {what}"));
+    m.add_prim(dst, model::prim::ALL);
 }

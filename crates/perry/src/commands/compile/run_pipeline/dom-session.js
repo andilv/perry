@@ -1,7 +1,7 @@
 // Imported callbacks carry registry IDs. Queue them until the guest has
 // unwound, including when a timer or another callback suspends in JSPI.
-const events = [];
-let timer, busy = false, disposed = false, ready = false;
+const events = [], terminators = [];
+let timer, busy = false, disposed = false, ready = false, hidden = false, woken = false;
 let finish, fail;
 let invoke, invokeControl, invokeText, turn;
 const encoder = new TextEncoder();
@@ -19,10 +19,45 @@ const env = createWebDomImports({
         };
         callback.id = id;
         callback.pending = () => events.some(event => event.id === id);
+        // For an answer the DOM needs before it returns. False while the guest
+        // is running or suspended, which a second call would reenter.
+        callback.now = value => {
+            if (disposed || busy || !ready) return false;
+            const guest = getGuest(), bytes = encoder.encode(value);
+            const at = guest.perry_web_input_reserve(bytes.length) >>> 0;
+            if (!at) return false;
+            new Uint8Array(guest.memory.buffer, at, bytes.length).set(bytes);
+            busy = true;
+            try {
+                guest.perry_web_text_invoke(id);
+                return true;
+            } catch (error) {
+                console.error(error);
+                return false;
+            } finally {
+                busy = false;
+                schedule(0);
+            }
+        };
         return callback;
     },
+    // What a suspending import returns; the guest of a program that exited meanwhile
+    // stays suspended.
+    async answer(reply) {
+        const value = await reply;
+        return state.ended ? new Promise(() => {}) : value;
+    },
+    reserveInput(length) { return getGuest().perry_web_input_reserve(length); },
+    onTerminate(id) { terminators.push(id); },
     onRun() { getGuest().js_set_event_loop_host_driven(1); },
 });
+
+// Audio and media events arrive as text on one listener, possibly before `start`.
+if (typeof page === "object" && page) page.emit = (id, value) => {
+    if (disposed) return;
+    events.push({ id, value, callback: { pending: () => false } });
+    schedule(0);
+};
 
 function schedule(delay) {
     if (!ready || busy || disposed) return;
@@ -32,11 +67,19 @@ function schedule(delay) {
 
 function stop(event) {
     if (event?.persisted) return;
+    hidden ||= Boolean(event);
     disposed = true;
     clearTimeout(timer);
     removeEventListener("pagehide", stop);
+    // A suspended guest is not re-entered: `pump` calls again once it returns.
     if (busy || !ready) return;
     ready = false;
+    if (hidden) {
+        // `onTerminate` runs now: nothing queued would outlive the page.
+        try {
+            for (const id of terminators.splice(0)) getGuest().perry_web_callback_invoke(id);
+        } catch (error) { console.error(error); }
+    }
     for (const element of uiHandles.values()) element._perryCallback = undefined;
     uiHandles.clear();
     events.length = 0;
@@ -52,6 +95,7 @@ async function pump() {
     const guest = getGuest();
     if (!guest.js_event_loop_host_driven()) return stop();
     busy = true;
+    woken = false;
     let delay = -1;
     const deadline = performance.now() + 8;
     try {
@@ -86,12 +130,18 @@ async function pump() {
     } finally {
         busy = false;
         if (disposed || !guest.js_event_loop_host_driven()) stop();
-        else if (events.length) resume.port2.postMessage(null);
+        else if (events.length || page?.queued() || woken) resume.port2.postMessage(null);
         else if (delay >= 0) schedule(delay);
     }
 }
 
 function start() {
+    // A response, or the page calling a function of the program, needs a turn of its
+    // own, also when it comes while one is ending.
+    if (page) page.onEvent = () => {
+        woken = true;
+        schedule(0);
+    };
     const guest = getGuest();
     if (!guest.js_event_loop_host_driven()) return;
     invoke = WebAssembly.promising(guest.perry_web_callback_invoke);

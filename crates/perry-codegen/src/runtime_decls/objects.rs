@@ -140,7 +140,11 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     // so subsequent field stores can use index-based set_field (skipping the
     // per-call linear key-search done by js_object_set_field_by_name).
     module.declare_function("js_object_alloc_with_shape", I64, &[I32, I32, PTR, I32]);
-    module.declare_function("js_object_alloc_literal_key_attrs", I64, &[PTR, I32, PTR, I32]);
+    module.declare_function(
+        "js_object_alloc_literal_key_attrs",
+        I64,
+        &[PTR, I32, PTR, I32],
+    );
     module.declare_function(
         "js_object_literal_store_accessor",
         VOID,
@@ -449,6 +453,16 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     // site's (ShapeId, slot) word): its getter's value, or `TAG_HOLE` when
     // the slot is no longer that accessor.
     module.declare_function("js_global_accessor_get", DOUBLE, &[I32, I64, PTR]);
+    // R-PERF-NOW-UNBORN / R-STDOUT-WRITE-UNBORN (`lower_call/unborn_site.rs`).
+    module.declare_function("js_performance_now_site", DOUBLE, &[I32, I64, PTR]);
+    module.declare_function("js_process_stdout_write_callee", DOUBLE, &[]);
+    module.declare_function("js_process_stdout_write_unborn", DOUBLE, &[PTR, I64]);
+    module.declare_function(
+        "js_process_stdout_write_call",
+        DOUBLE,
+        &[DOUBLE, PTR, I64, PTR],
+    );
+    module.declare_function("js_process_stdout_on_discard", DOUBLE, &[I64, I64]);
     module.declare_function("js_global_unbuilt_get", DOUBLE, &[I32]);
     module.declare_function("perry_shape_dir_cell", PTR, &[]);
     // Object model step 5: the unknown-receiver probe (agent directory,
@@ -534,8 +548,7 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     module.declare_function("js_object_alloc_null_proto_ordinary", I64, &[I32]);
     // Next.js wall 54 (part 2): register a Deferred module's `__init` address by
     // path so a runtime `require(absolutePath)` can trigger its lazy init.
-    module.declare_function("js_register_path_init", VOID, &[PTR, I64, I64]);
-    module.declare_function("js_register_path_inits_lazily", VOID, &[PTR]);
+    module.declare_function("js_register_path_module_table", VOID, &[PTR, I64]);
     // Array alloc variant that pre-sets length to N (for exclude_keys array filling).
     module.declare_function("js_array_alloc_with_length", I64, &[I32]);
     // Unchecked array set (plain array, no buffer/Set/Map dispatch).

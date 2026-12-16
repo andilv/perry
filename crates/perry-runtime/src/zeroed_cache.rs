@@ -1,12 +1,12 @@
 //! Zero-allocated per-thread cache tables (#11507).
 //!
-//! The runtime's direct-mapped / open-addressed IC and plan caches used to be
-//! built with `vec![EMPTY; N].into_boxed_slice()`. For a struct element that
+//! The runtime's direct-mapped / open-addressed IC and plan caches are not built with
+//! `vec![EMPTY; N].into_boxed_slice()`. For a struct element that
 //! is an element-by-element fill: every page of every table is written at
 //! thread start, whether or not the program ever probes it (~1.9 MiB per
 //! thread, paid by hello-world and by every `perry/thread` worker).
 //!
-//! A zeroed allocation (the former `new_zeroed_cache`) skips the element-by-element fill,
+//! A zeroed allocation skips the element-by-element fill,
 //! but NOT the writes: mimalloc zero-fills a
 //! block it cannot prove fresh (a `memset` of the whole table at thread start,
 //! measured on Linux and macOS), so every page is still mapped and dirty.
@@ -132,7 +132,6 @@ pub(crate) unsafe fn unmap_zero_pages(at: *mut u8, bytes: usize) {
     std::alloc::dealloc(at, page_layout(bytes));
 }
 
-
 /// A hashed cache on [`ZeroPages`] whose slots are drawn from a live PREFIX of
 /// the table that doubles as the cache fills, up to the full `N` entries.
 ///
@@ -167,7 +166,11 @@ impl<T: ZeroEmpty, const N: usize> PrefixPages<T, N> {
     /// (a two-way bucket is a pair), at most the whole table.
     pub(crate) const START_BITS: u32 = {
         let per_two_pages = 8192 / std::mem::size_of::<T>();
-        let bits = if per_two_pages < 2 { 1 } else { per_two_pages.ilog2() };
+        let bits = if per_two_pages < 2 {
+            1
+        } else {
+            per_two_pages.ilog2()
+        };
         if bits < Self::MAX_BITS {
             bits
         } else {
@@ -297,7 +300,13 @@ mod prefix_pages_tests {
         assert!(t.mapped().is_none(), "nothing mapped before first use");
         let mut grew = 0;
         for key in 1..=2000u64 {
-            if file(&t, Entry { key, value: key * 3 }) {
+            if file(
+                &t,
+                Entry {
+                    key,
+                    value: key * 3,
+                },
+            ) {
                 grew += 1;
                 t.grow(|old| {
                     if old.key != 0 {
@@ -308,7 +317,11 @@ mod prefix_pages_tests {
             assert_nothing_above_width(&t);
         }
         assert!(grew > 0);
-        assert_eq!(t.bits(), Table::MAX_BITS, "2000 keys fill the 1024-slot table to full width");
+        assert_eq!(
+            t.bits(),
+            Table::MAX_BITS,
+            "2000 keys fill the 1024-slot table to full width"
+        );
         // Re-filed entries are found at their slot under the final width.
         let mut found = 0;
         for key in 1..=2000u64 {
@@ -322,7 +335,10 @@ mod prefix_pages_tests {
         t.clear();
         assert_nothing_above_width(&t);
         unsafe {
-            assert!((*t.get()).iter().all(|e| e.key == 0), "clear empties the live prefix");
+            assert!(
+                (*t.get()).iter().all(|e| e.key == 0),
+                "clear empties the live prefix"
+            );
         }
         // A full-width table does not grow further.
         assert!(!t.note_filled() || t.bits() < Table::MAX_BITS);

@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn js_node_http_server_birth() -> f64;
     fn js_node_http_is_server_instance(receiver: f64) -> f64;
     fn js_is_truthy(v: f64) -> i32;
+    fn js_server_install_async_dispose(proto: f64, http: bool);
     fn js_throw_type_error_immutable_write(kind: u32, key: *const u8, len: usize) -> !;
 
 }
@@ -193,14 +194,30 @@ unsafe extern "C" fn set_timeout(
 pub(in crate::server) unsafe fn install_prototype(proto: f64) {
     let scope = TransientRootScope::enter();
     let proto = scope.root_nanbox(proto);
-    macro_rules! method {
-        ($name:literal, $body:ident, $n:tt, $length:literal) => {
-            unsafe { payload::prototype_method(object_handle(proto.get()) as *mut _, $name,
-                perry_ffi::js_function_info!($body, $n; with_flags(perry_ffi::FN_BUILTIN)), $length) }
-        };
-    }
-    method!("close", close, 1, 0);
-    method!("closeAllConnections", close_all, 0, 0);
-    method!("closeIdleConnections", close_idle, 0, 0);
-    method!("setTimeout", set_timeout, 2, 2);
+    // Each member is declared on `node:http.Server.prototype`
+    // (prototype_objects.rs): an undeclared one reads absent to wpfacts.
+    let method = |name, info, length| unsafe {
+        payload::prototype_method(object_handle(proto.get()) as *mut _, name, info, length)
+    };
+    method(
+        "close",
+        perry_ffi::fn_info!(#[realm("node:http.Server.prototype.close")] reference export crate::server::server::object::close, 1; with_flags(perry_ffi::FN_BUILTIN)),
+        0,
+    );
+    method(
+        "closeAllConnections",
+        perry_ffi::fn_info!(#[realm("node:http.Server.prototype.closeAllConnections")] reference export crate::server::server::object::close_all, 0; with_flags(perry_ffi::FN_BUILTIN)),
+        0,
+    );
+    method(
+        "closeIdleConnections",
+        perry_ffi::fn_info!(#[realm("node:http.Server.prototype.closeIdleConnections")] reference export crate::server::server::object::close_idle, 0; with_flags(perry_ffi::FN_BUILTIN)),
+        0,
+    );
+    method(
+        "setTimeout",
+        perry_ffi::fn_info!(#[realm("node:http.Server.prototype.setTimeout")] reference export crate::server::server::object::set_timeout, 2; with_flags(perry_ffi::FN_BUILTIN)),
+        2,
+    );
+    unsafe { js_server_install_async_dispose(proto.get(), true) };
 }

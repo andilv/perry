@@ -3,13 +3,8 @@
 //!
 //! Extracted from `mod.rs` so the parent module stays under the file-size
 //! gate. Pure code movement — no logic changes.
-//!
-//! NOTE: this module keeps its own copies of `raw_ptr_from_value` /
-//! `gc_type_for_ptr` / `object_ptr_from_value`. The stream/consumers module
-//! has near-identical helpers with slightly different signatures (`*const`
-//! vs `*mut ObjectHeader`); they intentionally live in separate module scopes
-//! so the names don't collide at module root.
 
+use super::consumers::{gc_type_for_ptr, raw_ptr_from_value};
 use super::fs_promises::{promise_rejected, promise_undefined};
 use crate::closure::{
     js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader,
@@ -34,41 +29,8 @@ pub(crate) fn value_from_ptr(ptr: *const u8) -> f64 {
     f64::from_bits(JSValue::pointer(ptr).bits())
 }
 
-#[inline]
-fn raw_ptr_from_value(value: f64) -> usize {
-    let bits = value.to_bits();
-    let jsval = JSValue::from_bits(bits);
-    if jsval.is_pointer() || jsval.is_string() || jsval.is_bigint() {
-        return (bits & crate::value::POINTER_MASK) as usize;
-    }
-    0
-}
-
-#[inline]
-unsafe fn gc_type_for_ptr(raw: usize) -> Option<u8> {
-    if raw < crate::gc::GC_HEADER_SIZE + 0x1000 {
-        return None;
-    }
-    let header = (raw as *const u8).sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
-    let gc_type = (*header).obj_type;
-    if gc_type <= crate::gc::GC_TYPE_MAX {
-        Some(gc_type)
-    } else {
-        None
-    }
-}
-
 pub(crate) fn object_ptr_from_value(value: f64) -> Option<*mut ObjectHeader> {
-    let raw = raw_ptr_from_value(value);
-    if raw < 0x10000 || crate::buffer::is_registered_buffer(raw) {
-        return None;
-    }
-    unsafe {
-        if !matches!(gc_type_for_ptr(raw), Some(crate::gc_object_type_pat!())) {
-            return None;
-        }
-    }
-    Some(raw as *mut ObjectHeader)
+    unsafe { crate::object::native_call_method::object_ptr_from_value(value) }
 }
 
 fn array_ptr_from_value(value: f64) -> Option<*const crate::array::ArrayHeader> {
@@ -157,9 +119,9 @@ fn invalid_pipeline_body_error_value(body: f64) -> f64 {
 /// `AbortError` (`name: "AbortError"`, `message: "The operation was aborted"`,
 /// `code: "ABORT_ERR"`) and ignores `signal.reason` entirely — even a custom
 /// reason passed to `controller.abort(reason)` or the `TimeoutError` from
-/// `AbortSignal.timeout()`. Previously this returned `signal.reason` when set,
-/// which for a default `controller.abort()` is a DOMException whose `.code` is
-/// the numeric `20`, diverging from Node's string `"ABORT_ERR"`.
+/// `AbortSignal.timeout()`. Returning `signal.reason` would give, for a default
+/// `controller.abort()`, a DOMException whose `.code` is the numeric `20`, not Node's
+/// string `"ABORT_ERR"`.
 pub(crate) fn signal_reason(_signal: f64) -> f64 {
     abort_error_value()
 }

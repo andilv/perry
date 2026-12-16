@@ -32,6 +32,15 @@ pub(crate) fn temporal_locale_string(
     opts_arg: f64,
     ctx: TemporalLocaleCtx,
 ) -> f64 {
+    // An Instant has no zone of its own: its wall clock is in the `timeZone`
+    // option or the host zone, as a Date's is.
+    let epoch_ms = if matches!(ctx, TemporalLocaleCtx::Instant) {
+        let tz = crate::intl::resolved_date_time_zone(opts_arg);
+        let secs = (epoch_ms as i64).div_euclid(1000);
+        epoch_ms + crate::date::zone_offset_seconds(&tz, secs) as f64 * 1000.0
+    } else {
+        epoch_ms
+    };
     temporal_locale_string_at(epoch_ms, locale_arg, opts_arg, ctx, None)
 }
 
@@ -237,18 +246,13 @@ pub(crate) fn temporal_locale_string_at(
     let (year, month, day, hour, minute, second) = crate::date::timestamp_to_components(secs);
     let locale = crate::intl::locale_or_default(locale_arg, crate::intl::KIND_DATE_TIME);
 
-    // #9414: `dateStyle` / `timeStyle` used to be rendered here by the bespoke
-    // `format_date_style` / `format_time_style` pair, which hard-codes the
-    // en-US layout and the English month/weekday tables — so
-    // `d.toLocaleDateString("de-DE", { dateStyle: "long" })` printed
-    // "September 1, 2026". `Intl.DateTimeFormat.prototype.format`
-    // (`format_ms_with_dtf_obj`) had already been moved onto icu4x's CLDR
-    // patterns for exactly these options; this function is the OTHER spelling
-    // of the same operation and had been left behind, which is why the two
-    // disagreed on the same instant with the same options. Route the style
-    // arms through the same `icu_style` and keep the bespoke pair as the
-    // fallback for the combinations icu declines — notably a `long`/`full`
-    // timeStyle, which carries a localized time-zone name.
+    // #9414: the `dateStyle` / `timeStyle` arms go through the same `icu_style` as
+    // `Intl.DateTimeFormat.prototype.format` (`format_ms_with_dtf_obj`), so both spellings of
+    // the operation agree on the same instant with the same options (except `PlainTime`, which
+    // `Intl.DateTimeFormat` sends to its bespoke formatter). The bespoke
+    // `format_date_style` / `format_time_style` pair, which hard-codes the en-US layout and
+    // the English month/weekday tables, stays as the fallback for the combinations icu
+    // declines, notably a `long`/`full` timeStyle, which carries a localized time-zone name.
     //
     // The Temporal partials keep their own layout: `PlainYearMonth` /
     // `PlainMonthDay` have dedicated field-dropping formatters below the
@@ -277,8 +281,78 @@ pub(crate) fn temporal_locale_string_at(
         )
     };
 
-    #[cfg(not(feature = "intl-full-data"))]
+    #[cfg(not(feature = "intl-datetime"))]
     let _ = instant;
+    // A `Date`'s component fields take the locale's CLDR patterns, as in
+    // `Intl.DateTimeFormat`, whose ToDateTimeOptions defaults each field of
+    // the method's class to `numeric`. A `Temporal.Instant` asked only for an
+    // era takes the same defaults (date and time), so it formats as the Date
+    // of the same instant does (test262 intl402/Temporal/Instant/prototype/
+    // toLocaleString/era.js). This runs before the `intl-full-data` composer
+    // below, so both builds format these fields alike.
+    #[cfg(feature = "intl-datetime")]
+    let era_only_instant = matches!(ctx, TemporalLocaleCtx::Instant)
+        && era_opt.is_some()
+        && [
+            &year_opt,
+            &month_opt,
+            &day_opt,
+            &hour_opt,
+            &minute_opt,
+            &second_opt,
+        ]
+        .iter()
+        .all(|v| v.is_none());
+    #[cfg(feature = "intl-datetime")]
+    if (instant.is_some() || era_only_instant)
+        && !has_style
+        && weekday_opt.is_none()
+        && day_period_opt.is_none()
+        && tz_name_opt.is_none()
+        && fractional_digits.is_none()
+        && get_opt("calendar").is_none()
+        && get_opt("numberingSystem").is_none()
+        && crate::intl::icu_dtf::default_calendar(&locale) == Some("gregory")
+    {
+        let (want_date, want_time) = match ctx {
+            TemporalLocaleCtx::PlainDate => (true, false),
+            TemporalLocaleCtx::PlainTime => (false, true),
+            _ => (true, true),
+        };
+        let has_date_field = year_opt.is_some() || month_opt.is_some() || day_opt.is_some();
+        let has_time_field = hour_opt.is_some() || minute_opt.is_some() || second_opt.is_some();
+        let defaults = !(want_date && has_date_field) && !(want_time && has_time_field);
+        fn pick(given: &Option<String>, on: bool) -> Option<&str> {
+            given.as_deref().or(on.then_some("numeric"))
+        }
+        let hour_cycle_in = if hour12.is_some() {
+            None
+        } else {
+            hour_cycle
+                .clone()
+                .or_else(|| unicode_extension_keyword(&locale, "hc"))
+        };
+        if let Some(parts) = super::icu::numeric_time_parts_at(
+            &locale,
+            secs,
+            [
+                pick(&year_opt, defaults && want_date),
+                pick(&month_opt, defaults && want_date),
+                pick(&day_opt, defaults && want_date),
+            ],
+            era_opt.as_deref(),
+            [
+                pick(&hour_opt, defaults && want_time),
+                pick(&minute_opt, defaults && want_time),
+                pick(&second_opt, defaults && want_time),
+            ],
+            hour12,
+            hour_cycle_in.as_deref(),
+        ) {
+            return string_value(&parts.into_iter().map(|(_, v)| v).collect::<String>());
+        }
+    }
+
     #[cfg(feature = "intl-full-data")]
     if let Some((utc_ms, time_zone)) = instant {
         if use_icu && era_opt.is_none() && day_period_opt.is_none() && fractional_digits.is_none() {

@@ -94,7 +94,7 @@ fn is_registered_collection(addr: usize, obj_type: u8) -> bool {
     }
 }
 
-fn finite_nonnegative_i32_index(index: f64) -> Option<i32> {
+pub(crate) fn finite_nonnegative_i32_index(index: f64) -> Option<i32> {
     if index.is_finite() && index >= 0.0 && index.fract() == 0.0 && index <= i32::MAX as f64 {
         Some(index as i32)
     } else {
@@ -102,7 +102,7 @@ fn finite_nonnegative_i32_index(index: f64) -> Option<i32> {
     }
 }
 
-fn finite_nonnegative_u32_index(index: f64) -> Option<u32> {
+pub(crate) fn finite_nonnegative_u32_index(index: f64) -> Option<u32> {
     if index.is_finite() && index >= 0.0 && index.fract() == 0.0 && index < u32::MAX as f64 {
         Some(index as u32)
     } else {
@@ -211,7 +211,7 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
     // symbol side-table, never the integer-index / stringify paths below (which
     // would coerce the symbol's NaN-boxed bits to a garbage i32). The codegen
     // routes all non-string-literal, unknown-receiver reads here, so the runtime
-    // owns the symbol triage that the codegen-side fallback used to do inline.
+    // owns the symbol triage.
     if unsafe { crate::symbol::js_is_symbol(index) } != 0 {
         return unsafe { crate::symbol::js_object_get_symbol_property(value, index) };
     }
@@ -279,19 +279,14 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
         );
     }
     // A non-NaN-boxed f64 reaching here is a plain `number` (its `[idx]` is
-    // `undefined` per JS). The old code kept a "raw I64 pointer passed as
-    // DOUBLE" heuristic — `bits < 2^48 && (bits & 3) == 0 && bits >= 0x10000` —
-    // that treated such a number's bits as a heap pointer, a relic of the
-    // now-removed module-var raw-I64 representation (module vars are uniform
-    // NaN-boxed doubles today, so a real object always takes the `is_pointer()`
-    // branch above). The heuristic only ever MISfired on numbers whose f64 bits
-    // land in that band — e.g. a subnormal `~1.7e-314` (bits `0x8_0000_0000`).
-    // On the macOS host the resulting address was below the heap range so
-    // `is_valid_obj_ptr` rejected it and this returned `undefined`; on Linux
-    // (`HEAP_MIN = 0x1000`, needed for Android/Scudo low allocations) the same
-    // address is *in range*, so it was dereferenced as an `ObjectHeader` →
-    // garbage/crash. Drop the heuristic: a non-pointer receiver is a number and
-    // its indexed read is `undefined` on every platform (#63/#321 denormal-safe).
+    // `undefined` per JS). Its bits must not be treated as a heap pointer (the "raw I64
+    // pointer passed as DOUBLE" heuristic `bits < 2^48 && (bits & 3) == 0 && bits >= 0x10000`):
+    // it misfires on numbers whose f64 bits land in that band, e.g. a subnormal `~1.7e-314`
+    // (bits `0x8_0000_0000`). Module vars are uniform NaN-boxed doubles, so a real object
+    // always takes the `is_pointer()` branch above. On Linux (`HEAP_MIN = 0x1000`, needed for
+    // Android/Scudo low allocations) such an address is *in range*, so it would be
+    // dereferenced as an `ObjectHeader` → garbage/crash. A non-pointer receiver is a number
+    // and its indexed read is `undefined` on every platform (#63/#321 denormal-safe).
     // A native host answers Number/Boolean/BigInt primitive bases from the
     // current realm's prototype (`(0.5)["toString"]`).
     #[cfg(feature = "native-host-objects")]
@@ -386,11 +381,9 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
         }
         // A non-numeric (string) key: Node's Buffer is an ordinary Uint8Array
         // object, so `buf[k]` with a string-valued `k` reads an OWN property
-        // (else the shadowed prototype method) — NOT a byte. This arm used to
-        // return `undefined`, so `(buf as any)[k] = v; (buf as any)[k]` — with
-        // `k` statically `any` but a string at runtime — read back `undefined`
-        // even though the write stored the own prop via
-        // `js_object_set_index_polymorphic` → `buffer_set_own_prop` (#6412).
+        // (else the shadowed prototype method) — NOT a byte. `(buf as any)[k] = v;
+        // (buf as any)[k]`, with `k` statically `any` but a string at runtime, must read back what
+        // `js_object_set_index_polymorphic` → `buffer_set_own_prop` stored (#6412).
         // Route through the by-name getter, which resolves buffer own props +
         // bound method values (`buffer_own_prop_or_method`), matching the
         // dotted `buf.k` read and the static-string-key `buf["k"]` fold. A
@@ -404,8 +397,7 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
                 // integer-indexed elements (#8149): its `"0"` is an ordinary
                 // key like any other, so only a byte view reads the byte.
                 let indexed = !crate::buffer::is_non_indexed_buffer_view(raw_ptr);
-                if let Some(canon) =
-                    unsafe { canonical_buffer_index(key_ptr) }.filter(|_| indexed)
+                if let Some(canon) = unsafe { canonical_buffer_index(key_ptr) }.filter(|_| indexed)
                 {
                     let len = unsafe { crate::buffer::store::raw_length(buf as usize) };
                     if canon >= len {
@@ -962,9 +954,8 @@ pub extern "C" fn js_dyn_index_set_strict(obj: f64, index: f64, value: f64, stri
     // dropped the named property, so test262 propertyHelper's
     // `isWritable(args, name)` (`args[name] = v` with an untyped `name`
     // param) reported a writable property as non-writable.
-    // #5544 widened unknown-receiver string-key writes onto this helper,
-    // exposing the gap. `js_put_value_set` is the canonical `[[Set]]` the
-    // pre-#5544 path used: it invokes accessor setters with the correct
+    // `js_put_value_set` is the canonical `[[Set]]` (#5544 sends unknown-receiver string-key
+    // writes here): it invokes accessor setters with the correct
     // receiver and honours data-property writability across arrays / arguments
     // objects / plain objects / typed arrays, mirroring the IndexGet
     // string-index arm above (`js_object_get_field_by_name_f64`). Numeric
@@ -1039,9 +1030,8 @@ pub extern "C" fn js_is_undefined_or_bare_nan(value: f64) -> i32 {
 // emits the calls in `perry-codegen/src/expr/index_get.rs` and
 // `expr/instance_misc1.rs`). The default `.a` staticlib keeps them via
 // staticlib-export semantics, but any build mode that round-trips the
-// runtime through whole-program LLVM bitcode — the `PERRY_LLVM_BITCODE_LINK`
-// path in `optimized_libs.rs`, cross-compile `-Zbuild-std` builds, or a
-// future switch to fat LTO — is free to *internalize* an unreferenced
+// runtime through whole-program LLVM bitcode — cross-compile `-Zbuild-std`
+// builds, or a future switch to fat LTO — is free to *internalize* an unreferenced
 // `#[unsafe(no_mangle)]` symbol and dead-strip it, leaving the codegen-emitted call
 // dangling: `Undefined symbols: _js_dyn_index_get` at final link.
 //

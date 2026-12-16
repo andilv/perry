@@ -298,9 +298,8 @@ impl PerryLayoutImageV1 {
     }
 }
 
-/// One static literal seed of the program (WRT step 2): the facts
-/// `js_layout_seed_plain` used to take, plus the seed's canonical key list
-/// as image data. When every key is an image atom, `keys` names the atoms
+/// One static literal seed of the program (WRT step 2): the seed's facts plus
+/// its canonical key list as image data. When every key is an image atom, `keys` names the atoms
 /// (`PerryLayoutKey` records of the runtime, `key_count` of them) and `list`
 /// is the user address of a canonical key list cell in `perry_realm` holding
 /// their strings; the runtime links that cell into the agent's key-list trie
@@ -326,7 +325,7 @@ const _: () = assert!(core::mem::size_of::<PerryStaticSeedV1>() == 64);
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::size_of::<PerryStaticSeedV1>() == 48);
 
-/// The exported name of the program's [`PerryAtomImageV2`]: the runtime
+/// The exported name of the program's [`PerryAtomImageV5`]: the runtime
 /// defines an empty one weakly, the driver's seed unit the program's.
 pub const PROGRAM_ATOM_IMAGE_SYMBOL: &str = "perry_program_atom_image";
 
@@ -341,10 +340,10 @@ pub const PROGRAM_ATOM_IMAGE_SYMBOL: &str = "perry_program_atom_image";
 /// compile time) makes birth also compute the table from the sections and
 /// compare.
 ///
-/// SEEDLINK S1 (V2): `slots` is the first agent's atom slot array
-/// (`perry_atom_slots`): `slot_count` (a power of two, 0 = none)
-/// [`PerryAtomSlotV2`] rows, zero-initialised storage (`.bss`: no file bytes),
-/// and `slot_of` the slot of each row birth puts there, as
+/// SEEDLINK S1: `slots` is the first agent's atom slot array
+/// (`perry_atom_slots`): `slot_count` (a power of two, 0 = none) rows of the
+/// linked runtime's atom table entry, zero-initialised storage (`.bss`: no
+/// file bytes), and `slot_of` the slot of each row birth puts there, as
 /// [`atom_slot_indices`] places them: the 128 one-character strings (byte
 /// order), then the entries (entry order). The first agent claims the array,
 /// writes each row at its slot (no hash, no probe) and keeps it as its
@@ -354,32 +353,115 @@ pub const PROGRAM_ATOM_IMAGE_SYMBOL: &str = "perry_program_atom_image";
 /// link's objects and runtime archive define): a derived count, not a tuning
 /// constant. A table that outgrows it moves to the Rust heap like any table
 /// that grows.
+///
+/// SEEDEXT1 (V3): the driver never writes a row, so the rows' layout is the
+/// runtime's alone: the runtime archive exports it
+/// ([`ATOM_ENTRY_LAYOUT_SYMBOL`]), the driver sizes the array by it and
+/// records it here (`slot_bytes`, `slot_align`), and birth claims the array
+/// only when that is its own entry's layout.
+///
+/// R-ATOM-PLACED (V4): the driver also places the runtime's own atoms, the
+/// atom spellings the `perry_atoms` records of the link's objects and runtime
+/// archives define beyond the one-character strings and the entries. Each is
+/// a row of `runtime_atoms`: the address of its record (`perry_atom_<hex of
+/// the spelling>`, the definition the linker keeps for that name), whose hash
+/// and image string birth tables; its slot follows the entries' in `slot_of`.
+/// `runtime_complete` says those rows are every string atom record of the
+/// link (the driver saw the whole link and named every record), so birth
+/// walks no atoms section; otherwise birth seeds the section's records after
+/// the rows as before.
+///
+/// R-COLOUR-CONST (V5): `colours`, when non-null, is the agent's colouring of
+/// the program's coloured keys as the driver decided it
+/// ([`PerryColourImageV1`]): every agent takes it as its own at seed instead
+/// of computing it from the atoms section. Null: the agent computes it.
 #[repr(C)]
-pub struct PerryAtomImageV2 {
+pub struct PerryAtomImageV5 {
     pub count: u32,
     pub key_records: u32,
     pub verify: u32,
     pub slot_count: u32,
-    pub slots: *mut PerryAtomSlotV2,
-    /// `128 + count` slot indices when `slots` is non-null.
+    /// The size and alignment of one row of `slots` (0 when `slots` is null).
+    pub slot_bytes: u32,
+    pub slot_align: u32,
+    /// Rows of `runtime_atoms`.
+    pub runtime_count: u32,
+    /// 1 when `runtime_atoms` covers every string atom record the link holds.
+    pub runtime_complete: u32,
+    pub slots: *mut u8,
+    /// `128 + count + runtime_count` slot indices when `slots` is non-null.
     pub slot_of: *const u32,
+    /// `runtime_count` addresses of atom records (the runtime's `StaticAtom`).
+    pub runtime_atoms: *const *const u8,
+    /// The driver's colouring, or null.
+    pub colours: *const PerryColourImageV1,
     pub entries: [PerryAtomImageEntryV1; 0],
 }
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PerryAtomImageV5>() == 64);
+
+/// R-COLOUR-CONST: the colouring every agent of a program holds once seeded
+/// (perry-runtime `object/layout_probe.rs`), by colour mask bit:
+/// - `atoms[bit]`: the user address of the bit's agent atom, the image string
+///   of the key's spelling (the string the atom image places for it), or null
+///   for a bit no key holds here;
+/// - `slots[bit]`: the colour slot plus one when that image string may not
+///   carry the colour in its flags (a definition of its symbol without the
+///   program's colour can win the link), 0 otherwise;
+/// - `by_hash`: those flagless bits (plus one, 0 empty) indexed by the key
+///   hash, as [`colour_index`] places them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PerryColourImageV1 {
+    pub atoms: [*const u8; crate::facts::COLOUR_BITS as usize],
+    pub slots: [u32; crate::facts::COLOUR_BITS as usize],
+    pub by_hash: [u8; COLOUR_INDEX_SLOTS],
+}
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PerryColourImageV1>() == 1784);
+// Immutable program data every agent reads.
+unsafe impl Send for PerryColourImageV1 {}
+unsafe impl Sync for PerryColourImageV1 {}
+
+/// The slots of [`PerryColourImageV1::by_hash`].
+pub const COLOUR_INDEX_SLOTS: usize = 256;
+
+/// Place the flagless colour bits `rows` (`(key hash, bit)`, in the order the
+/// seed inserts them) into a [`PerryColourImageV1::by_hash`] index: each at
+/// `hash & 255` or the first empty slot after it, holding `bit + 1`. The
+/// runtime's seed inserts by this rule; a full index takes no more.
+pub fn colour_index(rows: impl IntoIterator<Item = (u64, u32)>) -> [u8; COLOUR_INDEX_SLOTS] {
+    let mut index = [0u8; COLOUR_INDEX_SLOTS];
+    for (hash, bit) in rows {
+        let mut at = (hash as usize) & (COLOUR_INDEX_SLOTS - 1);
+        for _ in 0..COLOUR_INDEX_SLOTS {
+            if index[at] == 0 {
+                index[at] = bit as u8 + 1;
+                break;
+            }
+            at = (at + 1) & (COLOUR_INDEX_SLOTS - 1);
+        }
+    }
+    index
+}
+
+/// The null words of a `perry_keys` section beside its key records: the
+/// runtime's one sentinel record (it keeps the section in every link). A
+/// section of `key_records + KEY_SECTION_NULL_WORDS` words holds exactly the
+/// records the driver counted: every one it saw is kept (`used`), and the
+/// sentinel is always there.
+pub const KEY_SECTION_NULL_WORDS: usize = 1;
 
 /// The bytes of one `perry_atoms` record (the runtime's `StaticAtom`, codegen's
 /// `ATOM_TY`) on a 64-bit target: a `perry_atoms` section of a link input
 /// holds its size over this many records.
 pub const STATIC_ATOM_RECORD_BYTES: u64 = 24;
 
-/// One row of [`PerryAtomImageV2::slots`]: the runtime's atom table entry
-/// (`string/atom_entry.rs` `AtomEntry`, asserted equal in size and
-/// alignment). `string` null is an empty slot.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct PerryAtomSlotV2 {
-    pub hash: u64,
-    pub string: *const u8,
-}
+/// The exported name of the runtime's atom table entry layout: two `u32`,
+/// the entry's size and alignment (perry-runtime `string/atom_entry.rs`). The
+/// driver reads it from the runtime archive the program links and lays
+/// [`PerryAtomImageV5::slots`] out in it.
+pub const ATOM_ENTRY_LAYOUT_SYMBOL: &str = "perry_atom_entry_layout";
 
 /// The atom table's first slot for `hash` under `mask` (capacity - 1).
 /// FNV-1a ends in a multiply, so its low bits depend only on the low bits of
@@ -430,17 +512,23 @@ pub struct PerryAtomImageEntryV1 {
 }
 
 // Immutable program data every agent reads.
-unsafe impl Send for PerryAtomImageV2 {}
-unsafe impl Sync for PerryAtomImageV2 {}
-impl PerryAtomImageV2 {
+unsafe impl Send for PerryAtomImageV5 {}
+unsafe impl Sync for PerryAtomImageV5 {}
+impl PerryAtomImageV5 {
     /// The image of a program without one: no entries, nothing covered.
     pub const EMPTY: Self = Self {
         count: 0,
         key_records: 0,
         verify: 0,
         slot_count: 0,
+        slot_bytes: 0,
+        slot_align: 0,
+        runtime_count: 0,
+        runtime_complete: 0,
         slots: core::ptr::null_mut(),
         slot_of: core::ptr::null(),
+        runtime_atoms: core::ptr::null(),
+        colours: core::ptr::null(),
         entries: [],
     };
 
@@ -448,6 +536,15 @@ impl PerryAtomImageV2 {
     /// `self` is an atom image: `count` entries follow the header.
     pub unsafe fn entries(&self) -> &[PerryAtomImageEntryV1] {
         unsafe { core::slice::from_raw_parts(self.entries.as_ptr(), self.count as usize) }
+    }
+
+    /// # Safety
+    /// `self` is an atom image: `runtime_atoms` holds `runtime_count` rows.
+    pub unsafe fn runtime_atoms(&self) -> &[*const u8] {
+        if self.runtime_atoms.is_null() {
+            return &[];
+        }
+        unsafe { core::slice::from_raw_parts(self.runtime_atoms, self.runtime_count as usize) }
     }
 }
 
@@ -467,9 +564,51 @@ pub const SEED_KEYS_PLAIN: u32 = 1;
 
 /// [`PerrySeedImageEntryV2::flags`] (SEEDLINK S3): the seed's record is born
 /// from the row (its facts key and colour masks), not interned at birth. Set
-/// only with [`SEED_KEYS_PLAIN`], for a plain literal seed: default
-/// prototype, no ConstFn body, no private key, brand or attribute.
+/// for a plain literal seed (default prototype, no ConstFn body, no private
+/// key, brand or attribute) with [`SEED_KEYS_PLAIN`], or with
+/// [`SEED_RECORD_INDEX_KEYS`].
 pub const SEED_RECORD_IMAGED: u32 = 2;
+
+/// [`PerrySeedImageEntryV2::flags`] (R-STATIC-BAND S4.4, R-RECORD-IMAGE): with
+/// [`SEED_RECORD_IMAGED`], the band holds no exact-facts bucket or family
+/// word of the record (a row past a node's or a bucket's band capacity, or a
+/// [`SEED_RECORD_INDEX_KEYS`] row): birth indexes it itself, in seed order
+/// among the seeds that are not born from the band.
+pub const SEED_RECORD_UNBANDED: u32 = 4;
+
+/// [`PerrySeedImageEntryV2::flags`] (R-STATIC-BAND S4.4): with
+/// [`SEED_RECORD_IMAGED`] and [`SEED_RECORD_UNBANDED`], the list is not plain
+/// only because some keys are canonical array indices
+/// ([`canonical_array_index_bytes`]); every other key is plain. Its key-list
+/// facts are the plain ones with the index-key enumeration bit.
+pub const SEED_RECORD_INDEX_KEYS: u32 = 8;
+
+/// The canonical array index a key spelling names (the decimal form of an
+/// integer in `0..=2^32-2`, no leading zero, no sign), else `None`: the keys
+/// `OrdinaryOwnPropertyKeys` enumerates first. One rule for the runtime's
+/// enumeration and the driver's seed rows.
+pub const fn canonical_array_index_bytes(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 10 || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    let mut index = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let digit = bytes[i].wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        index = match index.checked_mul(10) {
+            Some(v) => match v.checked_add(digit as u32) {
+                Some(v) => v,
+                None => return None,
+            },
+            None => return None,
+        };
+        i += 1;
+    }
+    if index == u32::MAX { None } else { Some(index) }
+}
 
 /// Does key enumeration decode a name that starts with `first` (an index or
 /// an internal name can only start with a digit, `_` or `#`)? The runtime's
@@ -512,7 +651,26 @@ pub struct PerrySeedImageV1 {
     pub _pad: u32,
     pub seeds: *const PerrySeedImageEntryV2,
     pub nodes: *const PerryTrieNodeImageV2,
+    /// R-CLASS-KEY-CELL B1: the user address of the seed unit's empty key
+    /// list cell (an immutable image list of no keys), or null. The trie
+    /// root publishes it in every agent, so a keys global of no keys holds
+    /// it from the link on.
+    pub empty_list: *const u8,
+    /// R-STATIC-BAND S3 (R-FAMILY-CELLS): the user addresses of the function
+    /// family records' two info key lists as immutable attributed image
+    /// cells, [`FUNCTION_FAMILY_KEYS`] without and with `prototype`, or null.
+    /// Every agent links them into its trie instead of building them.
+    pub family_lists: [*const u8; 2],
 }
+
+/// R-STATIC-BAND S3: the function family records' info keys in list order,
+/// with their attribute entries: `length` and `name` non-writable and
+/// non-enumerable, a constructing family's `prototype` non-enumerable and
+/// non-configurable. A family list is the first two keys, a constructing
+/// family's all three. The runtime's family keys and the driver's family
+/// cells both read this one table.
+pub const FUNCTION_FAMILY_KEYS: [(&str, u8); 3] =
+    [("length", 0x03), ("name", 0x03), ("prototype", 0x06)];
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -564,6 +722,8 @@ impl PerrySeedImageV1 {
         _pad: 0,
         seeds: core::ptr::null(),
         nodes: core::ptr::null(),
+        empty_list: core::ptr::null(),
+        family_lists: [core::ptr::null(); 2],
     };
 
     /// # Safety
@@ -584,6 +744,356 @@ impl PerrySeedImageV1 {
         unsafe { core::slice::from_raw_parts(self.nodes, self.node_count as usize) }
     }
 }
+
+/// R-STATIC-BAND: the program's static band symbol (writable data).
+pub const PROGRAM_STATIC_BAND_SYMBOL: &str = "perry_program_static_band";
+
+/// R-STATIC-BAND: band ABI version, folded into [`static_band_fingerprint`].
+pub const STATIC_BAND_ABI: u64 = 5;
+
+/// R-STATIC-BAND: the fingerprint of the band's row layouts ([size, align]
+/// of the node and edge rows and the band ABI version). The driver writes
+/// it into the header; the runtime adopts the band only when it equals its
+/// own (the runtime asserts its storage types against these rows).
+pub const fn static_band_fingerprint() -> u64 {
+    let node = core::mem::size_of::<PerryBandNodeV1>() as u64
+        | (core::mem::align_of::<PerryBandNodeV1>() as u64) << 8;
+    let edge = core::mem::size_of::<PerryBandEdgeV1>() as u64
+        | (core::mem::align_of::<PerryBandEdgeV1>() as u64) << 8;
+    let facts = core::mem::size_of::<PerryBandFactsV1>() as u64
+        | (core::mem::align_of::<PerryBandFactsV1>() as u64) << 8;
+    let shapes = core::mem::size_of::<PerryBandNodeShapesV1>() as u64
+        | (core::mem::align_of::<PerryBandNodeShapesV1>() as u64) << 8;
+    // Two row sizes per 16-bit lane; the lanes never collide for rows
+    // below 256 bytes.
+    0x5342_0000_0000_0000
+        ^ STATIC_BAND_ABI << 56
+        ^ (node << 16 | edge)
+        ^ (facts << 16 | shapes) << 32
+}
+
+/// R-STATIC-BAND: the open-addressed band tables (edge index, exact-facts
+/// index) hold at most `cap * BAND_LOAD_NUM / BAND_LOAD_DEN` entries; the
+/// driver sizes a table to the smallest power of two that holds its
+/// entries at that load, the runtime grows a table past it.
+pub const BAND_LOAD_NUM: usize = 1;
+pub const BAND_LOAD_DEN: usize = 2;
+
+/// The smallest power-of-two capacity (at least 16) holding `len` entries
+/// at the band load.
+pub const fn band_table_cap(len: usize) -> usize {
+    let mut cap = 16;
+    while len * BAND_LOAD_DEN > cap * BAND_LOAD_NUM {
+        cap *= 2;
+    }
+    cap
+}
+
+/// R-STATIC-BAND S1: the program's static band, laid out by the driver in
+/// the runtime's own storage types in WRITABLE data. The primary agent
+/// adopts the arrays in place as its trie's node column and edge index
+/// (image storage until a table outgrows its capacity, then the table moves
+/// to the heap and the array is abandoned). Every other agent births its
+/// trie from the read-only [`PerrySeedImageV1`] rows. Node row `0` is the
+/// trie root; row `i + 1` is seed image node ordinal `i`.
+#[repr(C)]
+pub struct PerryStaticBandV1 {
+    /// [`static_band_fingerprint`] of the driver's rows.
+    pub fingerprint: u64,
+    /// Node rows at `nodes`, the root included (image `node_count + 1`).
+    pub node_count: u32,
+    /// Edge slots at `edges` (a power of two, at least twice `edge_len`).
+    pub edge_cap: u32,
+    /// Occupied edge slots.
+    pub edge_len: u32,
+    /// Published nodes.
+    pub published: u32,
+    /// Keys of the published nodes (sum of their lengths).
+    pub published_words: u64,
+    pub nodes: *mut PerryBandNodeV1,
+    pub edges: *mut PerryBandEdgeV1,
+    /// The node-shape column: `node_count` rows beside `nodes`, same ids.
+    pub node_shapes: *mut PerryBandNodeShapesV1,
+    /// Exact-facts slots at `facts` (a power of two, [`band_table_cap`] of
+    /// `facts_len`).
+    pub facts_cap: u32,
+    /// Occupied exact-facts slots (one bucket per distinct key).
+    pub facts_len: u32,
+    pub facts: *mut PerryBandFactsV1,
+    /// R-STATIC-BAND S3 (R-DESC-ROW): node rows past the seed image's, at
+    /// the end of `nodes` (`node_count` = image nodes + 1 + `desc_nodes`):
+    /// the key lists of the startup descriptors that are band rows. Their
+    /// `addr` is 0 in the data; adoption fills it from the rows' descriptors
+    /// (each node with the image list of the first row through it).
+    pub desc_nodes: u32,
+    /// Descriptor rows at `desc_rows`.
+    pub desc_row_count: u32,
+    pub desc_rows: *const PerryBandDescRowV1,
+    /// R-STATIC-BAND S4.1 (R-BAND-COMPLETE): nonzero when every descriptor
+    /// the startup walk acts on is a descriptor row: each other descriptor
+    /// of the walked section is one the walk leaves unchanged (an uncarried
+    /// word, a module namespace, a runtime layout, a static identity its seed
+    /// publishes). The primary agent that installed every row then skips the
+    /// walk as a whole.
+    pub complete: u32,
+    /// R-STATIC-BAND S4.6: [`crate::builtin_records::BUILTIN_RECORD_COUNT`]
+    /// when the driver wrote the built-in records' exact-facts buckets into
+    /// `facts` (behind the seeds' words, as the runtime would re-enter them);
+    /// 0 when it left them to the runtime.
+    pub builtins: u32,
+}
+
+/// R-STATIC-BAND S3 (R-DESC-ROW): one startup descriptor whose every input
+/// is compile-time known: its key list is the band node `node`, and the
+/// band nodes `first_new..end_new` are the ones its list added past the
+/// nodes before it (their `addr` is the descriptor's image list). The
+/// descriptor's identity is its section position (run time: one subtract).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PerryBandDescRowV1 {
+    /// The descriptor (`PerryLayoutDesc`); null when its object is not linked
+    /// (an `extern_weak` reference): the band is then refused.
+    pub desc: *const u8,
+    pub node: u32,
+    pub first_new: u32,
+    pub end_new: u32,
+    /// R-STATIC-BAND S4.4 (R-RECORD-IMAGE): [`DESC_ROW_RECORD`] with the
+    /// record's attribute summary and list facts (`DESC_ROW_*`).
+    pub flags: u32,
+    /// [`DESC_ROW_RECORD`]: the list's enumeration bits (the runtime's
+    /// `key_attrs::key_enum_bits` over its keys).
+    pub enum_bits: u32,
+    pub _pad: u32,
+    /// [`DESC_ROW_RECORD`]: the record's exact-facts key ([`crate::facts`]:
+    /// list = band node `node`, generation 0, no hole, `Ordinary`, the
+    /// section-position prototype, the summary, the descriptor's rep, no
+    /// integrity).
+    pub facts: u64,
+    /// [`DESC_ROW_RECORD`]: the record's colour masks for the driver's key
+    /// colouring ([`crate::facts::colour_position`] at each key's storage
+    /// slot); birth keeps the bits whose key is the agent's coloured atom.
+    pub colour_mask: [u64; 2],
+    pub colour_store_mask: [u64; 2],
+    /// [`DESC_ROW_CLASS_PROTO`] (R-PROTO-STATIC): the class prototype's
+    /// identity word, a link-time address in the program's static proto
+    /// pages ([`PerryProtoPagesV1`]); null for the default prototype.
+    pub proto_cell: *mut u64,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PerryBandDescRowV1>() == 80);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<PerryBandDescRowV1>() == 80);
+
+/// [`PerryBandDescRowV1::flags`]: the record's attribute summary byte.
+pub const DESC_ROW_SUMMARY_MASK: u32 = 0xff;
+/// The row carries its finished record facts (R-RECORD-IMAGE); without it the
+/// runtime computes the record from the list, as before.
+pub const DESC_ROW_RECORD: u32 = 1 << 8;
+/// No string key is a [`FUNCTION_METHOD_KEYS`] name.
+pub const DESC_ROW_NO_FUNCTION_METHOD: u32 = 1 << 9;
+/// An attributed key is `length` or an array index.
+pub const DESC_ROW_ELEMENT_DESCRIPTORS: u32 = 1 << 10;
+/// The prototype is the descriptor's class prototype
+/// (`facts::PROTO_ID_CLASS | class_id`), its identity word at `proto_cell`;
+/// else the default prototype.
+pub const DESC_ROW_CLASS_PROTO: u32 = 1 << 11;
+
+/// R-PROTO-STATIC: the program's static proto pages symbol.
+pub const PROGRAM_PROTO_PAGES_SYMBOL: &str = "perry_program_proto_pages";
+
+/// R-PROTO-STATIC: identity words per proto page.
+pub const PROTO_WORD_PAGE_LEN: usize = 1024;
+
+/// R-PROTO-STATIC: one page of prototype identity words as the runtime stores
+/// it (`shapes_prototype`): the words, then each word's last full-trace
+/// epoch.
+#[repr(C)]
+pub struct PerryProtoWordPageV1 {
+    pub words: [u64; PROTO_WORD_PAGE_LEN],
+    pub emitted: [u32; PROTO_WORD_PAGE_LEN],
+}
+
+const _: () = assert!(core::mem::size_of::<PerryProtoWordPageV1>() == 12288);
+
+/// R-PROTO-STATIC: the program's static (zero-filled, writable) proto pages
+/// for compiled class ids: page `p` holds the identity words of class ids
+/// `p * PROTO_WORD_PAGE_LEN ..`. The primary agent that claimed the band
+/// keeps those identity words there; every other agent allocates its own.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PerryProtoPagesV1 {
+    pub page_count: u32,
+    pub _pad: u32,
+    pub pages: *mut PerryProtoWordPageV1,
+}
+
+// Claimed by one agent, once (with the band); every other agent never reads it.
+unsafe impl Send for PerryProtoPagesV1 {}
+unsafe impl Sync for PerryProtoPagesV1 {}
+
+impl PerryProtoPagesV1 {
+    /// A program without static proto pages.
+    pub const EMPTY: Self = Self {
+        page_count: 0,
+        _pad: 0,
+        pages: core::ptr::null_mut(),
+    };
+}
+
+/// R-STATIC-BAND S3 (R-DESC-ROW): the prototype a startup descriptor whose
+/// identity is its section position links to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionProtoLink {
+    /// `%Object.prototype%`.
+    Default,
+    /// Its class family's class prototype.
+    Class,
+}
+
+/// R-STATIC-BAND S3 (R-DESC-ROW): the one rule for which startup descriptor
+/// installs at its section-position identity, read from its
+/// `PerryLayoutDesc.proto` tag (3 or 0: `%Object.prototype%`, 1: null,
+/// otherwise a prototype family) and whether it is a class family. `None`:
+/// a null link or a prototype family (those draw or allocate their id).
+/// The runtime's walk and band rows install by it; the driver emits a band
+/// row only for a descriptor it accepts.
+pub const fn section_proto_link(tag: usize, class_family: bool) -> Option<SectionProtoLink> {
+    match tag {
+        3 => Some(SectionProtoLink::Default),
+        1 => None,
+        _ if class_family => Some(SectionProtoLink::Class),
+        0 => Some(SectionProtoLink::Default),
+        _ => None,
+    }
+}
+
+// The band is claimed by one agent, once (an atomic swap); every other agent
+// never reads it.
+unsafe impl Send for PerryStaticBandV1 {}
+unsafe impl Sync for PerryStaticBandV1 {}
+
+impl PerryStaticBandV1 {
+    /// A program without a band.
+    pub const EMPTY: Self = Self {
+        fingerprint: 0,
+        node_count: 0,
+        edge_cap: 0,
+        edge_len: 0,
+        published: 0,
+        published_words: 0,
+        nodes: core::ptr::null_mut(),
+        edges: core::ptr::null_mut(),
+        node_shapes: core::ptr::null_mut(),
+        facts_cap: 0,
+        facts_len: 0,
+        facts: core::ptr::null_mut(),
+        desc_nodes: 0,
+        desc_row_count: 0,
+        desc_rows: core::ptr::null(),
+        complete: 0,
+        builtins: 0,
+    };
+
+    /// # Safety
+    /// `self` is a static band: `desc_row_count` rows at `desc_rows`.
+    pub unsafe fn desc_rows(&self) -> &[PerryBandDescRowV1] {
+        if self.desc_rows.is_null() {
+            return &[];
+        }
+        unsafe { core::slice::from_raw_parts(self.desc_rows, self.desc_row_count as usize) }
+    }
+}
+
+/// R-STATIC-BAND S1: one canonical trie node row, as the runtime stores it
+/// (`canonical_keys::Node`, asserted field for field).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerryBandNodeV1 {
+    /// The list cell (user address) the node publishes or witnesses; 0 for
+    /// the root.
+    pub addr: *const u8,
+    pub edge_hash: u64,
+    /// Parent node id, [`crate::facts::NO_NODE`] for the root.
+    pub parent: u32,
+    /// Next node id in the `(parent, edge_hash)` bucket.
+    pub next: u32,
+    pub len: u32,
+    pub backing_slots: u32,
+    pub run: u32,
+    pub published: u8,
+    pub all_ptr: u8,
+    pub image_plain: u8,
+    pub _pad: u8,
+}
+
+/// R-STATIC-BAND S1: one slot of the trie's open-addressed edge index:
+/// `(parent, edge_hash)` -> the bucket's first node, `head`
+/// [`crate::facts::NO_NODE`] for an empty slot. Home slot
+/// [`crate::facts::edge_slot_hash`] masked by the capacity, linear probe.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerryBandEdgeV1 {
+    pub edge_hash: u64,
+    pub parent: u32,
+    pub head: u32,
+}
+
+impl PerryBandEdgeV1 {
+    pub const EMPTY: Self = Self {
+        edge_hash: 0,
+        parent: 0,
+        head: crate::facts::NO_NODE,
+    };
+}
+
+const _: () = assert!(core::mem::size_of::<PerryBandEdgeV1>() == 16);
+
+/// R-STATIC-BAND S1: a list of layout words as the runtime stores it inline
+/// (`shapes_store::IdList`, asserted): `len` words in `ids`. A band list is
+/// always inline (`len <= 3`); `len == u32::MAX` is the runtime's spilled
+/// form, never written by the driver.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerryBandIdListV1 {
+    pub len: u32,
+    pub ids: [u32; 3],
+}
+
+impl PerryBandIdListV1 {
+    pub const EMPTY: Self = Self {
+        len: 0,
+        ids: [0; 3],
+    };
+}
+
+/// R-STATIC-BAND S1: one slot of the open-addressed exact-facts index: the
+/// facts key -> the layout words indexed under it, first-wins order. Home
+/// slot `key & (cap - 1)` (the key is a finished hash), linear probe; an
+/// empty list is an empty slot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerryBandFactsV1 {
+    pub key: u64,
+    pub ids: PerryBandIdListV1,
+}
+
+/// R-STATIC-BAND S1: one row of the trie's node-shape column
+/// (`canonical_keys::NodeShapes`, asserted): the node's backing owner and
+/// its list's family of layout words; `index` (the runtime's boxed slot
+/// index) is always null in the band.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerryBandNodeShapesV1 {
+    pub backing_owner: u32,
+    pub _pad: u32,
+    pub family: PerryBandIdListV1,
+    pub index: *const u8,
+}
+
+const _: () = assert!(core::mem::size_of::<PerryBandIdListV1>() == 16);
+const _: () = assert!(core::mem::size_of::<PerryBandFactsV1>() == 24);
+const _: () = assert!(core::mem::size_of::<PerryBandNodeShapesV1>() == 32);
 
 /// The program's table, named by [`PerryLayoutImageV1::program`]: `count`
 /// static seeds follow the header. The header also names the program's lazy
@@ -701,6 +1211,7 @@ pub mod ffi {
             class_id: u32,
             request: *mut PerryStaticLayoutRequestV1,
             rep: u64,
+            node: u32,
         ) -> u32;
         pub fn js_object_final_layout_for_class_keys_static_private(
             keys: u64,
@@ -913,6 +1424,8 @@ pub const NATIVE_LAYOUT_DESCRIPTORS: &[&str] = &[
     "ARGUMENTS_STRICT",
     "ARRAY_NAMED",
     "ARRAY_PROTOTYPE_NAMED",
+    "BIGINT64_ARRAY_PROTOTYPE",
+    "BIGUINT64_ARRAY_PROTOTYPE",
     // Reserved: no runtime birth and no declaration (DESIGN §3.2 item 3).
     // The row stays so that no other runtime word moves.
     "CJS_MODULE_RECORD",
@@ -924,12 +1437,18 @@ pub const NATIVE_LAYOUT_DESCRIPTORS: &[&str] = &[
     "EVENT_EMITTER",
     "EVENT_EMITTER_PROTOTYPE",
     "EVENT_TARGET_PROTOTYPE",
+    "FLOAT16_ARRAY_PROTOTYPE",
+    "FLOAT32_ARRAY_PROTOTYPE",
+    "FLOAT64_ARRAY_PROTOTYPE",
     "FUNCTION_PROTOTYPE",
     "GLOBAL_OBJECT",
     "HTTP_SERVER",
     "IMMEDIATE",
     "INCOMING_MESSAGE",
     "INCOMING_MESSAGE_PROTOTYPE",
+    "INT16_ARRAY_PROTOTYPE",
+    "INT32_ARRAY_PROTOTYPE",
+    "INT8_ARRAY_PROTOTYPE",
     "ITERATOR_RESULT",
     "ITERATOR_RESULT_DONE_FIRST",
     "LEGACY_STREAM",
@@ -1035,6 +1554,11 @@ pub const NATIVE_LAYOUT_DESCRIPTORS: &[&str] = &[
     "TIMEOUT",
     "TRANSFORM",
     "TRANSFORM_PROTOTYPE",
+    "TYPED_ARRAY_PROTOTYPE",
+    "UINT16_ARRAY_PROTOTYPE",
+    "UINT32_ARRAY_PROTOTYPE",
+    "UINT8_ARRAY_PROTOTYPE",
+    "UINT8_CLAMPED_ARRAY_PROTOTYPE",
     "URL_COMPONENTS",
     "URL_SEARCH_PARAMS",
     "WRITABLE",
@@ -1206,7 +1730,7 @@ mod tests {
     #[test]
     fn catalog_is_sorted_and_image_is_bounded() {
         assert!(NATIVE_LAYOUT_DESCRIPTORS.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(NATIVE_LAYOUT_ROWS, 137);
+        assert_eq!(NATIVE_LAYOUT_ROWS, 156);
         assert!(unsafe { PerryLayoutImageV1::RUNTIME.valid() });
         for (i, name) in NATIVE_LAYOUT_DESCRIPTORS.iter().enumerate() {
             assert_eq!(

@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { before, describe, test } from "node:test";
 import { gzipSync } from "node:zlib";
-import { compile, dispose, eachEngine, example, program, workspace } from "./harness.mjs";
+import { compile, dispose, eachEngine, example, program, workspace, until } from "./harness.mjs";
 
 const counter = readFileSync(example("counter.ts"), "utf8");
 const ui = 'import { App, Text } from "perry/ui";\n';
@@ -38,6 +38,11 @@ async function useControls(page) {
     await text("Note: \\p{L} {\"a\":1}");
     await page.getByRole("button", { name: "Fill" }).click();
     await page.waitForFunction(() => document.querySelector('input[placeholder="Note"]').value === "bound");
+}
+const groups = readFileSync(program("closed-groups.ts"), "utf8");
+async function useGroups(page) {
+    await page.getByRole("button", { name: "Run" }).click();
+    await page.getByText("lazy 1", { exact: true }).waitFor();
 }
 // The same widgets must not discharge a producer inside their callbacks.
 const toggleOpen = body => `
@@ -82,6 +87,7 @@ const cases = [
     // Over 1 kB an array parses lazily; indexing it reads through the tape hooks.
     ["json-lazy", parse("JSON.parse(inputs[1])[250]"), parsing],
     ["controls", controls, { unicode: false, json: false, label: "Level: 3", stdout: "", act: useControls }],
+    ["groups", groups, { unicode: false, json: false, label: "Mounted", stdout: "", act: useGroups }],
     ["toggle-regexp", toggleOpen(String.raw`
         const re = new RegExp("\\p{Letter}", "u");
         textSetString(result, "Result: " + re.test("Ω") + " " + re.test("9"));
@@ -160,7 +166,7 @@ describe("Unicode and JSON engine selection", () => {
                         assert.equal(await label.innerText(), text);
                     }
                     await dispose(page);
-                    assert.equal(await page.locator("#output").textContent(), expected.stdout);
+                    await until(page.printed, expected.stdout);
                 });
             });
         }

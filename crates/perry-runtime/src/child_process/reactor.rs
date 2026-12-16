@@ -1,10 +1,7 @@
 //! Async subprocess reactor for `child_process.spawn` — #1934.
 //!
-//! The buffered `spawn` (pre-#1934) ran the child to completion synchronously
-//! and replayed a single `data` chunk + `exit`/`close` on the next tick. That
-//! is observationally correct for short commands but precludes a *live* child:
-//! `stdin.write()` had nothing to write to, `kill()` had nothing to signal, and
-//! stdout arrived in one post-exit lump.
+//! A live child needs this: `stdin.write()` must have something to write to, `kill()`
+//! something to signal, and stdout must arrive as produced, not in one post-exit lump.
 //!
 //! This reactor launches the child without blocking and wires three background
 //! threads per child:
@@ -315,25 +312,9 @@ thread_local! {
 /// exception, and once an `uncaughtException` listener took it the pump goes
 /// on with the next event. A throw that unwound the whole pump instead would
 /// leave `CP_PUMPING` set and the child's record half-closed, so no child
-/// event would be delivered again. Loop shape: the uncaught path runs under
-/// the next `trap`, so a throw out of that listener lands here again (see
-/// `timer::with_timer_uncaught_trap`).
+/// event would be delivered again.
 pub(super) fn cp_loop_turn<F: FnOnce()>(f: F) {
-    let mut f = Some(f);
-    loop {
-        let completed = crate::exception::trap(|| {
-            if let Some(f) = f.take() {
-                f();
-            } else {
-                let exc = crate::exception::js_get_exception();
-                crate::exception::js_clear_exception();
-                crate::os_hook_slots::emit_process_uncaught_exception(exc);
-            }
-        });
-        if completed.is_some() {
-            break;
-        }
-    }
+    crate::exception::with_uncaught_trap(f);
 }
 
 #[inline]

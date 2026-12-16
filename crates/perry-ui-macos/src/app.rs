@@ -401,12 +401,7 @@ pub fn app_run(_app_handle: i64) {
     // pressure (WARN → minor, CRITICAL → full collect). See memory_pressure.rs.
     crate::memory_pressure::install();
 
-    // Phase 2 v3.3: register cross-platform showToast / setText handlers.
-    // These are no-ops on harmonyos (where the ArkUI drain-queue path
-    // owns the dispatch) but on macOS they wire `perry_arkts_show_toast`
-    // and `perry_arkts_set_text` to our native NSPanel toast presenter
-    // and NSTextField setStringValue: respectively.
-    register_cross_platform_text_handlers();
+    crate::state::install_runtime_hooks(widgets::toast::show_toast_handler);
 
     let mtm = MainThreadMarker::new().expect("perry/ui must run on the main thread");
 
@@ -613,7 +608,7 @@ pub fn app_run(_app_handle: i64) {
             );
         }
         unsafe {
-            perry_geisterhand_register_state_set(crate::perry_ui_state_set);
+            perry_geisterhand_register_state_set(crate::state::perry_ui_state_set);
             perry_geisterhand_register_screenshot_capture(
                 crate::screenshot::perry_ui_screenshot_capture,
             );
@@ -1479,7 +1474,7 @@ define_class!(
             device_token: &AnyObject,
         ) {
             unsafe {
-                crate::notifications::dispatch_device_token(
+                perry_ui_apple::system::notifications::dispatch_device_token(
                     device_token as *const _ as *mut AnyObject,
                 );
             }
@@ -1494,7 +1489,7 @@ define_class!(
             error: &AnyObject,
         ) {
             unsafe {
-                crate::notifications::dispatch_registration_failure(
+                perry_ui_apple::system::notifications::dispatch_registration_failure(
                     error as *const _ as *mut AnyObject,
                 );
             }
@@ -1509,7 +1504,7 @@ define_class!(
             user_info: &AnyObject,
         ) {
             unsafe {
-                crate::notifications::dispatch_remote_payload(
+                perry_ui_apple::system::notifications::dispatch_remote_payload(
                     user_info as *const _ as *mut AnyObject,
                 );
             }
@@ -1656,7 +1651,20 @@ pub fn register_on_activate(callback: f64) {
 // Multi-Window
 // ============================================
 
-/// Create a new window. Returns 1-based handle.
+static WINDOW_OPS: perry_ui::window::WindowOps = perry_ui::window::WindowOps {
+    set_body: crate::perry_ui_window_set_body,
+    show: crate::perry_ui_window_show,
+    hide: crate::perry_ui_window_hide,
+    close: crate::perry_ui_window_close,
+    set_size: crate::perry_ui_window_set_size,
+    on_focus_lost: crate::perry_ui_window_on_focus_lost,
+};
+
+fn window_entry(windows: &[WindowEntry], window_handle: i64) -> Option<&WindowEntry> {
+    windows.get(perry_ui::window::index(window_handle)?)
+}
+
+/// Create a new window. Returns its handle.
 pub fn window_create(title_ptr: *const u8, width: f64, height: f64) -> i64 {
     let title = if title_ptr.is_null() {
         "Window".to_owned()
@@ -1690,8 +1698,8 @@ pub fn window_create(title_ptr: *const u8, width: f64, height: f64) -> i64 {
         WINDOWS.with(|w| {
             let mut windows = w.borrow_mut();
             windows.push(WindowEntry { window });
-            windows.len() as i64
-        })
+        });
+        perry_ui::window::next_id(&WINDOW_OPS)
     }
 }
 
@@ -1699,10 +1707,9 @@ pub fn window_create(title_ptr: *const u8, width: f64, height: f64) -> i64 {
 pub fn window_set_body(window_handle: i64, widget_handle: i64) {
     WINDOWS.with(|w| {
         let windows = w.borrow();
-        let idx = (window_handle - 1) as usize;
-        if idx < windows.len() {
+        if let Some(entry) = window_entry(&windows, window_handle) {
             if let Some(view) = crate::widgets::get_widget(widget_handle) {
-                windows[idx].window.setContentView(Some(&view));
+                entry.window.setContentView(Some(&view));
             }
         }
     });
@@ -1712,10 +1719,9 @@ pub fn window_set_body(window_handle: i64, widget_handle: i64) {
 pub fn window_show(window_handle: i64) {
     WINDOWS.with(|w| {
         let windows = w.borrow();
-        let idx = (window_handle - 1) as usize;
-        if idx < windows.len() {
-            windows[idx].window.center();
-            windows[idx].window.makeKeyAndOrderFront(None);
+        if let Some(entry) = window_entry(&windows, window_handle) {
+            entry.window.center();
+            entry.window.makeKeyAndOrderFront(None);
         }
     });
 }
@@ -1724,9 +1730,8 @@ pub fn window_show(window_handle: i64) {
 pub fn window_close(window_handle: i64) {
     WINDOWS.with(|w| {
         let windows = w.borrow();
-        let idx = (window_handle - 1) as usize;
-        if idx < windows.len() {
-            windows[idx].window.close();
+        if let Some(entry) = window_entry(&windows, window_handle) {
+            entry.window.close();
         }
     });
 }
@@ -1735,9 +1740,8 @@ pub fn window_close(window_handle: i64) {
 pub fn window_hide(window_handle: i64) {
     WINDOWS.with(|w| {
         let windows = w.borrow();
-        let idx = (window_handle - 1) as usize;
-        if idx < windows.len() {
-            windows[idx].window.orderOut(None);
+        if let Some(entry) = window_entry(&windows, window_handle) {
+            entry.window.orderOut(None);
         }
     });
 }
@@ -1767,9 +1771,8 @@ pub fn window_set_size(window_handle: i64, width: f64, height: f64) {
     }
     WINDOWS.with(|w| {
         let windows = w.borrow();
-        let idx = (window_handle - 1) as usize;
-        if idx < windows.len() {
-            let window = &windows[idx].window;
+        if let Some(entry) = window_entry(&windows, window_handle) {
+            let window = &entry.window;
             unsafe {
                 let frame: CGRect = objc2::msg_send![window, frame];
                 let dy = frame.size.height - height;
@@ -1796,9 +1799,8 @@ pub fn window_on_focus_lost(window_handle: i64, callback: f64) {
     }
     WINDOWS.with(|w| {
         let windows = w.borrow();
-        let idx = (window_handle - 1) as usize;
-        if idx < windows.len() {
-            let window = &windows[idx].window;
+        if let Some(entry) = window_entry(&windows, window_handle) {
+            let window = &entry.window;
             WINDOW_FOCUS_LOST_CBS.with(|cbs| {
                 cbs.borrow_mut().insert(window_handle, callback);
             });
@@ -1921,49 +1923,4 @@ pub fn get_app_icon(path_ptr: *const u8) -> i64 {
             widgets::register_widget(view)
         }
     })
-}
-
-// ============================================================================
-// Phase 2 v3.3: cross-platform showToast / setText wiring.
-// ============================================================================
-
-unsafe extern "C" {
-    /// Defined in `perry-runtime/src/ui_text_registry.rs`. Stores the
-    /// passed handler in an AtomicPtr that
-    /// `perry_arkts_show_toast`/`perry_arkts_set_text`/`perry_arkts_register_text_id`
-    /// consult on each call. No-op when `ohos-napi` is on (the drain-queue
-    /// path owns dispatch there).
-    fn js_register_show_toast_handler(f: extern "C" fn(msg_ptr: *const u8, msg_len: usize));
-    fn js_register_set_text_handler(
-        f: extern "C" fn(id_ptr: *const u8, id_len: usize, val_ptr: *const u8, val_len: usize),
-    );
-    fn js_register_text_id_handler(
-        f: extern "C" fn(widget_handle: i64, id_ptr: *const u8, id_len: usize),
-    );
-    /// Issue #535 Layer 2 — `js_state_set` calls this for every NavStack
-    /// route bound to the changed state's synth id. Defined in
-    /// `perry-runtime/src/ui_text_registry.rs`'s `NAVSTACK_REGISTRY` block.
-    fn js_register_widget_hidden_handler(f: extern "C" fn(widget_handle: i64, hidden: i32));
-    /// Issue #610 — `js_state_set` calls this for every ForEach binding
-    /// when the bound `State<number>`'s value changes. The handler clears
-    /// the host's children, calls `render_closure(i)` for each
-    /// `i in [0..count)`, and adds each returned widget. Defined in
-    /// `perry-runtime/src/ui_text_registry.rs`'s `FOREACH_REGISTRY` block.
-    fn js_register_foreach_render_handler(
-        f: extern "C" fn(container_handle: i64, render_closure: f64, count: f64),
-    );
-}
-
-extern "C" fn navstack_set_widget_hidden(widget_handle: i64, hidden: i32) {
-    widgets::set_hidden(widget_handle, hidden != 0);
-}
-
-fn register_cross_platform_text_handlers() {
-    unsafe {
-        js_register_show_toast_handler(widgets::toast::show_toast_handler);
-        js_register_set_text_handler(widgets::text_registry::set_text_handler);
-        js_register_text_id_handler(widgets::text_registry::register_text_id_handler);
-        js_register_widget_hidden_handler(navstack_set_widget_hidden);
-        js_register_foreach_render_handler(widgets::foreach_registry::render_handler);
-    }
 }

@@ -1,13 +1,5 @@
+use crate::value::value_addr;
 use crate::JSValue;
-
-fn value_addr(value: f64) -> usize {
-    let bits = value.to_bits();
-    if (bits >> 48) >= 0x7FF8 {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else {
-        bits as usize
-    }
-}
 
 fn number_arg(value: f64, name: &str) -> Option<f64> {
     let js = JSValue::from_bits(value.to_bits());
@@ -225,7 +217,11 @@ pub unsafe fn random_bytes_call(size: f64, callback_bits: f64, args_len: usize) 
 /// A crypto member perry-stdlib implements (it depends on this crate), called
 /// through the dispatcher stdlib registers at startup
 /// (`js_set_native_crypto_dispatch`); undefined when stdlib isn't linked.
-pub(crate) unsafe fn stdlib_crypto_call(method: &str, args_ptr: *const f64, args_len: usize) -> f64 {
+pub(crate) unsafe fn stdlib_crypto_call(
+    method: &str,
+    args_ptr: *const f64,
+    args_len: usize,
+) -> f64 {
     let ptr = crate::value::JS_NATIVE_CRYPTO_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
     if ptr.is_null() {
         return f64::from_bits(JSValue::undefined().bits());

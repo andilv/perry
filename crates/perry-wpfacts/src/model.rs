@@ -111,10 +111,15 @@ pub const NO_CTX: CallId = u32::MAX;
 /// target, type, listener) and the event key its registrations named.
 #[derive(Clone, Debug)]
 pub struct OnceWrap {
+    /// The emitter of the first registration.
+    pub origin: Tok,
     pub target: NodeId,
     pub ty: NodeId,
     pub listener: NodeId,
     pub key: Key,
+    /// The call that removes the wrapper, and the key it removes it under
+    /// (`builtins::once_removal`).
+    pub removal: Option<(CallId, Key)>,
 }
 
 /// The parts `Cons::EventsPart` keeps (rule EE-ADD).
@@ -298,6 +303,15 @@ pub enum ProtoOwn {
 }
 
 impl ProtoOwn {
+    /// Its key on `Object.prototype` (the inverse of `of_name`).
+    pub fn key(self) -> &'static str {
+        match self {
+            ProtoOwn::HasOwnProperty => "hasOwnProperty",
+            ProtoOwn::PropertyIsEnumerable => "propertyIsEnumerable",
+            ProtoOwn::IsPrototypeOf => "isPrototypeOf",
+        }
+    }
+
     pub fn of_name(name: &str) -> Option<ProtoOwn> {
         Some(match name {
             "hasOwnProperty" => ProtoOwn::HasOwnProperty,
@@ -758,6 +772,11 @@ pub struct FuncInfo {
     /// (DECISIONS 49). Its body is not walked: `run_ctor_chain` runs the
     /// parent with the `new` call itself.
     pub forwards_super: bool,
+    /// Rule ONCE (`gen/once.rs`): the body runs at most once, from its
+    /// statement `n` on (`Some(0)`: the whole body), at any time: a module
+    /// wrapper's callback, a guarded region (`if (g) return; g = 1; ..`), a
+    /// once body. Unlike `Model::once_fns` it says nothing about order.
+    pub at_most_once: Option<u32>,
     /// An environment-publishing constructor's hidden trailing parameters:
     /// the class environment slot each one is filled from. Instance-capture
     /// constructors keep their forwarded arguments instead. A construction
@@ -1134,21 +1153,6 @@ pub enum NativeMiss {
     /// accessor (`builtins::getter_only`) and wrote nothing: once the key
     /// may be written natively (the accessor replaced), it is stored again.
     Store(NodeId, SiteId),
-}
-
-/// The lookups filed on one token (`Model::own_stopped`), in filing order,
-/// and the same entries as a set for the filing's duplicate check.
-#[derive(Default, Clone)]
-pub struct OwnStopped {
-    pub list: Vec<(Tok, Atom, ChainAct)>,
-    pub seen: crate::pts::FxHashSet<(Tok, Atom, ChainAct)>,
-}
-
-impl OwnStopped {
-    pub fn push(&mut self, e: (Tok, Atom, ChainAct)) {
-        self.seen.insert(e);
-        self.list.push(e);
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1642,10 +1646,12 @@ pub enum GuardWake {
     Rule(NodeId, Cons),
 }
 
+mod filed;
 mod node_constraints;
 mod node_vec;
 mod succ_list;
 pub use cons::*;
+pub use filed::Filed;
 pub use node_constraints::NodeConstraints;
 pub use node_vec::NodeVec;
 pub use succ_list::SuccList;
@@ -2360,7 +2366,9 @@ pub struct Model {
     /// R9BIRTH3 rule M: per class, the methods its constructor's followed
     /// `this.m()` calls name (`CtorPhase::m_calls`), checked against the
     /// solved prototypes (`derive::rule_m_problem`).
-    pub rule_m: FxHashMap<TmplId, Vec<Atom>>,
+    /// RULEM1: with the class on the chain that declares the method
+    /// (`None`: not resolved: a problem).
+    pub rule_m: FxHashMap<TmplId, Vec<(Atom, Option<TmplId>)>>,
     /// R9STORE3 rule S (`CtorPhase::s_calls`): per class, the keys whose
     /// construction-phase store its constructor followed into a setter, with
     /// the class that declares that setter (`None`: not resolved: a problem);
@@ -2585,12 +2593,22 @@ pub struct Model {
     /// its index slots, and a read under a canonical index name reads the
     /// object's elements (`field_any`), not its slot.
     pub litpos_off: bool,
+    /// Rule R-SYM-DEFINE off (`PERRY_FACTS_SYMDEF=0`, or
+    /// `PERRY_FACTS_SABOTAGE=symdef`): a define whose key holds Symbols of
+    /// known identity takes the any-Symbol path again (a function receiver
+    /// the any-key path), and a well-known Symbol key records an own
+    /// computed key that may be `"__proto__"`.
+    pub symdef_off: bool,
     /// Negative control (`PERRY_FACTS_OBS_BIRTH=0`, or
     /// `PERRY_FACTS_SABOTAGE=obsbirth`, also under `sharedalone`): rule
     /// R-OBS-BIRTH off, the shared
     /// node of a birth slot holds the template token alone, so a read in a
     /// closure's shared body sees the literal's birth state (unsound).
     pub obsbirth_off: bool,
+    /// `PERRY_FACTS_SABOTAGE=obsall`, also under `obsbirth` and `sharedalone`): rule
+    /// R-OBS-SUPERSET off, a shared node observes only the instance values
+    /// of its read rules, call results and births (unsound).
+    pub obsall_off: bool,
     /// R-LAZY-DST: the one program-wide constant source that holds no
     /// value (`Model::no_value`), made at first use.
     pub no_value: Option<NodeId>,
@@ -2860,7 +2878,7 @@ pub struct Model {
     pub has_instance_arg: crate::pts::FxHashMap<Tok, NodeId>,
     pub construct_done: crate::pts::FxHashSet<(CallId, Tok)>,
     /// Rule PXNEWT: the object `Reflect.construct( T, args, P )` with a Proxy
-    /// new target P makes, per (call, Proxy, T) (`proxy_nt_inst`).
+    /// new target P makes, per (birth context, Proxy, T) (`proxy_nt_inst`).
     pub proxy_nt_inst: crate::pts::FxHashMap<(CallId, u32, Tok), Tok>,
     /// Rule PXNEWT: those objects. Their prototype is what
     /// Get(P, "prototype") returns alone (10.1.14), so `proto_node` seeds
@@ -3121,7 +3139,7 @@ pub struct Model {
     /// whether the receiver's own builtin members were skipped too).
     /// Once the key no longer shadows,
     /// the lookup takes them.
-    pub shadowed: FxHashMap<Tok, Vec<(Atom, ChainAct, bool)>>,
+    pub shadowed: FxHashMap<Tok, Filed<(Atom, ChainAct, bool)>>,
     /// The receivers of `shadowed` by the key they skipped and by each class
     /// `Model::shadows` consults for them (the template of an object; the
     /// classes a receiver token or marker stands for, also those
@@ -3139,7 +3157,7 @@ pub struct Model {
     /// receiver, answered by its own field alone. Filed with
     /// `note_shadowed`, so every event that revokes the key re-checks them
     /// (`flush_own_stopped`): the lookup then runs again, chain included.
-    pub own_stopped: FxHashMap<Tok, OwnStopped>,
+    pub own_stopped: FxHashMap<Tok, Filed<(Tok, Atom, ChainAct)>>,
     /// Rule C1: by typed array, the node its `length` loads read beside the
     /// %TypedArray%.prototype getter's Number while `Model::ta_length_getter`
     /// holds, and whether it has taken the own `length` field
@@ -3375,7 +3393,7 @@ pub struct Model {
     /// throw goes to unknown code (sunk; no catch reads it).
     pub esc_raise: NodeId,
     /// R-HOSTREPORT: what the runtime reports as uncaught (perry-runtime
-    /// timer.rs `with_timer_uncaught_trap`, exception.rs `print_uncaught`,
+    /// exception.rs `with_uncaught_trap`, exception.rs `print_uncaught`,
     /// promise/rejection.rs `report_unhandled`). Its readers are the
     /// runtime's; it reaches `esc_raise` only when the program may register
     /// a process listener, which is handed the value.
@@ -3522,6 +3540,9 @@ pub struct Model {
     /// one per registration site (`once_wrap_index`).
     pub once_wraps: Vec<OnceWrap>,
     pub once_wrap_index: FxHashMap<CallId, u32>,
+    /// Emitter -> the one map that stands for every `_events` the runtime
+    /// makes for it (`builtins::program_events`, `fresh_events`).
+    pub fresh_events: FxHashMap<Tok, Tok>,
     /// A spread source node -> the one node holding its elements
     /// (`Model::spread_elems_of`).
     pub spread_elems: FxHashMap<NodeId, NodeId>,
@@ -3585,6 +3606,13 @@ pub struct Model {
     /// An accessor was installed on `Object.prototype` while solving: every
     /// lookup in the program may run it. Kills every fact (derive).
     pub objproto_accessor: bool,
+    /// R-FREEZE-OBJPROTO: a freeze, seal or preventExtensions may reach
+    /// `Object.prototype` (the first such mark and its reason). It writes no
+    /// value and adds or removes no key (SetIntegrityLevel, ECMA-262 7.3.15),
+    /// so it is no HARD mark (`hard`): its one effect is that later writes
+    /// fail, of which only a failed [[Set]] that would have created a key
+    /// matters to a fact (`objproto_frozen_sets_fail`).
+    pub objproto_frozen: Option<(Hard, u32)>,
     /// Per unit: what this unit's code does to the shared objects
     /// ([`SharedWrite`]), not counting what it replays of other units'.
     pub shared_out: std::collections::BTreeSet<SharedWrite>,
@@ -3701,6 +3729,8 @@ pub struct Model {
     pub key_nodes: FxHashMap<NodeId, Atom>,
     /// Interned computed-key shapes (`model/key_shape.rs`; 0 is none).
     pub key_shapes: Vec<KeyShape>,
+    /// `any_symbol_shape`, which every step of an accessor walk asks for.
+    pub any_symbol_key: Option<KeyShapeId>,
     pub key_shape_ids: FxHashMap<KeyShape, KeyShapeId>,
     /// Computed-key sites generated, those with a shape, and those whose
     /// shape excludes `constructor` (the profile's `key shapes` line).
@@ -3863,6 +3893,15 @@ pub struct Model {
     /// The records the runtime's `link_parent` (`module_require.rs`) links
     /// to the requiring module's record (`builtins::cjs_linked`).
     pub cjs_linked: Option<NodeId>,
+    /// What every computed `require` reads of the loader state, once per
+    /// model (`modules.rs` `cjs_cached`): the program's `require.cache`
+    /// under any key, those records' `exports`, the `require.extensions`
+    /// handlers.
+    pub cjs_cached: Option<(NodeId, NodeId, NodeId)>,
+    /// The record the runtime's `cache_exports` makes for a value a
+    /// computed require loads (`modules.rs` `fresh_cache_record`, rule
+    /// CJS-FRESH-ONE): one allocation site, one token.
+    pub cjs_fresh: Option<Tok>,
     /// The realm's `navigator` object (namespace `navigator`, its
     /// [[Prototype]] `Navigator.prototype`), born once per model: what
     /// Node's `get navigator` on the global object returns.
@@ -4828,7 +4867,11 @@ impl Model {
         if new && !matches!(act, ChainAct::Lookup { .. }) {
             match key {
                 Key::Any(_) => self.visits_any.push((t, origin, key, act)),
-                Key::Named(a) => self.visits_named.entry(a).or_default().push((t, origin, act)),
+                Key::Named(a) => self
+                    .visits_named
+                    .entry(a)
+                    .or_default()
+                    .push((t, origin, act)),
             }
         }
         new

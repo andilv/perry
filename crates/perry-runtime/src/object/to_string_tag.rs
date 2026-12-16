@@ -103,8 +103,7 @@ pub(crate) fn web_builtin_to_string_tag(value: f64) -> Option<&'static str> {
         if let Some(name) = fetch_handle_interface_name(addr) {
             return Some(name);
         }
-        // #340/#341: TextEncoder/TextDecoder used to be sentinel ids handled
-        // here. They are ordinary objects linked to their prototypes now, so
+        // #340/#341: TextEncoder/TextDecoder are ordinary objects linked to their prototypes, so
         // the generic own/inherited walk finds the `Symbol.toStringTag`
         // installed there and no arm is needed.
         return None;
@@ -343,7 +342,10 @@ pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
     // the `%TypedArray%` getter), and Date/RegExp/wrappers have none of
     // their own to fall back on. The brand arms below answer only when the
     // Get yields no String.
-    if jsv.is_pointer() && raw_addr >= 0x1000 && builtin_instance_without_object_tail(raw_addr, value) {
+    if jsv.is_pointer()
+        && raw_addr >= 0x1000
+        && builtin_instance_without_object_tail(raw_addr, value)
+    {
         if let Some(tag) = builtin_instance_to_string_tag(receiver.get_nanbox_f64()) {
             let formatted = format!("[object {}]", tag);
             let str_ptr =

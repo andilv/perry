@@ -46,14 +46,14 @@ cargo build --release
 ```
 
 The runner includes committed, staged, and unstaged paths relative to the base
-revision; stage new files before running it because untracked paths are ignored.
-Use `--dry-run` to inspect its per-crate Cargo commands, or set
+revision; stage new files before running it because untracked paths are
+ignored. Use `--dry-run` to inspect its per-crate Cargo commands, or set
 `PERRY_TEST_BASE` to change the default base. It mirrors CI's
-`scripts/ci_test_scope.py` selection and unit-target filtering, including the
-single-threaded `perry-runtime` run. It deliberately skips integration tests
-under `crates/*/tests/`; CI runs those through its scoped and nightly jobs.
-Never replace it with `cargo test --workspace`: Perry's per-crate feature sets
-must remain isolated.
+`scripts/ci_test_scope.py` selection and unit-target filtering, and builds on
+every core unless `CARGO_BUILD_JOBS` is set. It deliberately skips integration
+tests under `crates/*/tests/`; CI runs those through its scoped and nightly
+jobs. Never replace it with `cargo test --workspace`: Perry's per-crate feature
+sets must remain isolated.
 
 For a faster inner loop, use `cargo check -p perry` (correctness only),
 `make build-dev` (fast debug build), or `make build-prod` (opt-level 3 with
@@ -97,6 +97,20 @@ We loosely follow [Conventional Commits](https://www.conventionalcommits.org/) �
 Comment on the issue saying you'd like to take it. We'll assign it to you. If you go quiet for a week or two, we may un-assign to let someone else pick it up — no hard feelings, just keeping the board moving.
 
 ## Running CI's checks locally
+
+Turn on the pre-push hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+On every push, to any branch, it runs `rustfmt` over the `.rs` files the push
+changes, `cargo clippy` over the crates they belong to, and
+`scripts/check_thread_locals.py`, which refuses a new raw `thread_local!` in a
+crate linked with the runtime. A push that fails any check is refused. Pushes to `main` or a `v0.5.*` tag also run
+`scripts/pre-tag-check.sh`. `PERRY_PRE_PUSH_CLIPPY=0 git push` skips Clippy, and
+`git push --no-verify` skips the hook entirely. It is a fast subset; the
+commands below are the full check.
 
 Most red PRs come from gates that `cargo build` never looks at — a file
 that crossed the 2000-line cap, fmt drift, or an unbarriered GC store site.

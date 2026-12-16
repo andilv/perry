@@ -20,6 +20,7 @@ mod native_result;
 mod once;
 mod own_guard;
 mod own_store;
+mod owner_cv;
 mod param_key;
 pub(crate) mod ret_param;
 pub(crate) mod settled;
@@ -383,6 +384,12 @@ pub struct Gen<'a> {
     /// `(module, byte offset, result node)` of each call site with a source
     /// offset (`bindings::ModuleBindings::number_calls`).
     pub(crate) call_results_at: Vec<(u32, u32, NodeId)>,
+    /// R-NEW-CLASS: `(module, byte offset, callee node)` of each `new f(..)`
+    /// whose callee is a value (`Expr::NewDynamic`;
+    /// `bindings::ModuleBindings::new_classes`).
+    pub(crate) new_callees_at: Vec<(u32, u32, NodeId)>,
+    /// Rule R-OWNER-CV (`gen/owner_cv.rs`), per module, computed on first use.
+    pub(crate) owner_facts: FxHashMap<u32, owner_cv::OwnerFacts>,
     /// `(module, byte offset, byte end, result node)` of every call with a
     /// source offset, whatever its callee (`call_kinds`).
     pub(crate) call_kinds_at: Vec<(u32, u32, u32, NodeId)>,
@@ -543,6 +550,10 @@ pub struct Gen<'a> {
     /// BOOLVAL (`gen/bool_value.rs`): the operand node of the `typeof`
     /// `expr` walked last; a compare of it with "undefined" takes it.
     pub(crate) typeof_operand: Option<NodeId>,
+    /// R-DEAD-REGION (B): the test of the `if` statement walked last
+    /// (`Gen::if_stmt`): its node, the then and else tests, and whether it
+    /// is a plain-async step arm. `Gen::stmts` takes it after an `if`.
+    pub(crate) last_if_test: Option<(NodeId, u8, u8, bool)>,
     /// The compound `o.k op= v` read being walked (13.15.3 step 2): the
     /// PropertySet's value's `PropertyGet` of the same key at the store's
     /// offset. It is the compound's `UpdateGet` site, not a read site.
@@ -566,12 +577,19 @@ pub struct Gen<'a> {
     /// `FactsConfig::roots`: modules loaded whatever imports them.
     pub roots: Vec<String>,
     pub init_fn_of: FxHashMap<u32, FnIdx>,
-    /// RPG1b: per module, its once closures (`once::once_closures`).
-    pub once_ids: Vec<FxHashMap<u32, bool>>,
+    /// RPG1b: per module, its once closures and functions
+    /// (`once::once_closures`): ordered ones (`Once::Ordered`) go to
+    /// `Model::once_fns`, every at-most-once body (rule ONCE) to
+    /// `FuncInfo::at_most_once`.
+    pub(crate) once_ids: Vec<FxHashMap<u32, once::Once>>,
     /// RPG1b: the walk is at a statement of a function body (`order_ok`),
     /// inside that many loops of it (`StoreSite::in_loop`).
     pub order_ok: bool,
     pub loop_depth: u32,
+    /// Rule ONCE: the body the walk is in runs at most once
+    /// (`FuncInfo::at_most_once`; the module's top level): at loop depth 0 a
+    /// class expression of it is evaluated at most once.
+    pub at_most_once_pos: bool,
     /// Object-literal IIFE parameter node → the literal template it births.
     pub iife_birth: FxHashMap<NodeId, TmplId>,
     /// Construction-phase analysis of plain functions used as constructors.
@@ -980,6 +998,8 @@ impl<'a> Gen<'a> {
             narrow_consts: Default::default(),
             call_args_at: Vec::new(),
             call_results_at: Vec::new(),
+            new_callees_at: Vec::new(),
+            owner_facts: Default::default(),
             call_kinds_at: Vec::new(),
             spread_operand: Default::default(),
             fixed_spreads: None,
@@ -1038,6 +1058,7 @@ impl<'a> Gen<'a> {
             conv_here: false,
             conv_wrap: false,
             typeof_operand: None,
+            last_if_test: None,
             compound_get: None,
             leaving_write_sabotage: false,
             jumps: 0,
@@ -1049,6 +1070,7 @@ impl<'a> Gen<'a> {
             once_ids: Vec::new(),
             order_ok: false,
             loop_depth: 0,
+            at_most_once_pos: false,
             iife_birth: FxHashMap::default(),
             fn_phase: FxHashMap::default(),
             rooted_stores: Default::default(),
@@ -1401,12 +1423,16 @@ impl<'a> Gen<'a> {
         if let Some(&f) = self.mods[mi as usize].funcs.get(&id) {
             return f;
         }
-        if is_closure {
-            if let Some(&reload) = self.once_ids.get(mi as usize).and_then(|o| o.get(&id)) {
-                let f = self.m.funcs.len() as FnIdx;
-                self.m.once_fns.insert(f, (mi, reload));
-            }
+        let once = self
+            .once_ids
+            .get(mi as usize)
+            .and_then(|o| o.get(&id))
+            .copied();
+        if let (true, Some(once::Once::Ordered { reload })) = (is_closure, once) {
+            let f = self.m.funcs.len() as FnIdx;
+            self.m.once_fns.insert(f, (mi, reload));
         }
+        let at_most_once = once.and_then(once::Once::at_most_once);
         let fx = self.m.funcs.len() as FnIdx;
         #[cfg(test)]
         let packet_prior = self.m.packet_header(
@@ -1583,6 +1609,7 @@ impl<'a> Gen<'a> {
             proto,
             captures: Vec::new(),
             forwards_super: false,
+            at_most_once,
             parent: if is_closure { outer_fn } else { NO_FN },
             forwarded: false,
             ret_param: None,
@@ -1597,8 +1624,13 @@ impl<'a> Gen<'a> {
         let module = self.modules[mi as usize].1;
         let tm = self.m.tmpls.len() as TmplId;
         let display = format!("{}:{}", self.mods[mi as usize].path_short(), c.name);
+        // The instance's accessor keys: those of the prototype. A static
+        // accessor is an own property of the class object (ECMA-262 15.7.14
+        // ClassDefinitionEvaluation: static elements are defined on F), a key
+        // of another object: it never intercepts an instance's [[Get]] or
+        // [[Set]] (R-STATICNAME). Its holder is the class object below.
         let mut accessor_keys = Vec::new();
-        for (n, _) in c.getters.iter().chain(c.setters.iter()) {
+        for (n, _) in c.proto_getters().chain(c.proto_setters()) {
             let a = self.accessor_atom(mi, c, n);
             if !accessor_keys.contains(&a) {
                 accessor_keys.push(a);
@@ -1609,8 +1641,10 @@ impl<'a> Gen<'a> {
             .iter()
             .map(|cm| self.named_computed(mi, cm))
             .collect();
-        for &(a, _) in named.iter().flatten() {
-            push_unique(&mut accessor_keys, a);
+        for (cm, n) in c.computed_members.iter().zip(&named) {
+            if let (false, Some((a, _))) = (cm.is_static, n) {
+                push_unique(&mut accessor_keys, *a);
+            }
         }
         // A method under a computed key that names one property key
         // (`*[Symbol.iterator]()`, `["k"]()`) is defined under exactly that
@@ -1641,8 +1675,11 @@ impl<'a> Gen<'a> {
                 }
             }
             // A literal has no own `constructor`: it reads
-            // `Object.prototype`'s, which a store into ⊤ may replace.
-            if !c.is_literal_shape() {
+            // `Object.prototype`'s, which a store into ⊤ may replace. Nor
+            // has a declared-keys record (rule CJS-NULLPROTO-CTOR: the
+            // program's `require.cache` is a plain runtime allocation with
+            // exactly its declared keys).
+            if !c.is_literal_shape() && !c.is_declared_keys_record() {
                 let a = self.m.atom("constructor");
                 push_unique(&mut v, a);
             }
@@ -1652,7 +1689,9 @@ impl<'a> Gen<'a> {
         // property key stands under a key not known (`STAR_KEY`), on the
         // template as on its home object (`Gen::class_methods`).
         if c.computed_members.iter().zip(&named).any(|(cm, n)| {
-            n.is_none() && !matches!(cm.kind, perry_hir::ClassComputedMemberKind::Method)
+            !cm.is_static
+                && n.is_none()
+                && !matches!(cm.kind, perry_hir::ClassComputedMemberKind::Method)
         }) {
             let star = self.m.atom(crate::STAR_KEY);
             push_unique(&mut accessor_keys, star);
@@ -1753,8 +1792,9 @@ impl<'a> Gen<'a> {
         let cobj = self.m.tok(TokKind::ClassObj(tm));
         // An object literal's layout is no class: its `constructor` is
         // Object's, found up the chain; nothing reaches its class object
-        // (decision 17).
-        if !c.is_literal_shape() {
+        // (decision 17). Nor is a declared-keys record's (rule
+        // CJS-NULLPROTO-CTOR): nothing makes a class object of it.
+        if !c.is_literal_shape() && !c.is_declared_keys_record() {
             let pa = self.m.atom("prototype");
             let pf = self.m.field_r(cobj, pa);
             self.m.add_tok(pf, proto);
@@ -1983,6 +2023,7 @@ impl<'a> Gen<'a> {
             proto: None,
             captures: Vec::new(),
             forwards_super: false,
+            at_most_once: None,
             parent: NO_FN,
             forwarded: false,
             ret_param: None,
@@ -2146,11 +2187,29 @@ impl<'a> Gen<'a> {
             // `extends` value is that parent unless the binding changed.
             // The value is checked after the solve (`settle_parent_values`),
             // not given to unknown code (§17.4, DECISIONS 48).
+            //
+            // Rule REBOUND: until the check, the solve still runs what
+            // ClassDefinitionEvaluation does with `v` (ECMA-262 15.7.14
+            // steps 5-8): the class object's [[Prototype]] is `v` and its
+            // `prototype` object's is `v.prototype`. A heritage binding the
+            // program rebound (`P = class extends P0 {}; class K extends P
+            // {}`) then reaches `super()` and the inherited members through
+            // every class the binding holds, not only the linked one. With
+            // the binding unchanged `v` is the linked class, which the
+            // static link already put there: nothing new.
             None if tm.is_some_and(|tm| self.m.tmpls[tm as usize].parent.is_some()) => {
                 let tm = tm.unwrap();
                 let chk = self.m.node_l("parent-check");
                 self.m.edge(v, chk);
                 self.m.parent_checks.push((tm, chk));
+                let c = self.m.tok(TokKind::ClassObj(tm));
+                let cp = self.m.proto_node(c);
+                self.m.edge(v, cp);
+                let pa = self.m.atom("prototype");
+                let vp = self.load(v, Key::Named(pa));
+                let p = self.m.tok(TokKind::Proto(tm));
+                let pp = self.m.proto_node(p);
+                self.m.edge(vp, pp);
             }
             // A class linked by name to a built-in parent (`extends Error`):
             // `super()` runs the evaluated `extends` value with `this` = the
@@ -2384,6 +2443,10 @@ impl<'a> Gen<'a> {
     /// TDZ-suppression window): what the read sees, and when `e` reads a
     /// local, the `undefined` its cell holds in the dead zone.
     pub(crate) fn snapshot_read(&mut self, fx: &Fx, e: &perry_hir::Expr) -> NodeId {
+        // Rule R-OWNER-CV: an owner read after its store is initialized.
+        if let Some(n) = self.owner_post_store_read(fx, e) {
+            return n;
+        }
         let v = self.expr(fx, e);
         let perry_hir::Expr::LocalGet(id) = e else {
             return v;

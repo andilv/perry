@@ -33,10 +33,21 @@ impl Model {
     /// 234) finds another `length`. Unknown code may do either to an
     /// escaped typed array. Every condition only turns false during a
     /// solve; `ta_len_open` then gives the reads the own field.
+    ///
+    /// Rule C1-B1: a HARD mark of kind B1 alone (a `.buffer` or
+    /// `.byteOffset` read, a view over a buffer another holder has) keeps
+    /// the getter. It hands out the view's BUFFER, and an ArrayBuffer
+    /// refers to none of its views: a holder may write the bytes (canonical
+    /// numeric keys, 10.4.5.15/16), resize (25.1.6.6), grow (25.2.5.3) or
+    /// detach it (25.1.6.7/8, structuredClone's transfer), which changes
+    /// only the Number the getter returns (23.2.3.21: TypedArrayLength, +0
+    /// once out of bounds or detached), never where `length` is found. C1
+    /// states the getter, not its value. Any other kind replaces B1 in
+    /// `hard` (`mark_hard_walk`), and the replacement opens the gate.
     pub(crate) fn ta_length_getter(&self, t: Tok) -> bool {
         self.typed_array_elements(t)
             && !self.is_escaped(t)
-            && !self.hard.contains_key(&t)
+            && self.hard.get(&t).is_none_or(|&(k, _)| k == Hard::B1Exposed)
             && !self.reshaped_any
             && !self
                 .atom_index
@@ -425,7 +436,10 @@ impl Model {
         if d == TOP {
             let r = self.reason("spread into a value from unmodeled code");
             let all = if s == TOP {
-                self.top_src_bounded("spread of ⊤ into ⊤", Some(crate::family_reach::TopBound::Propagated))
+                self.top_src_bounded(
+                    "spread of ⊤ into ⊤",
+                    Some(crate::family_reach::TopBound::Propagated),
+                )
             } else if builtins::builtin_function(self, s) {
                 let read = self.node_l("spread-native-fields");
                 self.builtin_field_use(s, Key::any(), ChainAct::Load(read, self.thrown));
@@ -1265,7 +1279,9 @@ impl Model {
     /// element and a `shift` reads any (sound: the elements hold all that
     /// the iteration of the source yields).
     pub(crate) fn args_copy_source(&mut self, t: Tok) -> Option<Tok> {
-        let TokKind::Obj(tm, c) = self.toks[t as usize] else { return None };
+        let TokKind::Obj(tm, c) = self.toks[t as usize] else {
+            return None;
+        };
         let &atm = self.args_copies.get(&tm)?;
         if let Some(&src) = self.args_copy_pairs.get(&t) {
             return Some(src);
@@ -1276,7 +1292,11 @@ impl Model {
         // the body's object of every call (each call binds its arguments
         // into its index slots), so slot `i` holds every run's index `i`.
         let own = self.tok_index.get(&TokKind::Obj(atm, c)).copied();
-        match own.or_else(|| self.tok_index.get(&TokKind::Obj(atm, crate::model::NO_CTX)).copied()) {
+        match own.or_else(|| {
+            self.tok_index
+                .get(&TokKind::Obj(atm, crate::model::NO_CTX))
+                .copied()
+        }) {
             Some(src) => {
                 self.args_copy_pairs.insert(t, src);
                 Some(src)

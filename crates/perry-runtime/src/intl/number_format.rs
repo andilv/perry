@@ -8,6 +8,7 @@ use crate::string::js_string_from_bytes;
 use crate::value::{js_nanbox_pointer, JSValue};
 use crate::StringHeader;
 
+#[derive(Clone)]
 pub(crate) struct NfResolved {
     pub(crate) locale: String,
     pub(crate) numbering_system: String,
@@ -759,8 +760,11 @@ fn number_parts_core(r: &NfResolved, value: f64) -> Vec<(&'static str, String)> 
 /// The built-in (English-centric) rendering for builds without `intl-full-data`.
 #[cfg_attr(feature = "intl-full-data", allow(dead_code))]
 fn number_parts_builtin(r: &NfResolved, value: f64) -> Vec<(&'static str, String)> {
-    // Currency keeps its existing locale-specific symbol rendering.
     if r.style == "currency" {
+        #[cfg(feature = "intl-display-names")]
+        if let Some(parts) = cldr_currency_parts(r, value) {
+            return parts;
+        }
         return currency_instance_parts(r, value);
     }
 
@@ -952,6 +956,51 @@ fn number_parts_builtin(r: &NfResolved, value: f64) -> Vec<(&'static str, String
     out
 }
 
+/// A standard-notation currency format on the locale's CLDR currency pattern
+/// and symbol, around the decimal rendering of the same digits options.
+/// `None` keeps [`currency_instance_parts`]: `name`, compact and scientific
+/// forms.
+#[cfg(feature = "intl-display-names")]
+fn cldr_currency_parts(r: &NfResolved, value: f64) -> Option<Vec<(&'static str, String)>> {
+    let code = r.currency.as_deref()?;
+    if r.notation != "standard"
+        || !matches!(
+            r.currency_display.as_str(),
+            "symbol" | "narrowSymbol" | "code"
+        )
+    {
+        return None;
+    }
+    let decimal = NfResolved {
+        style: "decimal".to_string(),
+        ..r.clone()
+    };
+    let mut number = number_parts_builtin(&decimal, value);
+    if let Some((group, decimal)) = super::currency_data::monetary_separators(&r.locale, code) {
+        for (kind, text) in &mut number {
+            match *kind {
+                "group" => *text = group.to_string(),
+                "decimal" => *text = decimal.to_string(),
+                _ => {}
+            }
+        }
+    }
+    // The sign prefix includes its bidi marks (`fa`: LRM, minus, LRM).
+    let signs = number
+        .iter()
+        .take_while(|(kind, _)| matches!(*kind, "minusSign" | "plusSign" | "literal"))
+        .count();
+    let sign: Vec<_> = number.drain(..signs).collect();
+    super::currency_data::pattern_parts(
+        &r.locale,
+        code,
+        &r.currency_display,
+        r.currency_sign == "accounting",
+        sign,
+        number,
+    )
+}
+
 /// Round `(int, frac)` for compact notation. The default compact path resolves
 /// *both* a fraction (max 0) and a significant (1–2) candidate and keeps the more
 /// precise one (roundingPriority `morePrecision`), so e.g. 1.5 stays `1.5` while
@@ -1006,20 +1055,16 @@ fn locale_separators(locale: &str, numbering_system: &str) -> (char, char) {
 
 /// Language-level separator table for builds without CLDR decimal data.
 ///
-/// #7429: this used to be a single `de`-vs-everything-else branch, written when
-/// `de-DE` was the only non-`en` locale under test. Every other locale that
-/// does not group with `,` was therefore wrong, not just French: measured
-/// against Node v26.5.1, `es`/`it`/`pt`/`nl`/`tr` want `.` like German, and
-/// `fr`/`ru`/`pl`/`nb`/`sv`/`fi`/`cs`/`hu`/`uk` group with a SPACE.
+/// #7429: measured against Node v26.5.1, `es`/`it`/`pt`/`nl`/`tr` want `.` like German,
+/// and `fr`/`ru`/`pl`/`nb`/`sv`/`fi`/`cs`/`hu`/`uk` group with a SPACE.
 ///
 /// The space is not one character. `fr-FR` uses U+202F (narrow no-break space)
 /// while `fr-CA` uses U+00A0, which is why the region is consulted for French
 /// and only for French — every other space-grouping locale here is U+00A0 in
 /// CLDR. Getting that wrong is invisible in a terminal and loud in a
-/// byte-for-byte oracle diff, which is exactly how #7429 was found.
+/// byte-for-byte oracle diff.
 ///
-/// Locales absent from the table keep the previous default (`,` and `.`), so
-/// this widens correctness without changing any locale it does not name.
+/// Locales absent from the table get the default (`,` and `.`).
 fn builtin_locale_separators(locale: &str) -> (char, char) {
     const NNBSP: char = '\u{202f}';
     const NBSP: char = '\u{00a0}';

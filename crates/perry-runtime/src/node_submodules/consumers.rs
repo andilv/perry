@@ -4,12 +4,6 @@
 //!
 //! Extracted from `mod.rs` so the parent module stays under the file-size
 //! gate. Pure code movement — no logic changes.
-//!
-//! NOTE: this module keeps its own copies of `raw_ptr_from_value` /
-//! `gc_type_for_ptr` / `object_ptr_from_value` (here returning `*const
-//! ObjectHeader`). The stream/promises module has near-identical helpers with
-//! slightly different signatures; they intentionally live in separate module
-//! scopes so the names don't collide at module root.
 
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -151,7 +145,8 @@ fn is_undefined_value(value: f64) -> bool {
         || JSValue::from_bits(value.to_bits()).is_undefined()
 }
 
-fn raw_ptr_from_value(value: f64) -> usize {
+#[inline]
+pub(crate) fn raw_ptr_from_value(value: f64) -> usize {
     let bits = value.to_bits();
     let jsval = JSValue::from_bits(bits);
     if jsval.is_pointer() || jsval.is_string() || jsval.is_bigint() {
@@ -160,7 +155,8 @@ fn raw_ptr_from_value(value: f64) -> usize {
     0
 }
 
-unsafe fn gc_type_for_ptr(raw: usize) -> Option<u8> {
+#[inline]
+pub(crate) unsafe fn gc_type_for_ptr(raw: usize) -> Option<u8> {
     if raw < crate::gc::GC_HEADER_SIZE + 0x1000 {
         return None;
     }
@@ -174,16 +170,8 @@ unsafe fn gc_type_for_ptr(raw: usize) -> Option<u8> {
 }
 
 fn object_ptr_from_value(value: f64) -> Option<*const ObjectHeader> {
-    let raw = raw_ptr_from_value(value);
-    if raw < 0x10000 || crate::buffer::is_registered_buffer(raw) {
-        return None;
-    }
-    unsafe {
-        if !matches!(gc_type_for_ptr(raw), Some(crate::gc_object_type_pat!())) {
-            return None;
-        }
-    }
-    Some(raw as *const ObjectHeader)
+    unsafe { crate::object::native_call_method::object_ptr_from_value(value) }
+        .map(|p| p as *const ObjectHeader)
 }
 
 fn named_key(bytes: &[u8]) -> *const StringHeader {

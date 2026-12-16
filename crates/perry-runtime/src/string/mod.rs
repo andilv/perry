@@ -285,7 +285,7 @@ pub(crate) use intern::test_evict_interned;
 pub(crate) use intern::IMAGE_ATOM_FLAGS;
 pub(crate) use intern::INTERN_MAX_BYTE_LEN;
 pub(crate) use intern::{
-    agent_atoms_born, atom_colour, atom_for_key, atom_lookup, set_atom_colour,
+    agent_atoms_born, atom_colour, atom_for_key, atom_lookup, program_colour_image, set_atom_colour,
 };
 #[cfg(test)]
 pub(crate) use intern::{test_clear_intern_table, test_init_string_bytes, test_intern_slot_ptr};
@@ -305,7 +305,8 @@ pub use raw::js_string_raw;
 pub(crate) use slice_ops::is_js_whitespace;
 pub use slice_ops::{
     js_string_index_of, js_string_index_of_from, js_string_last_index_of,
-    js_string_last_index_of_from, js_string_slice, js_string_substr, js_string_substring,
+    js_string_last_index_of_from, js_string_slice, js_string_slice_value, js_string_substr,
+    js_string_substr_value, js_string_substring, js_string_substring_value,
     js_string_to_lower_case, js_string_to_upper_case, js_string_trim, js_string_trim_end,
     js_string_trim_start,
 };
@@ -1459,11 +1460,6 @@ pub(crate) fn intern_table_census() -> (usize, usize) {
 
 pub(crate) use iter_object::dispatch_string_iterator_step;
 
-#[cfg(test)]
-pub(crate) use intern::{
-    sabotage_image_storage, test_atom_storage, test_atom_table_names,
-    test_move_atoms_to_image_storage, ImageStorageSabotage,
-};
 pub(crate) use intern::{
     is_program_atom, is_property_atom, property_atom, property_atom_from_value, property_atom_hash,
     prune_property_atoms, scan_property_atoms,
@@ -1475,6 +1471,11 @@ pub(crate) use intern::{
 #[cfg(feature = "external-gc")]
 pub(crate) use intern::{
     native_program_atom_directory_is_empty, reset_native_program_atom_directory,
+};
+#[cfg(test)]
+pub(crate) use intern::{
+    sabotage_image_storage, test_atom_storage, test_atom_table_names,
+    test_move_atoms_to_image_storage, ImageStorageSabotage,
 };
 
 pub(crate) mod byte_scan;

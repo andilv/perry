@@ -1118,7 +1118,7 @@ pub use signal::{js_process_kill, js_util_convert_process_signal_to_exit_code};
 #[path = "os_process_stream_write.rs"]
 mod process_stream_write;
 #[path = "os_process_streams.rs"]
-mod process_streams;
+pub(crate) mod process_streams;
 pub use process_streams::process_stdin_is_owned_here;
 pub(crate) use process_streams::process_stdin_needs_pump;
 pub(crate) use process_streams::refresh_tty_stream_sizes;
@@ -1530,7 +1530,6 @@ pub use os_network::js_os_network_interfaces;
 
 /// Get information about the current user
 /// Returns an object with username, uid, gid, shell, homedir
-/// TODO: Implement properly when dynamic object properties are supported
 #[unsafe(no_mangle)]
 pub extern "C" fn js_os_user_info() -> *mut ObjectHeader {
     js_os_user_info_impl(false)

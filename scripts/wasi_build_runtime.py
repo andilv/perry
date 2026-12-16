@@ -30,7 +30,7 @@ def runtime_features() -> list[str]:
 def bundle_libc(archive: Path, target: str) -> None:
     """Add wasi-sdk's crt1-command.o and libc.a members to a wasip1 archive.
 
-    `perry compile --target wasip1` links with wasm-ld alone, taking the C
+    `perry compile --target wasi --wasi-preview 1` links with wasm-ld alone, taking the C
     start file and libc from the runtime archive, so users need no wasi-sdk.
     Cargo may hand back an archive this already extended; that is a no-op.
     """
@@ -72,6 +72,12 @@ def main() -> int:
     command = ["cargo", "build", "--locked", "--release", "-p", "perry-runtime-static",
                "--target", target, "--no-default-features", "--features", features,
                "--message-format=json-render-diagnostics"]
+    if target == "wasm32-wasip1":
+        # A browser downloads this code (`--target web-runtime`), so it is built
+        # for size. The per-package keys are needed: `[profile.release.package.*]`
+        # in Cargo.toml overrides the profile-wide level.
+        for scope in ("", ".package.perry-runtime", ".package.perry-stdlib"):
+            command += ["--config", f'profile.release{scope}.opt-level="s"']
     # Cargo may legitimately reuse a fresh archive. Observe the target
     # artifact message instead of requiring an mtime change on every build.
     required = {"perry_runtime"}

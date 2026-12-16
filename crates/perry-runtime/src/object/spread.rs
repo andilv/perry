@@ -41,6 +41,46 @@ pub(super) unsafe fn plain_data_key_count(value: f64) -> u32 {
     source_record(value).map_or(0, |(_, _, record)| record.logical_key_count())
 }
 
+/// The own key count of `value` when its shape proves every own key an
+/// enumerable string-keyed data property ([`source_record`]: the
+/// CopyDataProperties proof) and its key list in enumeration order (no
+/// array-index or runtime-internal key name); None for any other value. With
+/// [`plain_data_entry`], a runtime reader walks such an object's entries in
+/// key order without a by-name lookup per key.
+pub(crate) unsafe fn plain_data_len(value: f64) -> Option<u32> {
+    plain_data_record(value).map(|(_, record)| record.logical_key_count())
+}
+
+#[inline]
+unsafe fn plain_data_record(value: f64) -> Option<(*const ObjectHeader, shapes::ShapeRecordRef)> {
+    let (object, _, record) = source_record(value)?;
+    record.keys_in_enumeration_order().then_some((object, record))
+}
+
+/// Entry `position` (key bits, value bits) of a value [`plain_data_len`]
+/// admits, in key order; None when `value` no longer proves plain data or
+/// has fewer keys. The proof is taken again on every call, so a caller holds
+/// no object across its own allocations.
+pub(crate) unsafe fn plain_data_entry(value: f64, position: u32) -> Option<(u64, u64)> {
+    let (object, record) = plain_data_record(value)?;
+    if position >= record.logical_key_count() {
+        return None;
+    }
+    let keys = record.keys() as usize as *const ArrayHeader;
+    let (slots, len) = crate::object::keys_array_dense_slots(keys);
+    if position as usize >= len {
+        return None;
+    }
+    let key = (*slots.add(position as usize)).to_bits();
+    let slot = key_attrs::key_storage_slot(keys, position) as usize;
+    let bits = if slot < record.live_inline_slot_count() as usize {
+        *fields(object).add(slot)
+    } else {
+        js_object_get_field(object, slot as u32).bits()
+    };
+    Some((key, bits))
+}
+
 /// Whether `value` is an ordinary-band object whose shape proves it owns no
 /// symbol-keyed property.
 pub(super) unsafe fn proves_no_symbols(value: f64) -> bool {
@@ -467,7 +507,7 @@ unsafe fn structural(source: f64, tail: u32) -> Option<f64> {
             // slots past the layout's own bound: copy every slot they reach.
             inline.max(overflow::plain_enumerable_strings(table)?)
         };
-        return Some(same_layout(src, id, copied, table, tail));
+        return Some(same_layout(src, id, copied, count, table, tail));
     }
     if record.spread_plain_slots() && table.is_null() && count <= inline {
         return Some(table_born(src, record, count, tail));
@@ -482,15 +522,25 @@ unsafe fn structural(source: f64, tail: u32) -> Option<f64> {
 /// learning object had room for it. So the `tail` room reserved for the
 /// literal's later keys is part of the result's inline bound, and the result
 /// carries the word with that bound, as a keyless birth of that width does.
+/// Room the source already reserves past its `count` keys counts toward that
+/// tail: the bound is `max(inline, count + tail)`, so a self-spread loop
+/// (`st = {...st, k: v}`) mints its word once and then reuses it instead of
+/// growing the bound by `tail` on every step.
 #[inline]
 unsafe fn same_layout(
     src: *const ObjectHeader,
     id: u32,
     inline: u32,
+    count: u32,
     table: *const overflow::Table,
     tail: u32,
 ) -> f64 {
-    let width = birth_width(inline, tail);
+    let bound = if table.is_null() {
+        inline.max(count.saturating_add(tail))
+    } else {
+        inline.saturating_add(tail)
+    };
+    let width = birth_width(bound, 0);
     let size = meta_form_alloc_bytes(width);
     let _suppress;
     let mut raw = if table.is_null() {
@@ -510,10 +560,10 @@ unsafe fn same_layout(
     initialize_slack(object, inline as usize, width);
     if !table.is_null() {
         overflow::clone_plain_into(object, table);
-    } else if tail != 0 {
+    } else if bound != inline {
         // The unpublished result has no root: the bound's mint must not collect.
         let _suppress = crate::gc::GcSuppressScope::new();
-        shapes::publish_object_live_slot_count(object, inline.saturating_add(tail));
+        shapes::publish_object_live_slot_count(object, bound);
     }
     crate::value::js_nanbox_pointer(object as i64)
 }
@@ -656,6 +706,7 @@ fn allocate_fields(count: u32, tail: u32) -> *mut ObjectHeader {
 unsafe fn finish_header(object: *mut ObjectHeader, shape: LayoutWord) -> *mut ObjectHeader {
     (*object).class_id = 0;
     (*object).parent_class_id = shape.0;
+    shapes::log_stamped_shape_keys(shape.0);
     // GC_STORE_AUDIT(INIT): unpublished fresh object has no metadata.
     *crate::meta_slot_of!(crate::meta_obj_runtime_born!(object)) = ptr::null_mut();
     shapes::store_kind::premark_plain_ordinary(object);

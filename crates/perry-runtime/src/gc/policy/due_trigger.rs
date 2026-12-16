@@ -5,9 +5,8 @@
 use super::*;
 
 pub(in crate::gc) fn gc_old_reclaim_debt_bytes(old_in_use: usize, baseline: usize) -> u64 {
-    // #10928: one trigger, shared with `old_reclaim_pressure_due` -- the
-    // absolute first-crossing arm it used to mirror no longer exists, and a
-    // debt computed against a trigger the predicate does not use is exactly
+    // #10928: one trigger, shared with `old_reclaim_pressure_due`: a debt computed
+    // against a trigger the predicate does not use is exactly
     // the #7024 two-predicates-collapse the shared helper exists to prevent.
     let trigger = baseline.saturating_add(super::old_reclaim::old_reclaim_open_bytes(baseline));
     old_in_use.saturating_sub(trigger) as u64
@@ -187,8 +186,7 @@ pub(super) fn gc_budgeted_due_trigger_probe() -> (Option<BudgetedGcTrigger>, boo
 /// ladder of a precise safepoint and of the allocation point's nursery arm:
 /// the open full IS the old reclaim, and the minor these rungs ask for runs
 /// beside it (`minor_in_cycle`).
-pub(super) fn gc_budgeted_young_due_probe() -> (Option<BudgetedGcTrigger>, bool, TriggerWatermark)
-{
+pub(super) fn gc_budgeted_young_due_probe() -> (Option<BudgetedGcTrigger>, bool, TriggerWatermark) {
     const RETIRED: TriggerWatermark = TriggerWatermark::RETIRED;
     // Two separately-scoped arena arms (see `young_scavenge_cap_due` for why
     // they must not share a basis): the adaptive base trigger against the

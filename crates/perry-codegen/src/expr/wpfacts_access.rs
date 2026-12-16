@@ -57,10 +57,12 @@ pub(crate) const WPF_MAYBE_ABSENT: u32 = 8;
 
 /// Kind-mask bits (`perry_wpfacts::KindFact::mask`).
 const K_NUM: u16 = 1;
+/// The contract section's one Boolean bit (`KindFact::mask` folds `false`
+/// into it).
+const K_TRUE: u16 = 4;
+const K_NULL: u16 = 8;
+const K_UNDEF: u16 = 16;
 const K_OBJ: u16 = 128;
-/// Kinds whose values can carry a heap pointer: string, bigint, symbol,
-/// object.
-const K_POINTER: u16 = 2 | 32 | 64 | 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -142,8 +144,32 @@ impl FieldProof {
         self.checked || self.maybe_absent
     }
 
-    pub(crate) fn may_hold_pointer(&self) -> bool {
-        self.kind_mask & K_POINTER != 0
+    /// BARRIER1 (a): no write anywhere puts a heap pointer in the slot. F2 is
+    /// a fact about the SLOT, not the stored value: the union over every
+    /// write of every unit to the field of every object of the class (birth
+    /// stores, later stores, computed-key stores that may name the key), and
+    /// ⊤ (`0xffff`) when an object escapes to code the solver does not see
+    /// (interpreted code, reflection it does not model). A non-definite
+    /// field adds `undefined` (the slot's birth word). The kinds admitted
+    /// are the ones no encoding makes a heap reference: Number (an inline
+    /// double or int32), Boolean, null, undefined. String, BigInt, Symbol
+    /// and object can be heap words; an unknown bit (or 0, no claim
+    /// recorded) is taken as "may".
+    pub(crate) fn slot_pointer_free(&self) -> bool {
+        self.kind_mask != 0 && self.kind_mask & !(K_NUM | K_TRUE | K_NULL | K_UNDEF) == 0
+    }
+
+    /// BARRIER1 (b): the value test a store into the slot needs in front of
+    /// the barrier (see [`super::StoredValue`]).
+    pub(crate) fn stored_value(&self) -> super::StoredValue {
+        let m = self.kind_mask;
+        if m == K_OBJ {
+            super::StoredValue::HeapPointer
+        } else if m & K_OBJ != 0 && m & !(K_OBJ | K_TRUE | K_NULL | K_UNDEF) == 0 {
+            super::StoredValue::ObjectOrPrimitive
+        } else {
+            super::StoredValue::Any
+        }
     }
 
     pub(crate) fn fact_ids(&self, property: &str) -> String {
@@ -330,6 +356,28 @@ pub(crate) fn closed_methods(ctx: &FnCtx<'_>, member: &Expr, property: &str) -> 
             .wpfacts
             .closed_methods
             .contains(&(*byte_offset, property.to_string()))
+}
+
+/// POLYCALL2: the method symbol the facts resolve `property` to for receivers
+/// of class `cid` at the call of `member` (`ElisionFacts::class_method_calls`).
+pub(crate) fn class_method_target<'a>(
+    ctx: &'a FnCtx<'_>,
+    member: &Expr,
+    property: &str,
+    cid: u32,
+) -> Option<&'a str> {
+    let Expr::PropertyGet { byte_offset, .. } = member else {
+        return None;
+    };
+    if ctx.wpfacts_off {
+        return None;
+    }
+    let targets = ctx
+        .wpfacts
+        .class_method_calls
+        .get(&(*byte_offset, property.to_string()))?;
+    let at = targets.binary_search_by_key(&cid, |(c, _)| *c).ok()?;
+    Some(targets[at].1.as_str())
 }
 
 pub(crate) fn receiver_checked(ctx: &FnCtx<'_>, object: &Expr) {
@@ -596,11 +644,57 @@ pub(crate) fn family_slot(
     let at = |keys: &[(crate::layout_families::FamilyKey, u32)]| {
         keys.iter().find(|(k, _)| *k == property).map(|(_, s)| *s)
     };
+    if !facts_chain_is_family_chain(ctx, cid) {
+        return Err("the facts' parent chain differs from the family's");
+    }
     let idx = at(&fam.keys).ok_or("the family layout does not hold the key")?;
     if fam.variants.iter().any(|v| at(&v.keys) != Some(idx)) {
         return Err("a family variant holds the key at another slot");
     }
     Ok(Some(idx))
+}
+
+/// LAYOUT2 (facts-parent check): a family's parent edge comes from syntax
+/// (`layout_families::parents`); the runtime admits a birth on the family
+/// layout only when the class's runtime parent is the layout's, else the
+/// object is born keyless. A direct slot access needs every instance born on
+/// the family, so the facts' parent chain of the class (what the heritage
+/// really evaluates to: `ElisionFacts::class_ancestors`) must be the family's
+/// parent chain. A builtin parent (a reserved id) has no class template, so
+/// it ends the family chain without an entry.
+fn facts_chain_is_family_chain(ctx: &FnCtx<'_>, cid: u32) -> bool {
+    let families = &ctx.program_layouts.families;
+    let mut chain = Vec::new();
+    let mut c = cid;
+    let mut rooted = false;
+    while let Some(fam) = families.get(&c) {
+        let p = fam.parent_class_id;
+        if p == 0 {
+            rooted = true;
+            break;
+        }
+        if p >= 0xFFFF_0000 {
+            break;
+        }
+        if chain.len() > 64 || chain.contains(&p) {
+            return false;
+        }
+        chain.push(p);
+        c = p;
+    }
+    let facts: &[u32] = ctx
+        .wpfacts
+        .class_ancestors
+        .get(&cid)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if rooted {
+        facts == chain.as_slice()
+    } else {
+        // The walk stopped at a builtin parent or at a parent with no family
+        // of its own: the family describes the chain up to it.
+        facts.starts_with(&chain)
+    }
 }
 
 /// `object` is the instance a constructor is initializing: `this` of the

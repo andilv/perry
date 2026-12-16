@@ -707,7 +707,10 @@ impl Model {
         // [[Set]]; an unchecked site keeps the Node treatment.
         if !self.computed_proto_writes
             && self.is_proto_key(key)
-            && self.stores.get(site as usize).is_some_and(|s| s.proto_checked)
+            && self
+                .stores
+                .get(site as usize)
+                .is_some_and(|s| s.proto_checked)
             && !self.own_define_site(site)
         {
             return;
@@ -1129,8 +1132,13 @@ impl Model {
         // check: at a checked site no computed key does (`proto_checked`).
         if (key.is_any()
             && (self.computed_proto_writes
-                || !self.stores.get(site as usize).is_some_and(|s| s.proto_checked))
-            && !num_only && !json_key && self.key_names_known_str(key, "__proto__")
+                || !self
+                    .stores
+                    .get(site as usize)
+                    .is_some_and(|s| s.proto_checked))
+            && !num_only
+            && !json_key
+            && self.key_names_known_str(key, "__proto__")
             || matches!(key, Key::Named(a) if self.is_proto_key(Key::Named(a))))
             && !self.own_define_site(site)
         {
@@ -1569,10 +1577,20 @@ impl Model {
                     // the first instance on, so it adds no key to a layout.
                     let first = matches!(self.toks[t as usize], TokKind::Proto(_))
                         && self.stores[site as usize].proto_first == Some(tm);
+                    // R-STATICNAME: a key the program stores on the class
+                    // object is a key of the class object (its statics), never
+                    // an instance's: the instance layout gains no key
+                    // (`class_writers`). A class object that escaped is held
+                    // by unknown code, which reaches its `prototype` as well
+                    // and may add a key every instance's chain sees: that store
+                    // still counts.
+                    let class_obj = matches!(self.toks[t as usize], TokKind::ClassObj(_))
+                        && !self.escaped.contains_key(&t);
                     if !self.tmpls[tm as usize].birth_keys.contains(&a)
                         && !ctor
                         && !effect
                         && !first
+                        && !class_obj
                     {
                         *self.adds_keys.entry(tm).or_default() += 1;
                         *self.adds_named.entry((tm, a)).or_default() += 1;
@@ -1620,8 +1638,11 @@ impl Model {
                         }
                         w.post.insert((site, key));
                         // A store effect (DECISIONS 188): its defining unit
-                        // opens the key set, performing it.
-                        if !effect {
+                        // opens the key set, performing it. A store into the
+                        // class object adds a key to it, not to an instance
+                        // (R-STATICNAME; `any_writer_objs` bit 2).
+                        let class_obj = bit & 2 != 0 && !self.escaped.contains_key(&t);
+                        if !effect && !class_obj {
                             *self.adds_keys.entry(tm).or_default() += 1;
                         }
                     }

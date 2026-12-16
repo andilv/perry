@@ -72,7 +72,7 @@ pub struct BuildCacheStats {
 // - `target_bundle_section`, `toml_string`, `toml_build_number`,
 //   `package_bundle_id_from_input`, `read_app_metadata`,
 //   `rust_target_triple` → `app_metadata.rs`
-// - `package_name_for_path`, `write_audit_manifest`,
+// - `write_audit_manifest`,
 //   `allowlist_matches`, `write_audit_manifest_logging_failures`
 //   → `audit_manifest.rs`
 
@@ -90,7 +90,7 @@ pub struct CompileArgs {
     /// Input TypeScript file
     pub input: PathBuf,
 
-    /// Output executable name, or a directory for web-runtime (default: dist)
+    /// Output executable name, or a directory for `--target web` (default: dist)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -146,8 +146,10 @@ pub struct CompileArgs {
 
     /// Target platform: ios-simulator, ios, visionos-simulator, visionos,
     /// android, android-x86_64, ios-widget, ios-widget-simulator, watchos-widget,
-    /// watchos-widget-simulator, android-widget, wearos-tile, web, wasm, web-runtime,
-    /// windows, windows-x86_64, windows-aarch64, linux (default: native host).
+    /// watchos-widget-simulator, android-widget, wearos-tile, web, web-legacy
+    /// (`web-runtime` and `wasm` still mean `web`), wasi (WASI 0.2; with
+    /// `--wasi-preview 1` a preview 1 module; `wasip1` is a deprecated spelling
+    /// of that), windows, windows-x86_64, windows-aarch64, linux (default: native host).
     /// See docs/src/cli/flags.md
     /// for the full target table.
     #[arg(long)]
@@ -308,9 +310,20 @@ pub struct CompileArgs {
     pub type_check: bool,
 
     /// Minify and obfuscate JavaScript output (name mangling + whitespace removal).
-    /// Automatically enabled for --target web.
+    /// `perry run web-legacy` enables it; no effect for --target web.
     #[arg(long)]
     pub minify: bool,
+
+    /// The WASI preview `--target wasi` builds: `2` (default) is a WASI 0.2
+    /// component, `1` a preview 1 core module.
+    #[arg(long, value_name = "1|2", value_parser = ["1", "2"])]
+    pub wasi_preview: Option<String>,
+
+    /// Also write a Brotli copy (`<file>.br`, quality 11) of each file of a
+    /// `--target web` page, for a host that serves precompressed files.
+    /// Slow: seconds to tens of seconds per build.
+    #[arg(long)]
+    pub brotli: bool,
 
     /// Enable compile-time feature flags (comma-separated).
     /// Each feature becomes a `__feature_NAME__` constant (0 or 1) for dead-code elimination.
@@ -329,7 +342,7 @@ pub struct CompileArgs {
     pub geisterhand_port: Option<u16>,
 
     /// Backward-compat alias — auto-optimization is on by default and
-    /// already does what this flag used to do (and more). Setting it has
+    /// already does everything this flag would (and more). Setting it has
     /// no effect on the resulting binary; kept so existing scripts don't
     /// break.
     #[arg(long, hide = true)]
@@ -556,10 +569,10 @@ pub struct CompileArgs {
 
     /// #5245 — strict-unimplemented mode. Fail the build at compile time if any
     /// recognized-but-unimplemented node/stdlib API is referenced (the
-    /// historical `#463` behavior). By default such a reference is instead
+    /// `#463` behavior). By default such a reference is instead
     /// compiled to a value that throws a descriptive `Error` only if reached
     /// (so a `try/catch`-guarded probe — e.g. `safer-buffer`'s
-    /// `process.binding('buffer')` — no longer blocks the build), and is listed
+    /// `process.binding('buffer')` — does not block the build), and is listed
     /// in the same end-of-build notice as deferred eval / dynamic-import sites.
     /// Also settable via the broad `"perry": { "strict": true }` in
     /// package.json or perry.toml. `PERRY_ALLOW_UNIMPLEMENTED=1` forces this off.
@@ -790,12 +803,29 @@ pub struct CompilationContext {
     /// the clock; `uses_perf_hooks` records every other `performance` use.
     pub(crate) uses_performance_now: bool,
     pub(crate) uses_os: bool,
+    /// Some module can hold a stdio stream as a value (K-B1
+    /// R-STDIO-VALUE-REACH, `perry_hir::stdio_reach`): the static half of
+    /// `optimized_libs::links_process_stdio`.
+    pub(crate) reaches_process_stdio: bool,
     pub(crate) uses_messaging: bool,
     pub(crate) uses_event_target: bool,
     /// The program may read `navigator` / `Navigator` (named, or through an
     /// escaped global object): `Navigator.prototype` gets its getters.
     pub(crate) uses_navigator: bool,
     pub(crate) uses_typedarray: bool,
+    /// An import of anything but local files and `perry/ui` can hand the
+    /// program values whose kind its source never names.
+    pub(crate) has_opaque_imports: bool,
+    /// The source names `Promise` or has an `async` form, `await` or `import()`.
+    pub(crate) uses_promises: bool,
+    /// The source can obtain an iterator object: a generator, or a member or
+    /// global that returns one.
+    pub(crate) uses_iterators: bool,
+    /// The source names a `String.prototype` method that a dynamic receiver
+    /// can reach, or reflects on a prototype.
+    pub(crate) uses_string_methods: bool,
+    /// The source names a `Map`, `Set` or weak collection.
+    pub(crate) uses_collections: bool,
     /// `new URL("<script>", import.meta.url)` targets not yet accepted.
     pub(crate) worker_url_candidates: Vec<super::collect_modules::worker_url::WorkerUrlCandidate>,
     /// Accepted URL-literal targets, linked once collection ends.
@@ -830,8 +860,11 @@ pub struct CompilationContext {
     /// destructive Phase-2 ArkUI harvest (see `harmonyos_index_ets`) — UI
     /// is rendered declaratively from the emitted `.ets`, not via FFIs.
     pub needs_ui: bool,
-    /// Only a complete web-runtime HIR proof may discharge UI as a pattern producer.
+    /// Only a complete web HIR proof may discharge UI as a pattern producer.
     pub(crate) web_dom_is_closed: bool,
+    /// `--target web` program that calls a `declare function`.
+    #[cfg_attr(not(feature = "target-wasi"), allow(dead_code))]
+    pub(crate) web_ffi: bool,
     /// HarmonyOS Phase 2: ArkUI source harvested from the entry module's
     /// `App({body: ...})` call by `perry-codegen-arkts::emit_index_ets`.
     /// `Some(...)` means the link path can skip the perry-ui-* lib (UI
@@ -1199,6 +1232,10 @@ pub struct CompilationContext {
     /// `lookup` / `resolve*` / `reverse`; programs without it keep those FFIs
     /// out of the link (see `js_dns_install_exports`).
     pub uses_dns: bool,
+    /// Unresolved static imports the module walk found, one line each
+    /// (specifier, importing `file:line`, places searched). The walk fails
+    /// with all of them at its end (`collect_modules::unresolved`).
+    pub unresolved_imports: std::collections::BTreeSet<String>,
     /// Whether `perry/thread` is imported. When true, the runtime must
     /// keep `panic = "unwind"` so that worker-thread panics translate to
     /// promise rejections via `catch_unwind` in `perry-runtime/src/thread.rs`
@@ -1267,6 +1304,9 @@ pub struct CompilationContext {
     /// The program's CommonJS closed-world fact (`cjs_link`), decided once
     /// every module is collected; `false` until then.
     pub cjs_closed: bool,
+    /// For each module that reads imported `const`s as literals, the modules
+    /// they are from, with one such binding each (`import_consts`).
+    pub imported_const_owners: BTreeMap<PathBuf, BTreeMap<PathBuf, String>>,
     /// Extra perry-stdlib Cargo features the codegen-side FFI registry
     /// (`perry-codegen::ext_registry`) recorded during compilation.
     /// Populated by the drain right before `build_optimized_libs` from
@@ -1335,8 +1375,7 @@ pub struct CompilationContext {
     pub allow_dynamic_stdlib_packages: HashSet<String>,
     /// Source files that imported a JavaScript module the resolver can
     /// only evaluate through a runtime JS engine. This Perry build is
-    /// V8-free — the `perry-jsruntime` runtime was removed — so a
-    /// non-empty list fails the build with a diagnostic naming the
+    /// V8-free, so a non-empty list fails the build with a diagnostic naming the
     /// offending file(s). Records canonical paths; the owning package
     /// name (for `node_modules/<pkg>/...` files) is derived at
     /// diagnostic-emission time. Empty until `collect_modules` runs.
@@ -1433,8 +1472,7 @@ pub struct CompilationContext {
     /// binary" surface a two-key opt-in.
     pub allow_compile_packages: Vec<String>,
     /// #2309: tree-shaking / dead-code elimination enabled for this build.
-    /// Off (default) ⇒ behaviour is byte-identical to pre-#2309: no refusal
-    /// deferral, no reachability prune, no `process.env` define-folding.
+    /// Off (default): no refusal deferral, no reachability prune, no `process.env` define-folding.
     /// Sources (any enables): `PERRY_TREE_SHAKE=1` env, or
     /// `perry.experiments.treeShake: true` in the host `package.json`.
     pub tree_shake: bool,
@@ -1606,10 +1644,16 @@ impl CompilationContext {
             uses_perf_hooks: false,
             uses_performance_now: false,
             uses_os: false,
+            reaches_process_stdio: false,
             uses_messaging: false,
             uses_event_target: false,
             uses_navigator: false,
             uses_typedarray: false,
+            has_opaque_imports: false,
+            uses_promises: false,
+            uses_iterators: false,
+            uses_string_methods: false,
+            uses_collections: false,
             worker_url_candidates: Vec::new(),
             worker_url_accepted: Vec::new(),
             worker_url_entries: Vec::new(),
@@ -1621,6 +1665,7 @@ impl CompilationContext {
             native_browser_code_type: None,
             needs_ui: false,
             web_dom_is_closed: false,
+            web_ffi: false,
             harmonyos_index_ets: None,
             needs_plugins: false,
             needs_stdlib: false,
@@ -1716,6 +1761,7 @@ impl CompilationContext {
             uses_dynamic_native_constants: false,
             uses_upgrade_to_tls: false,
             uses_dns: false,
+            unresolved_imports: Default::default(),
             needs_thread: false,
             cross_module_class_field_types: Default::default(),
             patched_builtins: Default::default(),
@@ -1730,6 +1776,7 @@ impl CompilationContext {
             cjs_support_path: None,
             cjs_support_keys: Vec::new(),
             cjs_closed: false,
+            imported_const_owners: BTreeMap::new(),
             extra_stdlib_features: BTreeSet::new(),
             // #5263: default-allow dynamic stdlib member access. Dynamic
             // `fs[name]` over the *linked* namespace can only select among

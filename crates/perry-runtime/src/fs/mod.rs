@@ -229,6 +229,9 @@ mod embedded_fd_tests;
 #[cfg(all(test, unix))]
 #[path = "fd_adopt_tests.rs"]
 mod fd_adopt_tests;
+#[cfg(all(test, unix))]
+#[path = "file_mode_tests.rs"]
+mod file_mode_tests;
 
 pub(crate) fn scan_fs_handle_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     scan_filehandle_roots_mut(visitor);
@@ -386,14 +389,11 @@ pub(crate) fn is_fs_filehandle_value(value: f64) -> bool {
 ///
 /// # Why the tag test is load-bearing (#8122)
 ///
-/// This used to accept ANY non-finite value with a plausible payload, so
-/// `string_value(options)` in `mkdir_mode_from_options` read a `StringHeader`
-/// off the OPTIONS OBJECT: `byte_len` at +4 aliased `ObjectHeader::class_id`,
-/// which for an object literal is a small number, so the misread was a
-/// harmless one-byte garbage string that `parse_mode_string` rejected. #8113
-/// moved the ShapeId to +4 (`0x8000_0000` and up), the same misread became a
-/// 2 GB `from_utf8_lossy`, and every `fs.mkdirSync(dir, { recursive: true })`
-/// segfaulted (`test_gap_fs_fd_2749` and both `fs_errprop` gap tests). A
+/// Accepting ANY non-finite value with a plausible payload would let
+/// `string_value(options)` in `mkdir_mode_from_options` read a `StringHeader` off the
+/// OPTIONS OBJECT: `byte_len` at +4 aliases the ShapeId (`0x8000_0000` and up), a 2 GB
+/// `from_utf8_lossy` that segfaults every `fs.mkdirSync(dir, { recursive: true })`
+/// (`test_gap_fs_fd_2749` and both `fs_errprop` gap tests). A
 /// pointer read must be preceded by the tag that says what it points at.
 #[inline]
 fn extract_string_ptr(value: f64) -> *const StringHeader {
@@ -722,9 +722,8 @@ pub extern "C" fn js_fs_append_file_sync(path_value: f64, content_value: f64) ->
 /// sync FFI can throw it, the callback form can pass it as `err`, and
 /// `fs/promises.appendFile` can reject with it.
 ///
-/// #9421: every one of those three surfaces used to read a `0`/`1` status
-/// that the callers dropped on the floor, so a failing append was reported
-/// as a *success*. The visible cost was in claude-code: its session writer is
+/// #9421: every one of those three surfaces must see the failure, not a `0`/`1` status the
+/// callers drop, which reports a failing append as a *success*. claude-code's session writer is
 ///
 /// ```js
 /// try { await appendFile(p, chunk) }
@@ -732,9 +731,7 @@ pub extern "C" fn js_fs_append_file_sync(path_value: f64, content_value: f64) ->
 /// ```
 ///
 /// and it relies on the first append rejecting with ENOENT to learn that the
-/// transcript directory does not exist yet. Under Perry the promise resolved,
-/// the recovery arm never ran, and every queued transcript record was
-/// silently discarded.
+/// transcript directory does not exist yet.
 pub(crate) unsafe fn js_fs_append_file_result(
     path_value: f64,
     content_value: f64,
@@ -832,28 +829,43 @@ fn parse_mode_string(s: &str) -> Option<u32> {
         .or_else(|| s.parse::<u32>().ok())
 }
 
-fn mkdir_mode_from_options(options_value: f64) -> Option<u32> {
-    let value = crate::value::JSValue::from_bits(options_value.to_bits());
-    if value.is_number() && options_value.is_finite() {
-        return Some(options_value as u32);
+/// node `parseFileMode(value, name)`: nullish is the default, an octal
+/// string or a uint32 is the mode, and anything else throws node's error.
+fn parse_file_mode(value: f64, name: &str) -> Option<u32> {
+    let jv = crate::value::JSValue::from_bits(value.to_bits());
+    if jv.is_undefined() || jv.is_null() {
+        return None;
     }
-    if let Some(s) = string_value(options_value) {
-        return parse_mode_string(&s);
+    let Some(s) = string_value(value) else {
+        return Some(crate::validators::validate_uint32(value, name));
+    };
+    if s.is_empty() || !s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        crate::validators::throw_invalid_arg_value(
+            name,
+            "must be a 32-bit unsigned integer or an octal string",
+            &format!("'{s}'"),
+        );
     }
-    unsafe {
-        if let Some(mode) = options_field_value(options_value, b"mode") {
-            let bits = mode.bits();
-            let mode_value = crate::value::JSValue::from_bits(bits);
-            let v = f64::from_bits(bits);
-            if mode_value.is_number() && v.is_finite() {
-                return Some(v as u32);
-            }
-            if let Some(s) = options_string_field(options_value, b"mode") {
-                return parse_mode_string(&s);
-            }
-        }
+    let octal = s.bytes().fold(0.0, |n, b| n * 8.0 + f64::from(b - b'0'));
+    Some(crate::validators::validate_uint32(octal, name))
+}
+
+/// node mkdir: a bare number or string is the `mode` argument; an options
+/// object carries it as `field_name` (`options.mode`, or `mode` for
+/// `fs.promises.mkdir`).
+fn mkdir_mode_from_options(options_value: f64, field_name: &str) -> Option<u32> {
+    let jv = crate::value::JSValue::from_bits(options_value.to_bits());
+    if jv.is_number() || string_value(options_value).is_some() {
+        return parse_file_mode(options_value, "mode");
     }
-    None
+    let mode = unsafe { options_field_value(options_value, b"mode") }?;
+    // `mkdirSync`/`mkdir` call `parseFileMode(options.mode, 'options.mode')`
+    // without a default, so `null` coalesces to `undefined` and throws;
+    // `fs.promises.mkdir` passes `0o777` and keeps the default.
+    if mode.is_null() && field_name == "options.mode" {
+        crate::validators::validate_uint32(f64::from_bits(crate::value::TAG_UNDEFINED), field_name);
+    }
+    parse_file_mode(f64::from_bits(mode.bits()), field_name)
 }
 
 /// `mode` for a `writeFile` / `appendFile` options argument.
@@ -902,21 +914,6 @@ pub(crate) fn write_mode_option_valid(options_value: f64) -> bool {
     }
 }
 
-fn apply_dir_mode(path: &str, mode: Option<u32>) {
-    let Some(mode) = mode else {
-        return;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-    }
-}
-
 /// Create a directory synchronously (no options: never recursive, so the
 /// result is always undefined; codegen discards the status).
 #[unsafe(no_mangle)]
@@ -957,6 +954,7 @@ fn mkdirp_first_created(path: &str) -> Option<String> {
 pub(crate) unsafe fn js_fs_mkdir_result(
     path_value: f64,
     options_value: f64,
+    mode_field_name: &str,
 ) -> Result<Option<String>, crate::error::CoreError> {
     validate::validate_path("path", path_value);
     validate::validate_mkdir_options(options_value);
@@ -965,18 +963,23 @@ pub(crate) unsafe fn js_fs_mkdir_result(
         None => validate::throw_invalid_path_arg("path", path_value),
     };
     let recursive = options_bool_field(options_value, b"recursive");
-    let mode = mkdir_mode_from_options(options_value);
-    let (result, first) = if recursive {
-        let first = mkdirp_first_created(&path_str);
-        (fs::create_dir_all(&path_str), first)
+    let mode = mkdir_mode_from_options(options_value, mode_field_name);
+    let first = if recursive {
+        mkdirp_first_created(&path_str)
     } else {
-        (fs::create_dir(&path_str), None)
+        None
     };
-    match result {
-        Ok(_) => {
-            apply_dir_mode(&path_str, mode);
-            Ok(first)
-        }
+    // `mkdir(2)` takes the mode, so the umask applies and every directory a
+    // recursive call creates gets it; an existing directory keeps its own.
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(mode & 0o7777);
+    }
+    match builder.create(crate::agent_state::os_path_str(&path_str)) {
+        Ok(()) => Ok(first),
         Err(err) => Err(fs_error(&err, "mkdir", &path_str)),
     }
 }
@@ -997,7 +1000,7 @@ crate::realm_decl! { "node:fs.mkdirSync", effects = { path(arg(0)); reads(field(
 #[unsafe(no_mangle)]
 pub extern "C" fn js_fs_mkdir_sync_options(path_value: f64, options_value: f64) -> f64 {
     unsafe {
-        match js_fs_mkdir_result(path_value, options_value) {
+        match js_fs_mkdir_result(path_value, options_value, "options.mode") {
             Ok(first) => mkdir_result_value(first),
             Err(err) => crate::exception::throw_core(err),
         }
@@ -1102,8 +1105,7 @@ pub extern "C" fn js_fs_chmod_sync(path_value: f64, mode: f64) -> i32 {
 
 /// Read a file synchronously as binary and return a Buffer (binary-safe, works for PNG etc.)
 /// Returns a *mut BufferHeader on success and throws a Node-shaped fs error on
-/// failure, like the string form (#10452 — it used to return null, which the
-/// callers surfaced as `null`/`undefined`). Accepts NaN-boxed string path.
+/// failure, like the string form (#10452). Accepts NaN-boxed string path.
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn js_fs_read_file_binary(
     path_value: f64,
@@ -1611,7 +1613,7 @@ pub extern "C" fn js_fs_copy_file_sync(from_value: f64, to_value: f64) -> i32 {
 /// with `code`/`syscall: "copyfile"`/`path`/`dest`. Preserves the explicit
 /// `COPYFILE_EXCL` destination-exists `EEXIST` case while also surfacing
 /// generic copy failures such as a missing source or destination parent
-/// (#2737) that previously collapsed to a silent no-op.
+/// (#2737).
 pub(crate) unsafe fn js_fs_copy_file_result(
     from_value: f64,
     to_value: f64,
@@ -2018,7 +2020,7 @@ pub(crate) use utimes::*;
 /// Core hard-`link` op. Returns `Ok(())` or a NaN-boxed Node-shaped fs error
 /// with `code`/`syscall: "link"`/`path`/`dest`. Surfaces missing-source
 /// (ENOENT), missing-destination-parent (ENOENT), and existing-destination
-/// (EEXIST) failures that previously collapsed to a silent no-op (#2738).
+/// (EEXIST) failures (#2738).
 pub(crate) unsafe fn js_fs_link_result(
     from_value: f64,
     to_value: f64,

@@ -1,27 +1,20 @@
 //! Timer support for `setTimeout` / `setInterval` / `setImmediate`.
 //!
-//! turnloop P3 replaced the three process-global `Mutex<Vec<_>>` queues this
-//! module used to keep with **one store per JS agent** (`timer/store.rs`): a
-//! slab plus two `(deadline, seq)` min-heaps and a FIFO check queue. What that
-//! removed:
+//! One store per JS agent (`timer/store.rs`) holds the timers: a slab plus two
+//! `(deadline, seq)` min-heaps and a FIFO check queue.
 //!
-//! - **the full-queue scans.** Every tick, deadline computation and liveness
-//!   question walked all three queues filtering on owner, `cleared` and ref
-//!   state. Insert, cancel and expiry are now O(log n), and the earliest
-//!   deadline is the heap root.
-//! - **the owner filter.** Partitioning by agent *is* the filter: `owns(owner)`
-//!   is exactly `owner == current_agent()` (`agent.rs`), so selecting the
-//!   calling agent's partition answers the same question structurally. Android's
-//!   split — TypeScript on the `perry-native` thread, the pump on the UI thread
-//!   — still works, because both resolve to `PRIMARY_AGENT`.
-//! - **the detached expiry batch.** The phases (`timer/phases.rs`) pop one entry
-//!   at a time, so #8036's batch-wide rooting is gone and a `clearTimeout` from
-//!   inside a sibling's callback cancels its target — which is what Node does
-//!   (measured against 26.5.1).
-//! - **the tombstones.** A cancelled entry leaves the heap immediately
-//!   (DESIGN D6), rather than surviving as a `cleared` flag until the next scan.
+//! - Insert, cancel and expiry are O(log n), and the earliest deadline is the heap root.
+//! - Partitioning by agent is the owner filter: `owns(owner)` is exactly
+//!   `owner == current_agent()` (`agent.rs`), so selecting the calling agent's partition
+//!   answers the same question structurally. Android's split (TypeScript on the
+//!   `perry-native` thread, the pump on the UI thread) works because both resolve to
+//!   `PRIMARY_AGENT`.
+//! - The phases (`timer/phases.rs`) pop one entry at a time, so a `clearTimeout` from
+//!   inside a sibling's callback cancels its target, which is what Node does (measured
+//!   against 26.5.1).
+//! - A cancelled entry leaves the heap immediately (DESIGN D6); there is no `cleared` flag.
 //!
-//! The store is still process-global and `Mutex`-protected rather than
+//! The store is process-global and `Mutex`-protected rather than
 //! thread-local, because a pump thread acting for an agent must reach that
 //! agent's timers (the Android case above).
 //!
@@ -160,12 +153,11 @@ fn should_run_unref_promise_timers() -> bool {
 
 // ── The legacy per-class tick entries ───────────────────────────────────────
 //
-// P3 merged the three expiry-ordered queues into one heap, so "run the promise
-// timers", "run the callback timers" and "run the intervals" are no longer
-// separable: an interval and a timeout that are both due must interleave by
-// deadline (Node walks one ordered structure; measured). These three exported
-// symbols therefore all drive the same timers phase — the first call in a round
-// does the work and the others find nothing due, which is exactly what a host
+// All timers sit in one deadline-ordered heap, so "run the promise timers", "run the
+// callback timers" and "run the intervals" are not separable: an interval and a timeout
+// that are both due must interleave by deadline (Node walks one ordered structure; measured).
+// These three exported symbols therefore all drive the same timers phase — the first call in a
+// round does the work and the others find nothing due, which is exactly what a host
 // that calls all three in sequence already expected.
 //
 // `js_callback_timer_tick` additionally runs the check phase, because the
@@ -434,8 +426,8 @@ pub(crate) use handle_object::{scan_timer_prototype_roots_mut, try_timer_method_
 use handle_object::{timer_handle_id, timer_object};
 // #9202: `timer_handle_parts` is the ONE brand-checked decoder from a JS timer
 // handle to its registry id, and `process.ref`/`process.unref`
-// (`process/env_misc.rs`) need it in a lib build too — re-deriving the decode
-// there is what let a stale pre-#340/#341 copy survive in the first place.
+// (`process/env_misc.rs`) need it in a lib build too, and a second copy of the decode
+// would drift from this one.
 // Unconditional is safe: that consumer exists in every cfg, so this is never an
 // unused import. `TIMEOUT_CLASS_ID` still has no lib-build consumer and stays
 // test-gated.
@@ -474,28 +466,6 @@ fn timer_handle_value(id: i64) -> f64 {
     crate::value::js_nanbox_pointer(id)
 }
 
-fn with_timer_uncaught_trap<F: FnOnce()>(f: F) {
-    let mut f = Some(f);
-    // The body runs under the trap shim (`exception::trap`). Loop shape: a
-    // throw from the timer callback lands in the trap, and the uncaught path
-    // then runs under the NEXT `trap`. A throw out of an 'uncaughtException'
-    // listener ends the process there (exit 7), so the loop runs at most twice.
-    loop {
-        let completed = crate::exception::trap(|| {
-            if let Some(f) = f.take() {
-                f();
-            } else {
-                let exc = crate::exception::js_get_exception();
-                crate::exception::js_clear_exception();
-                crate::os_hook_slots::emit_process_uncaught_exception(exc);
-            }
-        });
-        if completed.is_some() {
-            break;
-        }
-    }
-}
-
 fn call_timer_callback(
     id: i64,
     callback: i64,
@@ -512,7 +482,7 @@ fn call_timer_callback(
     let this_handle = scope.root_nanbox_f64(timer_handle_value(id));
     let a = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&arg_handles);
     let cb = callback_handle.get_raw_const_ptr::<crate::closure::ClosureHeader>();
-    with_timer_uncaught_trap(|| unsafe {
+    crate::exception::with_uncaught_trap(|| unsafe {
         crate::closure::js_closure_call_array(
             cb as i64,
             crate::closure::JsThis::from_f64(this_handle.get_nanbox_f64()),
@@ -558,7 +528,7 @@ fn call_timer_callback_entry(
         }
     };
     let this_handle = scope.root_nanbox_f64(receiver);
-    with_timer_uncaught_trap(|| {
+    crate::exception::with_uncaught_trap(|| {
         let a = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&arg_handles);
         let cb = callback_handle.get_raw_const_ptr::<crate::closure::ClosureHeader>();
         unsafe {
@@ -851,8 +821,7 @@ fn schedule_callback_timer(
 /// timer and returns its handle object. The handle is built BEFORE the
 /// async_hooks `init` fires and is the `resource` that hook receives, so
 /// `init(id, "Timeout", trigger, resource)`'s `resource === setTimeout(...)`,
-/// as in Node (#11583). It used to be a pointer-tagged raw timer id, with a
-/// second, distinct object minted for the caller afterwards.
+/// as in Node (#11583).
 fn schedule_js_timer(
     callback: i64,
     delay_ms: f64,

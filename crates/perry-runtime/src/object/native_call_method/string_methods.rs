@@ -1,6 +1,56 @@
 use super::*;
+use crate::feature_hooks::Hook;
+
+pub(super) type Dispatch = unsafe fn(
+    &crate::gc::RuntimeHandleScope,
+    &crate::gc::RuntimeHandle,
+    &[crate::gc::RuntimeHandle],
+    f64,
+    &str,
+    *const i8,
+    usize,
+    *const f64,
+    usize,
+) -> Option<f64>;
+
+/// perry installs string dispatch unless no dynamic receiver can name a string
+/// method (`optimized_libs::features`); without it a `String.prototype`
+/// function reached anyway throws a `TypeError`.
+static DISPATCH: Hook<Dispatch> = Hook::empty();
+
+pub(crate) fn install() {
+    crate::perry_install_once!({
+        DISPATCH.set(dispatch_installed);
+    });
+}
 
 pub(super) unsafe fn dispatch_string(
+    root_scope: &crate::gc::RuntimeHandleScope,
+    object_handle: &crate::gc::RuntimeHandle,
+    arg_handles: &[crate::gc::RuntimeHandle],
+    object: f64,
+    method_name: &str,
+    method_name_ptr: *const i8,
+    method_name_len: usize,
+    args_ptr: *const f64,
+    args_len: usize,
+) -> Option<f64> {
+    DISPATCH.get().and_then(|dispatch| {
+        dispatch(
+            root_scope,
+            object_handle,
+            arg_handles,
+            object,
+            method_name,
+            method_name_ptr,
+            method_name_len,
+            args_ptr,
+            args_len,
+        )
+    })
+}
+
+unsafe fn dispatch_installed(
     root_scope: &crate::gc::RuntimeHandleScope,
     object_handle: &crate::gc::RuntimeHandle,
     arg_handles: &[crate::gc::RuntimeHandle],
@@ -151,16 +201,25 @@ pub(super) unsafe fn dispatch_string(
                     return Some(f64::from_bits(JSValue::string_ptr(exported).bits()));
                 }
                 "equals" if crate::buffer::asymmetric_key_meta(s_ptr as usize).is_some() => {
-                    if args_len == 0 || args_ptr.is_null() {
+                    let other = if args_len == 0 || args_ptr.is_null() {
+                        f64::from_bits(crate::value::TAG_UNDEFINED)
+                    } else {
+                        unsafe { *args_ptr }
+                    };
+                    let other_addr = crate::value::addr_class::object_ref_addr(other);
+                    if other_addr != 0 && crate::buffer::is_secret_key(other_addr) {
                         return Some(f64::from_bits(JSValue::bool(false).bits()));
                     }
-                    let other = unsafe { *args_ptr };
                     let other_ptr = crate::value::js_get_string_pointer_unified(other)
                         as *const crate::StringHeader;
                     if other_ptr.is_null()
                         || crate::buffer::asymmetric_key_meta(other_ptr as usize).is_none()
                     {
-                        return Some(f64::from_bits(JSValue::bool(false).bits()));
+                        crate::validators::throw_invalid_arg_type(
+                            "otherKeyObject",
+                            "an instance of KeyObject",
+                            other,
+                        );
                     }
                     let eq = crate::string::js_string_equals(s_ptr, other_ptr) != 0;
                     return Some(f64::from_bits(JSValue::bool(eq).bits()));
@@ -357,10 +416,8 @@ pub(super) unsafe fn dispatch_string(
                     // ToNumber(position) — the second observable coercion, AFTER
                     // ToString(searchString) (§22.1.3.9/§22.1.3.11 step order): a
                     // `{ valueOf }` position runs user code and its throw
-                    // propagates (test262 lastIndexOf S15.5.4.8_A4_T2 —
-                    // previously `lastIndexOf` passed the raw NaN-boxed value,
-                    // which read as NaN and silently meant "search from the
-                    // end"). `arg_i32` routes through the same `ToNumber`;
+                    // propagates (test262 lastIndexOf S15.5.4.8_A4_T2). `arg_i32` routes through the same
+                    // `ToNumber`;
                     // `lastIndexOf` keeps the raw f64 because its NaN → end /
                     // clamping semantics live in the `_from` helper.
                     let pos_num = match method_name {

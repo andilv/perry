@@ -1283,6 +1283,10 @@ const MODULE_NAMESPACE_KEYS: &[&[u8]] = &[
 ];
 
 pub(crate) fn native_module_enumerable_keys(module_name: &str) -> Option<&'static [&'static [u8]]> {
+    super::global_hooks::KEYS.get()?(module_name)
+}
+
+pub(super) fn installed_enumerable_keys(module_name: &str) -> Option<&'static [&'static [u8]]> {
     let module_name = normalize_native_module_alias(module_name);
     match module_name {
         "fs" => Some(FS_NAMESPACE_EXPORT_KEYS),
@@ -1522,8 +1526,7 @@ pub(crate) fn native_module_enumerable_keys(module_name: &str) -> Option<&'stati
         // These keys are only enumerated for an existing http2 namespace object,
         // which only exists after a `node:http2` import installs the tables.
         "http2" | "http2.constants" => crate::module_hooks::http2_keys(module_name),
-        // #3906: native-module default/namespace objects previously enumerated
-        // only the internal `__module__` sentinel. List each module's supported
+        // #3906: native-module default/namespace objects list each module's supported
         // export surface (the same set the api-manifest / docs / DTS expose and
         // that `hasOwnProperty` / named imports agree on) so `Object.keys(mod)`
         // matches Node. tty / perf_hooks / util.types are byte-identical to
@@ -1683,6 +1686,12 @@ pub(crate) fn zlib_readonly_property_enumerability(module_name: &str, key: &str)
 }
 
 pub(crate) fn native_module_has_enumerable_key(module_name: &str, key: &str) -> bool {
+    super::global_hooks::HAS_KEY
+        .get()
+        .is_some_and(|test| test(module_name, key))
+}
+
+pub(super) fn installed_has_enumerable_key(module_name: &str, key: &str) -> bool {
     if super::native_namespace_member_absent(module_name, key) {
         return false;
     }

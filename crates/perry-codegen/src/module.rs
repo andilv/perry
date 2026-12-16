@@ -388,7 +388,8 @@ impl LlModule {
         // the audited memory contracts (#6082); see `helper_decl_attrs`. The
         // lookup is name-keyed here in the single declaration funnel so
         // every declaration path agrees on the attributes.
-        let attrs = helper_decl_attrs(&self.gc_effects(), name);
+        let attrs = crate::web_ffi::declaration_attrs(name)
+            .unwrap_or_else(|| helper_decl_attrs(&self.gc_effects(), name).to_string());
         self.declarations.push((
             name.to_string(),
             format!("declare {} @{}({}){}", return_type, name, param_str, attrs),
@@ -896,7 +897,8 @@ impl LlModule {
     /// A `weak` definition: another object's strong definition replaces it at
     /// link (CTEVAL: the image unit's module globals and attach flags).
     pub fn add_weak_global(&mut self, name: &str, ty: LlvmType, init: &str) {
-        self.globals.push(format!("@{name} = weak global {ty} {init}"));
+        self.globals
+            .push(format!("@{name} = weak global {ty} {init}"));
     }
 
     pub fn add_external_global(&mut self, name: &str, ty: LlvmType) {
@@ -1336,16 +1338,7 @@ impl LlModule {
             HashSet::new()
         };
 
-        // Skip any `declare` whose name is also `define`d in this module —
-        // LLVM rejects declare+define for the same symbol.
-        let defined: HashSet<&str> = funcs.iter().map(|f| f.name.as_str()).collect();
-        for (name, decl) in &self.declarations {
-            if defined.contains(name.as_str()) {
-                continue;
-            }
-            ir.push_str(decl);
-            ir.push('\n');
-        }
+        let declares_at = ir.len();
         if crate::codegen::helpers::native_stack_roots_enabled() {
             push_statepoint_declarations(&mut ir);
         }
@@ -1358,7 +1351,27 @@ impl LlModule {
 
         self.push_metadata(&mut ir);
 
+        let mut referenced = HashSet::new();
+        collect_symbol_refs(&ir, &mut referenced);
+        ir.insert_str(declares_at, &self.referenced_declares(&referenced, &funcs));
+
         ir
+    }
+
+    /// The `declare` lines of a module rendered as one unit: the names its text
+    /// refers to, as in [`Self::codegen_unit_parts`]. The whole list (~4,600
+    /// runtime functions) would be parsed by LLVM in every module. A name
+    /// `define`d here is left out, since LLVM rejects declare+define.
+    fn referenced_declares(&self, referenced: &HashSet<String>, funcs: &[&LlFunction]) -> String {
+        let defined: HashSet<&str> = funcs.iter().map(|f| f.name.as_str()).collect();
+        let mut declares = String::new();
+        for (name, decl) in &self.declarations {
+            if !defined.contains(name.as_str()) && referenced.contains(&format!("@{name}")) {
+                declares.push_str(decl);
+                declares.push('\n');
+            }
+        }
+        declares
     }
 
     /// Emit the `!0`/buffer-alias metadata tail. Factored out of [`to_ir`]

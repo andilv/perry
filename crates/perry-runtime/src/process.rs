@@ -23,9 +23,8 @@ mod exec_env;
 mod metadata_values;
 pub(crate) use env_misc::{
     exit_after_current_thread_collection_teardown, exit_without_exit_listeners,
-    format_out_of_range_number, process_env_delete_field, process_env_get_field,
-    process_env_has_field, process_env_set_field, refresh_process_env, run_process_exit_sequence,
-    scan_process_env_cache_roots_mut,
+    process_env_delete_field, process_env_get_field, process_env_has_field, process_env_set_field,
+    refresh_process_env, run_process_exit_sequence, scan_process_env_cache_roots_mut,
 };
 mod finalization;
 pub(crate) mod ipc;
@@ -580,9 +579,8 @@ pub(crate) fn read_thread_cpu_micros() -> (f64, f64) {
 
 /// Get resident set size (RSS) in bytes using platform-specific APIs.
 ///
-/// 2026-07-09 audit: the mach `task_info` path is identical on every Apple
-/// OS, but was cfg-gated to macOS only — so RSS read 0 on iOS/tvOS/watchOS/
-/// visionOS and every RSS-pressure GC heuristic was silently dead exactly
+/// The mach `task_info` path is identical on every Apple OS, so it is not gated to macOS:
+/// a 0 RSS on iOS/tvOS/watchOS/visionOS would silence every RSS-pressure GC heuristic
 /// where memory is scarcest. Android reads the same procfs file as Linux.
 pub(crate) fn get_rss_bytes() -> u64 {
     #[cfg(any(

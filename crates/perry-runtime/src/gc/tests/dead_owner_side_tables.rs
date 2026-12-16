@@ -942,21 +942,19 @@ fn object_meta_expando_is_appended_not_inserted() {
 /// #6759 phase 3: a transition-cache entry must NOT keep its target keys array
 /// alive, and an entry whose target died must be reaped.
 ///
-/// `next_keys` used to be visited with `visit_usize_slot`, which MARKS. With
-/// 16384 slots the cache could pin 16384 keys arrays — and through them their
-/// shape descriptors — whether or not any live object still had that shape,
-/// feeding unbounded shape-table growth. A transition entry is a pure cache
-/// ("adding key k to shape S yields shape T"); if nothing has shape T, the
-/// answer is worthless, so pinning T to keep it answerable is backwards.
-/// `key_ptr` was already weak; this makes the pair consistent.
+/// `next_keys` must not be visited with `visit_usize_slot`, which MARKS: with 16384
+/// slots the cache could pin 16384 keys arrays — and through them their shape
+/// descriptors — whether or not any live object still had that shape, feeding
+/// unbounded shape-table growth. A transition entry is a pure cache ("adding key k to
+/// shape S yields shape T"); if nothing has shape T, the answer is worthless, so
+/// pinning T to keep it answerable is backwards. `key_ptr` is weak too.
 ///
 /// The two halves must move together — weakening the edge without reaping dead
 /// targets leaves a dangling `next_keys`. This pins the reaping half.
 ///
-/// The entry is seeded with a LIVE `prev_shape_id` on purpose. An earlier
-/// version of this test used `prev_shape_id = 0`, which the prune's
-/// pre-existing `shape_descriptor_for_word(..).is_none()` clause already treats as
-/// dead — so it passed with the new clause deleted, proving nothing. Sabotage
+/// The entry is seeded with a LIVE `prev_shape_id` on purpose: `prev_shape_id = 0` is
+/// already treated as dead by the prune's `shape_descriptor_for_word(..).is_none()`
+/// clause, so the test would pass with the new clause deleted. Sabotage
 /// check: removing `is_dead_owner(entry.next_keys)` must fail this test.
 #[test]
 fn transition_cache_entry_does_not_pin_its_target() {
@@ -1044,8 +1042,14 @@ fn runtime_atom_in_image_storage_across_a_full(
         !crate::value::addr_class::is_static_string_address(atom),
         "premise: a run-time (heap) atom"
     );
-    assert!(crate::string::test_atom_storage().0, "premise: the table is in image storage");
-    assert!(crate::string::test_atom_table_names(atom), "premise: interned into the image");
+    assert!(
+        crate::string::test_atom_storage().0,
+        "premise: the table is in image storage"
+    );
+    assert!(
+        crate::string::test_atom_table_names(atom),
+        "premise: interned into the image"
+    );
     crate::string::sabotage_image_storage(sabotage);
     full_gc_with_no_block_persistence();
     crate::string::sabotage_image_storage(crate::string::ImageStorageSabotage::None);
@@ -1067,8 +1071,14 @@ fn runtime_atom_in_image_storage_across_a_full(
 fn a_full_prunes_a_runtime_atom_in_image_storage_and_keeps_the_image_rows() {
     let (pruned, image, found) =
         runtime_atom_in_image_storage_across_a_full(crate::string::ImageStorageSabotage::None);
-    assert!(pruned, "the dead run-time atom's entry is cleared from image storage");
-    assert!(image, "the prune re-places in place: the table stays in image storage");
+    assert!(
+        pruned,
+        "the dead run-time atom's entry is cleared from image storage"
+    );
+    assert!(
+        image,
+        "the prune re-places in place: the table stays in image storage"
+    );
     assert!(found, "image-string entries are untouched and still found");
 }
 
@@ -1078,5 +1088,8 @@ fn sabotaged_sweep_skipping_image_storage_keeps_the_dead_entry() {
     let (pruned, _, _) = runtime_atom_in_image_storage_across_a_full(
         crate::string::ImageStorageSabotage::SweepSkipsImage,
     );
-    assert!(!pruned, "the twin must go red: the dead entry stays when image storage is skipped");
+    assert!(
+        !pruned,
+        "the twin must go red: the dead entry stays when image storage is skipped"
+    );
 }

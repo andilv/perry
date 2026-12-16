@@ -533,8 +533,8 @@ pub(super) fn find_perry_windows_sdk() -> Option<PathBuf> {
 /// CLI programs must use `CONSOLE` (3) so the OS loader attaches stdin/stdout/stderr
 /// before `main()` runs. GUI programs use `WINDOWS` (2) to suppress the console
 /// window that would otherwise flash alongside the app window. Passing neither
-/// flag lets the linker pick a default, which historically resolved to `WINDOWS`
-/// for Perry builds and silently discarded all `console.log` output (issue #120).
+/// flag lets the linker pick a default, which resolves to `WINDOWS` for Perry builds
+/// and silently discards all `console.log` output (issue #120).
 ///
 /// `min_windows_version` accepts `"7"`, `"8"`, or `"10"` (default). Per the
 /// PE subsystem ABI: `,5.1` = Win7-compatible, `,6.02` = Win8-compatible,
@@ -685,12 +685,10 @@ pub(super) fn find_msvc_lib_paths(target: Option<&str>) -> Option<String> {
 
     // Find Windows SDK lib paths.
     //
-    // Issue #300: pre-fix this hardcoded `C:\Program Files (x86)\Windows
-    // Kits\10\Lib` and silently returned only the MSVC CRT path (so `LIB`
-    // was missing `um\x64` → `LNK1181: cannot open user32.lib`) when the
-    // user had Windows SDK installed elsewhere — typical for non-default
-    // VS installs (D: drive, custom paths). We now probe a list of
-    // candidate roots in priority order:
+    // Issue #300: a hardcoded `C:\Program Files (x86)\Windows Kits\10\Lib` misses an SDK
+    // installed elsewhere (D: drive, custom VS installs) and returns only the MSVC CRT
+    // path, so `LIB` lacks `um\x64` and the link fails with `LNK1181: cannot open
+    // user32.lib`. Probe a list of candidate roots in priority order:
     //
     //   1. Registry: HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots
     //      value KitsRoot10 — this is what `vcvars64.bat` consults and
@@ -1133,6 +1131,22 @@ fn push_executable_relative_host_candidates(
     }
 }
 
+/// The resolved binary, then the invoked path when that is a symlink to it:
+/// `current_exe()` on macOS returns the link, and the archives ship beside
+/// the real binary. Resolved first so a link's directory holding another
+/// install's archives cannot shadow the ones built with this binary. Only a
+/// symlink is resolved: `canonicalize` on Windows always yields a `\\?\`
+/// path, which must not replace an ordinary install's candidates.
+fn executable_paths(exe: Option<&Path>) -> Vec<PathBuf> {
+    let Some(exe) = exe else {
+        return Vec::new();
+    };
+    match std::fs::canonicalize(exe) {
+        Ok(real) if exe.is_symlink() && real != exe => vec![real, exe.to_path_buf()],
+        _ => vec![exe.to_path_buf()],
+    }
+}
+
 include!(concat!(env!("OUT_DIR"), "/archive_kinds.rs"));
 
 /// Archive ownership comes from npm/archive-kinds.rules. Cross-target bundles
@@ -1328,7 +1342,7 @@ pub(super) fn collect_library_candidates_from(
             candidates.push(PathBuf::from(format!("target/debug/{}", name)));
         }
         // Also check directories relative to the perry executable.
-        if let Some(exe) = exe {
+        for exe in &executable_paths(exe) {
             if let Some(dir) = exe.parent() {
                 // #872: WinGet extracts the package zip into a single
                 // `PerryTS.Perry_<hash>` directory under
@@ -1362,8 +1376,8 @@ pub(super) fn collect_library_candidates_from(
 
                 // npm installs place `perry` in `bin/` and the compressed
                 // archives in the sibling `lib/`. The target=None host path
-                // probes that layout, but the explicit `--target linux` path
-                // used to omit it and lose every bundled archive (#9953).
+                // probes that layout, and the explicit `--target linux` path must too, or it loses
+                // every bundled archive (#9953).
                 #[cfg(target_os = "linux")]
                 if is_native_linux_target(target) {
                     push_executable_relative_host_candidates(&mut candidates, exe, name);
@@ -1417,7 +1431,7 @@ pub(super) fn collect_library_candidates_from(
         // Host build: search host directories
         candidates.push(PathBuf::from(format!("target/release/{}", name)));
         candidates.push(PathBuf::from(format!("target/debug/{}", name)));
-        if let Some(exe) = exe {
+        for exe in &executable_paths(exe) {
             push_executable_relative_host_candidates(&mut candidates, exe, name);
         }
         // When cargo install'd, check the original source tree's target dir
@@ -1736,8 +1750,7 @@ pub(super) fn android_cross_env(ndk_home: &Path, target: Option<&str>) -> Vec<(S
     let clang_target = android.clang_target;
 
     // NDK ships per-host prebuilt toolchains. Tag must match the build
-    // machine, NOT the target — Windows-host builds were falling through
-    // to `linux-x86_64` and erroring out before this fix landed.
+    // machine, NOT the target; a Windows host must not fall through to `linux-x86_64`.
     let host_tag = if cfg!(target_os = "macos") {
         "darwin-x86_64"
     } else if cfg!(target_os = "windows") {
@@ -1892,6 +1905,9 @@ mod macos_host_candidate_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_host_candidate_tests;
+
+#[cfg(all(test, unix))]
+mod symlinked_exe_candidate_tests;
 
 #[cfg(all(test, target_os = "windows"))]
 mod windows_toolchain_tests;

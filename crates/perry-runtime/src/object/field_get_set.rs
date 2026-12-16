@@ -146,6 +146,22 @@ pub extern "C" fn js_fetch_unwrap_handle(value: f64) -> f64 {
     }
 }
 
+/// 1 when `value` is an ordinary heap object that no native fetch handle
+/// backs: a value a user-replaced `fetch` returned, whose members are its
+/// own. Fetch handles and `Request`/`Response` subclass instances answer 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_fetch_is_userland_object(value: f64) -> i32 {
+    let js_value = crate::value::JSValue::from_bits(value.to_bits());
+    if !js_value.is_pointer() {
+        return 0;
+    }
+    let raw = crate::value::js_nanbox_get_pointer(value) as usize;
+    if !crate::value::addr_class::is_plausible_heap_addr(raw) {
+        return 0;
+    }
+    i32::from(unsafe { fetch_subclass_handle_id(raw) }.is_none())
+}
+
 /// Hidden own-field name under which a `class X extends Temporal.<Type>`
 /// instance stashes the NaN-boxed pointer to its underlying Temporal cell.
 /// Written by `js_fetch_or_value_super` (the runtime-value super dispatcher,
@@ -275,10 +291,10 @@ mod ic_miss_array_length_tests;
 mod map_set_receiver;
 #[cfg(test)]
 mod map_set_receiver_tests;
-#[cfg(test)]
-mod primitive_value_read_tests;
 #[cfg(all(test, feature = "native-host-objects"))]
 mod primitive_host_read_tests;
+#[cfg(test)]
+mod primitive_value_read_tests;
 mod probe_dispatch;
 /// #9131: per-instance `[[Prototype]]` override lookup, split out of
 /// `get_field_by_name_tail.rs` for the 2000-line cap.
@@ -294,9 +310,7 @@ mod undeclared_prototype_tests;
 pub(crate) const FIELD_CACHE_SIZE: usize = 1024;
 
 /// #6759 Phase A: property-lookup inline caches, grouped as the
-/// `field_lookup` field of [`crate::state::RuntimeState`]. Previously a
-/// function-local `thread_local!` in `get_field_by_name_tail` plus a module
-/// `thread_local!` in `has_property`; reach them via
+/// `field_lookup` field of [`crate::state::RuntimeState`]; reach them via
 /// `crate::state::state().field_lookup`.
 pub(crate) struct FieldLookupCaches {
     /// Fixed-size direct-mapped cache (no allocation, no HashMap): each
@@ -481,7 +495,7 @@ mod buffer_ic_miss_tests {
             (FETCH_HANDLE_BAND_START, "fetch band start"),
             (FETCH_HANDLE_BAND_START + 1, "inside the fetch band"),
             (FETCH_HANDLE_BAND_END - 1, "fetch band end"),
-            (PROXY_ID_BAND_START, "proxy id band"),
+            (UI_STATE_ID_BAND_START, "ui state id band"),
             (HANDLE_BAND_MAX - 1, "last handle-band address"),
             (1, "smallest handle"),
         ];

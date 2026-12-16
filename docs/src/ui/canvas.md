@@ -76,6 +76,7 @@ unchanged afterwards.
 | Platform | Implementation | Status |
 |----------|---------------|--------|
 | Web | HTML5 Canvas | Wired |
+| Web (`--target web`) | HTML5 Canvas; round path caps and joins as on macOS and Linux; `loadImage` suspends until the image decodes | Wired |
 | WASM | HTML5 Canvas via JS bridge | Wired |
 | macOS | Core Graphics (CGContext) | Wired |
 | iOS, tvOS, visionOS | Core Graphics (CGContext) | Wired |
@@ -89,7 +90,7 @@ The stateful API (`setFillColor`, `setStrokeColor`, `setLineWidth`,
 `fill` and `stroke`) follows HTML canvas: fill and stroke start black with a
 line width of 1, `arc` takes radians and runs clockwise, and `fill` uses the
 nonzero rule. watchOS ignores the whole API. Windows draws opaque, because GDI
-has no alpha; macOS and Windows flatten arcs to short line segments.
+has no alpha; Windows flattens arcs to short line segments.
 `setFont` and `fillText` draw text natively on
 macOS, iOS, tvOS, visionOS, Android, Linux and Windows, in the current fill
 color with `y` on the alphabetic baseline; watchOS ignores them. Windows draws

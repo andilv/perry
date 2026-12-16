@@ -153,6 +153,20 @@ pub extern "C" fn js_nanbox_get_handle(value: f64) -> i64 {
     }
 }
 
+#[inline]
+pub(crate) fn value_addr(value: f64) -> usize {
+    let bits = value.to_bits();
+    if (bits >> 48) >= 0x7FF8 {
+        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
+    } else {
+        bits as usize
+    }
+}
+
+pub(crate) fn bool_value(value: bool) -> f64 {
+    f64::from_bits(if value { TAG_TRUE } else { TAG_FALSE })
+}
+
 /// Create a NaN-boxed string pointer value from an i64 raw pointer.
 /// Returns the value as f64 for storage in union-typed variables.
 /// This uses STRING_TAG (0x7FFF) to distinguish from object pointers.
@@ -168,6 +182,22 @@ pub extern "C" fn js_nanbox_string(ptr: i64) -> f64 {
     };
     let jsval = JSValue::string_ptr(actual_ptr as *mut crate::string::StringHeader);
     f64::from_bits(jsval.bits())
+}
+
+/// The string value of a freshly produced `StringHeader*`, in its one
+/// representation: content of at most `SHORT_STRING_MAX_LEN` bytes, all
+/// ASCII, is the inline (SSO) value; everything else is the heap pointer
+/// boxed with `STRING_TAG`. Null and the forged low payloads are boxed
+/// unchanged, as `nanbox_string_inline` in codegen does.
+///
+/// Generated code calls this on the result of a string producer (a string
+/// method, `String.fromCharCode`, a join, a concatenation) so that equal short
+/// ASCII strings are equal bits. It reads the header and never allocates.
+/// Only for values: a header boxed to be rooted or written to in place keeps
+/// [`JSValue::string_ptr`].
+#[unsafe(no_mangle)]
+pub extern "C" fn js_string_value_of(ptr: i64) -> f64 {
+    f64::from_bits(JSValue::string_value(ptr as *mut crate::string::StringHeader).bits())
 }
 
 /// NaN-box a `StringHeader*` so a heap string key can live in a

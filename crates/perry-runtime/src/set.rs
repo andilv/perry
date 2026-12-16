@@ -470,7 +470,7 @@ unsafe fn strings_equal(a: *const StringHeader, b: *const StringHeader) -> bool 
 /// Extract a string pointer from a value that might be NaN-boxed with various tags.
 /// Does NOT handle SHORT_STRING_TAG (SSO) — those don't carry a heap pointer;
 /// use `string_view_from_bits` for representation-agnostic content access.
-fn extract_string_ptr_from_value(bits: u64) -> *const StringHeader {
+pub(crate) fn extract_string_ptr_from_value(bits: u64) -> *const StringHeader {
     let upper = bits >> 48;
     match upper {
         0x7FFF => (bits & 0x0000_FFFF_FFFF_FFFF) as *const StringHeader, // STRING_TAG
@@ -1047,8 +1047,8 @@ fn set_receiver_identity(set: *const SetHeader) -> *const SetHeader {
 /// *declared* TypeScript type cannot be trusted as a layout fact, and what each
 /// arm means. Briefly: genuine `SetHeader` (`GC_TYPE_SET`) passes through, a
 /// `class X extends Set` instance is redirected onto its hidden backing, a
-/// plain object merely annotated `Set<T>` resolves to null, and anything with
-/// no readable `GcHeader` is left exactly as it was pre-#7570.
+/// plain object merely annotated `Set<T>` resolves to null, and so does
+/// anything with no readable `GcHeader`.
 #[inline(always)]
 fn clean_set_ptr(set: *const SetHeader) -> *const SetHeader {
     let set = set_receiver_identity(set);
@@ -1310,11 +1310,9 @@ pub unsafe extern "C-unwind" fn js_readonly_set_has(receiver: f64, value: f64) -
         ) && !crate::object::cell_meta::builtin_cell_has_own_key_or_proto(
             raw as usize,
             crate::gc::GC_TYPE_SET,
-        )
-            && crate::object::builtin_proto::pristine(
-                crate::object::builtin_proto::BuiltinProto::Set,
-            )
-        {
+        ) && crate::object::builtin_proto::pristine(
+            crate::object::builtin_proto::BuiltinProto::Set,
+        ) {
             return f64::from_bits(
                 crate::value::JSValue::bool(set_has_resolved(raw, value) != 0).bits(),
             );
@@ -1859,15 +1857,26 @@ pub(crate) fn set_init_iterable(set: *mut SetHeader, value: f64) -> *mut SetHead
     let scope = crate::gc::RuntimeHandleScope::new();
     let value_handle = scope.root_nanbox_f64(value);
     let set_handle = scope.root_raw_mut_ptr(set);
-    let adder = crate::collection_iter::require_callable(
-        set_handle.with_mut_ptr::<SetHeader, _>(|set| {
-            crate::collection_iter::constructor_adder(
-                "add",
-                crate::value::js_nanbox_pointer(set as i64),
-            )
-        }),
-        "Set.prototype.add",
+    // R-UNBORN-CALL: an unborn `%Set.prototype%` holds its declared `add`,
+    // which runs natively below; no `Get`, so no birth.
+    let declared = crate::collection_iter::constructor_adder_declared(
+        crate::object::BuiltinConstructorIdentity::Set,
+        set_handle.get_raw_mut_ptr::<SetHeader>() as usize,
+        b"add",
     );
+    let adder = if declared {
+        f64::from_bits(crate::value::TAG_UNDEFINED)
+    } else {
+        crate::collection_iter::require_callable(
+            set_handle.with_mut_ptr::<SetHeader, _>(|set| {
+                crate::collection_iter::constructor_adder(
+                    "add",
+                    crate::value::js_nanbox_pointer(set as i64),
+                )
+            }),
+            "Set.prototype.add",
+        )
+    };
     let adder = crate::collection_iter::normalize_callable_value(adder);
     let adder_handle = scope.root_nanbox_f64(adder);
 
@@ -1875,7 +1884,7 @@ pub(crate) fn set_init_iterable(set: *mut SetHeader, value: f64) -> *mut SetHead
         let args = [element];
         let adder = adder_handle.get_nanbox_f64();
         let set = set_handle.get_raw_mut_ptr::<SetHeader>();
-        let result = if crate::object::is_builtin_set_add_value(adder) {
+        let result = if declared || crate::object::is_builtin_set_add_value(adder) {
             crate::set::js_set_add(set, element);
             Ok(f64::from_bits(crate::value::TAG_UNDEFINED))
         } else {

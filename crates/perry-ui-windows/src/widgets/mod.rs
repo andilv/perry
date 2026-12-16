@@ -13,7 +13,6 @@ pub mod combobox;
 pub mod command_palette;
 pub mod date_picker;
 pub mod divider;
-pub mod foreach_registry;
 pub mod form;
 pub mod hstack;
 pub mod image;
@@ -33,7 +32,6 @@ pub mod slider;
 pub mod spacer;
 pub mod table;
 pub mod text;
-pub mod text_registry;
 pub mod textarea;
 pub mod textfield;
 pub mod toast;
@@ -720,6 +718,20 @@ pub fn add_child_at(parent_handle: i64, child_handle: i64, index: i64) {
     });
 
     crate::app::request_layout();
+}
+
+/// Put a child at a final index of its parent: reorder it when it is already
+/// a child (keeping its window and layout metadata), otherwise insert it.
+pub fn insert_child(parent_handle: i64, child_handle: i64, index: usize) {
+    let from = WIDGETS.with(|w| {
+        let widgets = w.borrow();
+        let parent = widgets.get(usize::try_from(parent_handle - 1).ok()?)?;
+        parent.children.iter().position(|&c| c == child_handle)
+    });
+    match from {
+        Some(from) => reorder_child(parent_handle, from as i64, index as i64),
+        None => add_child_at(parent_handle, child_handle, index as i64),
+    }
 }
 
 /// Move an existing child without changing its native window or layout metadata.
@@ -2100,8 +2112,8 @@ pub fn set_background_gradient(
     {
         let c1 = rgb_to_colorref(r1, g1, b1);
         let c2 = rgb_to_colorref(r2, g2, b2);
-        // direction: 0 = horizontal (left to right), 1 = vertical (top to bottom)
-        let vertical = _direction != 0.0;
+        // Below 0.5 the gradient runs top to bottom, otherwise left to right.
+        let vertical = _direction < 0.5;
 
         // Store gradient info in GRADIENT_MAP keyed by HWND
         if let Some(hwnd) = get_hwnd_safe(handle) {

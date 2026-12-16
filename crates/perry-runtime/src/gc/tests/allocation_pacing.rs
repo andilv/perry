@@ -13,7 +13,10 @@ const BURST_BUFFERS: usize = 9;
 /// completes (its limit, or its slices). Complete it.
 fn finish_open_full() {
     if policy::gc_budgeted_cycle_active() {
-        assert_eq!(complete_budgeted_gc_cycle().status, JS_GC_STEP_STATUS_COMPLETED);
+        assert_eq!(
+            complete_budgeted_gc_cycle().status,
+            JS_GC_STEP_STATUS_COMPLETED
+        );
     }
 }
 
@@ -604,7 +607,7 @@ fn native_input_bulk_debt_does_not_arm_a_disabled_loop_poll() {
 /// live bytes times the growth factor, and a retaining heap (live data, not
 /// garbage) carries a larger multiplier on that term, so a
 /// program that is building its live set does not pay a full that frees
-/// nothing at 2x. The control (not retaining) fires at the old 2x point, so
+/// nothing at 2x. The control (not retaining) fires at the 2x point, so
 /// the test can fail if the multiplier is not what moves the boundary.
 #[test]
 fn a_retaining_heap_scales_the_byte_pacing_full_by_the_growth_multiplier() {

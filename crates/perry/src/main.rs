@@ -20,7 +20,6 @@ mod update_policy;
 
 use crate::cli::{dotenv, logger, terminal_progress, utc};
 
-
 // mimalloc for the compiler process (compiled programs get theirs from perry-runtime).
 // Not in test builds: the dev-dependency perry-runtime already sets a global allocator there.
 #[cfg(all(unix, target_pointer_width = "64", not(test)))]
@@ -103,7 +102,14 @@ pub enum Platform {
     Wearos,
     Linux,
     Windows,
+    /// A page directory: a Preview 1 module plus `perry-host.js`.
     Web,
+    /// A deprecated spelling of `web`, accepted with a warning.
+    WebRuntime,
+    /// A deprecated spelling of `web`, accepted with a warning.
+    Wasm,
+    /// The previous browser backend; goes away in the next release. `perry run` only.
+    WebLegacy,
 }
 
 #[derive(Subcommand, Debug)]
@@ -483,13 +489,9 @@ fn main_inner() -> Result<()> {
     // overrides can disable this channel further.
     compat_reports::install_sink();
 
-    // Resolve the update policy ONCE, here, and use it at both hook sites.
-    //
-    // These used to ask `should_skip_check()` separately, and the notice site
-    // had its own cached-status fallback. Wiring a policy into only one of them
-    // leaves the other honouring the old rules — so a user who set
-    // `mode = "off"` would still get notices from the warm-cache path. One
-    // value, read once, is what makes "off" mean off.
+    // Resolve the update policy ONCE, here, and use it at both hook sites: two
+    // independent reads could disagree, and a user who set `mode = "off"` would
+    // still get notices from the warm-cache path.
     let is_update_cmd = matches!(cli.command, Some(Commands::Update(_)));
     let update_policy = update_policy::UpdatePolicy::resolve();
     let update_surface_active = !cli.quiet && !is_update_cmd && update_policy.is_active();
@@ -650,9 +652,9 @@ mod tests {
     use super::*;
 
     /// Regression: ioredis-via-compilePackages (and any other "worker panics
-    /// deep in the pipeline" shape) used to surface as a stack overflow with
+    /// deep in the pipeline" shape) must not surface as a stack overflow with
     /// no Perry-prefixed error message. The join-error branch in `main()`
-    /// now wraps any worker panic in a clear `perry compiler panicked: …`
+    /// wraps any worker panic in a clear `perry compiler panicked: …`
     /// anyhow error so the user sees something obvious at exit time, even
     /// when the panic message itself is buried in thousands of compile
     /// warnings.

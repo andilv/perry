@@ -115,14 +115,10 @@ fn scope_handle_height(ctx: &mut FnCtx<'_>) -> String {
 /// `br %exc_label`. The pair is ignored; the thrown value is read back from
 /// the runtime's rooted TLS slot via `js_get_exception`.
 ///
-/// windows-msvc used to get a second, SEH shape here (`catchswitch` →
-/// `catchpad [ptr @perry_seh_filter]` → `catchret`). It was removed because it
-/// is fundamentally incompatible with precise moving-GC roots: LLVM's
-/// `rewrite-statepoints-for-gc` does not support funclet EH and crashes
-/// outright on `catchswitch`/`catchpad` (#7354, still reproducible on LLVM
-/// 22.1.8), so every Windows module containing a `try` had to choose between
-/// statepoints and compiling at all. Keeping the Itanium shape on windows-msvc
-/// is what buys Windows the same precise roots every other target gets.
+/// windows-msvc uses this shape too, not a SEH one (`catchswitch` / `catchpad`): LLVM's
+/// `rewrite-statepoints-for-gc` does not support funclet EH and crashes outright on
+/// `catchswitch`/`catchpad` (#7354), so SEH is incompatible with precise moving-GC
+/// roots. The Itanium shape gives Windows the same precise roots every other target gets.
 ///
 /// This is sound on COFF because the personality is Perry's own, not a
 /// recognized MSVC one: LLVM therefore classifies the function as non-funclet
@@ -226,6 +222,30 @@ fn unregistered_iterator_cleanup(target: &str, catch: Option<&perry_hir::CatchCl
         && catch.is_some_and(|c| iterator_cleanup_body(&c.body))
 }
 
+/// Keeps every local the `try` writes out of SSA form on wasm32. Promotion puts
+/// its phi in the `catchswitch` block, where LLVM's InstCombine crashes when it
+/// inverts one. A single volatile load blocks promotion of the whole alloca.
+fn pin_locals_in_memory(
+    ctx: &mut FnCtx<'_>,
+    body: &[perry_hir::Stmt],
+    catch: Option<&perry_hir::CatchClause>,
+    finally: Option<&[perry_hir::Stmt]>,
+) {
+    let mut written = std::collections::HashSet::new();
+    crate::collectors::collect_written_locals(body, &mut written);
+    if let Some(clause) = catch {
+        crate::collectors::collect_written_locals(&clause.body, &mut written);
+    }
+    crate::collectors::collect_written_locals(finally.unwrap_or_default(), &mut written);
+    let mut written: Vec<u32> = written.into_iter().collect();
+    written.sort_unstable();
+    for id in written {
+        if let Some(slot) = ctx.locals.get(&id).cloned() {
+            ctx.block().load_volatile(DOUBLE, &slot);
+        }
+    }
+}
+
 pub(crate) fn lower_try(
     ctx: &mut FnCtx<'_>,
     body: &[perry_hir::Stmt],
@@ -269,6 +289,9 @@ pub(crate) fn lower_try(
 
     // --- catch (reached only through the landing pad) ---
     ctx.current_block = catch_idx;
+    if ctx.target_triple.starts_with("wasm32") {
+        pin_locals_in_memory(ctx, body, catch, finally);
+    }
     let outlined = catch
         .zip(finally)
         .filter(|_| !registered)

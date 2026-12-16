@@ -27,6 +27,8 @@
 //! the next write. `hex` / `latin1` / `ascii` are stateless.
 
 use crate::common::handle::{get_handle_mut, with_handle};
+use perry_base64::engine::general_purpose::{GeneralPurpose, STANDARD, URL_SAFE_NO_PAD};
+use perry_base64::Engine;
 
 use perry_runtime::string::js_string_from_wtf8_bytes;
 use perry_runtime::{js_get_string_pointer_unified, js_string_from_bytes, JSValue, StringHeader};
@@ -137,12 +139,17 @@ unsafe fn define_data_property(
     enumerable: bool,
 ) {
     let value = scope.root_nanbox_f64(value);
-    define_property_rooted(scope, obj, name, &[
-        ("value", Some(&value), JSValue::undefined().bits()),
-        ("writable", None, JSValue::bool(writable).bits()),
-        ("enumerable", None, JSValue::bool(enumerable).bits()),
-        ("configurable", None, JSValue::bool(true).bits()),
-    ]);
+    define_property_rooted(
+        scope,
+        obj,
+        name,
+        &[
+            ("value", Some(&value), JSValue::undefined().bits()),
+            ("writable", None, JSValue::bool(writable).bits()),
+            ("enumerable", None, JSValue::bool(enumerable).bits()),
+            ("configurable", None, JSValue::bool(true).bits()),
+        ],
+    );
 }
 
 unsafe fn define_accessor_property(
@@ -153,15 +160,24 @@ unsafe fn define_accessor_property(
     enumerable: bool,
 ) {
     let getter = scope.root_nanbox_f64(getter);
-    define_property_rooted(scope, obj, name, &[
-        ("get", Some(&getter), JSValue::undefined().bits()),
-        ("enumerable", None, JSValue::bool(enumerable).bits()),
-        ("configurable", None, JSValue::bool(true).bits()),
-    ]);
+    define_property_rooted(
+        scope,
+        obj,
+        name,
+        &[
+            ("get", Some(&getter), JSValue::undefined().bits()),
+            ("enumerable", None, JSValue::bool(enumerable).bits()),
+            ("configurable", None, JSValue::bool(true).bits()),
+        ],
+    );
 }
 
 /// One descriptor field: a rooted value, or a primitive's bits.
-type DescriptorField<'a, 's> = (&'a str, Option<&'a perry_runtime::gc::RuntimeHandle<'s>>, u64);
+type DescriptorField<'a, 's> = (
+    &'a str,
+    Option<&'a perry_runtime::gc::RuntimeHandle<'s>>,
+    u64,
+);
 
 /// Define `name` on `obj` from a descriptor whose heap values are rooted:
 /// each is re-read after the allocations before its store.
@@ -315,7 +331,14 @@ unsafe fn string_decoder_prototype_birth(constructor: f64) -> f64 {
     }
 
     let proto = scope.root_raw_mut_ptr(perry_runtime::realm_decl! { birth perry_runtime::object::js_object_alloc(0, 7); realm { "node:string_decoder.StringDecoder.prototype", members = { constructor; write, attrs = writable | enumerable | configurable; end, attrs = writable | enumerable | configurable; text, attrs = writable | enumerable | configurable; lastChar = accessor(get = "node:string_decoder.StringDecoder.prototype.lastChar.<get>"), attrs = enumerable | configurable; lastNeed = accessor(get = "node:string_decoder.StringDecoder.prototype.lastNeed.<get>"), attrs = enumerable | configurable; lastTotal = accessor(get = "node:string_decoder.StringDecoder.prototype.lastTotal.<get>"), attrs = enumerable | configurable; }; } });
-    define_data_property(&scope, &proto, "constructor", constructor.get_nanbox_f64(), true, false);
+    define_data_property(
+        &scope,
+        &proto,
+        "constructor",
+        constructor.get_nanbox_f64(),
+        true,
+        false,
+    );
     let write = scope.root_nanbox_f64(function_value(
         perry_runtime::fn_info!(#[realm("node:string_decoder.StringDecoder.prototype.write", constructible = true)] export crate::string_decoder::string_decoder_proto_write, 1; with_declared(1)),
         "write",
@@ -345,11 +368,21 @@ unsafe fn string_decoder_prototype_birth(constructor: f64) -> f64 {
         perry_runtime::fn_info!(#[realm("node:string_decoder.StringDecoder.prototype.lastTotal.<get>", effects = { returns(prim(num)) })] export crate::string_decoder::string_decoder_last_total_getter, 0; with_declared(0), with_flags(perry_runtime::closure::FN_NON_CONSTRUCTOR)),
         "get",
     ));
-    define_accessor_property(&scope, &proto, "lastTotal", last_total.get_nanbox_f64(), true);
+    define_accessor_property(
+        &scope,
+        &proto,
+        "lastTotal",
+        last_total.get_nanbox_f64(),
+        true,
+    );
 
     let proto_value = boxed_ptr(proto.get_raw_mut_ptr::<u8>());
     if constructor_ptr() != 0 {
-        perry_runtime::closure::closure_set_dynamic_prop(constructor_ptr(), "prototype", proto_value);
+        perry_runtime::closure::closure_set_dynamic_prop(
+            constructor_ptr(),
+            "prototype",
+            proto_value,
+        );
     }
     proto_value
 }
@@ -590,44 +623,10 @@ fn contains_wtf8_surrogate(bytes: &[u8]) -> bool {
     false
 }
 
-/// Base64 alphabet for `STANDARD` (RFC 4648), matching Node's
-/// `base64` (not `base64url`).
-const B64_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn encode_base64_chunk(triplet: &[u8], out: &mut String) {
-    // Encodes exactly 3 bytes into 4 base64 chars (full chunk).
-    let b0 = triplet[0];
-    let b1 = triplet[1];
-    let b2 = triplet[2];
-    out.push(B64_ALPHABET[(b0 >> 2) as usize] as char);
-    out.push(B64_ALPHABET[(((b0 & 0x3) << 4) | (b1 >> 4)) as usize] as char);
-    out.push(B64_ALPHABET[(((b1 & 0xF) << 2) | (b2 >> 6)) as usize] as char);
-    out.push(B64_ALPHABET[(b2 & 0x3F) as usize] as char);
-}
-
-fn encode_base64_tail(tail: &[u8], out: &mut String, padded: bool) {
-    // Final 1 or 2 bytes — produces 2 or 3 base64 chars + `=` padding to 4.
-    match tail.len() {
-        1 => {
-            let b0 = tail[0];
-            out.push(B64_ALPHABET[(b0 >> 2) as usize] as char);
-            out.push(B64_ALPHABET[((b0 & 0x3) << 4) as usize] as char);
-            if padded {
-                out.push('=');
-                out.push('=');
-            }
-        }
-        2 => {
-            let b0 = tail[0];
-            let b1 = tail[1];
-            out.push(B64_ALPHABET[(b0 >> 2) as usize] as char);
-            out.push(B64_ALPHABET[(((b0 & 0x3) << 4) | (b1 >> 4)) as usize] as char);
-            out.push(B64_ALPHABET[((b1 & 0xF) << 2) as usize] as char);
-            if padded {
-                out.push('=');
-            }
-        }
-        _ => {}
+fn base64_codec(mode: DecodingMode) -> GeneralPurpose {
+    match mode {
+        DecodingMode::Base64Url => URL_SAFE_NO_PAD,
+        _ => STANDARD,
     }
 }
 
@@ -645,20 +644,16 @@ fn write_base64(state: &mut StringDecoderHandle, bytes: &[u8]) -> String {
     let trail = &combined[take..];
     state.base64_partial.extend_from_slice(trail);
 
-    let mut out = String::with_capacity((take / 3) * 4);
-    for chunk in combined[..take].chunks_exact(3) {
-        encode_base64_chunk(chunk, &mut out);
-    }
-    out
+    base64_codec(state.mode).encode(&combined[..take])
 }
 
-fn end_base64(state: &mut StringDecoderHandle, bytes: Option<&[u8]>, padded: bool) -> String {
+fn end_base64(state: &mut StringDecoderHandle, bytes: Option<&[u8]>) -> String {
     let mut out = match bytes {
         Some(b) => write_base64(state, b),
         None => String::new(),
     };
     if !state.base64_partial.is_empty() {
-        encode_base64_tail(&state.base64_partial, &mut out, padded);
+        out.push_str(&base64_codec(state.mode).encode(&state.base64_partial));
         state.base64_partial.clear();
     }
     out
@@ -860,8 +855,7 @@ pub unsafe fn dispatch_string_decoder(handle: i64, method: &str, args: &[f64]) -
                 _ => {
                     let s = match h.mode {
                         DecodingMode::Utf8 => h.utf8.end(bytes_ref),
-                        DecodingMode::Base64 => end_base64(h, bytes_ref, true),
-                        DecodingMode::Base64Url => end_base64(h, bytes_ref, false),
+                        DecodingMode::Base64 | DecodingMode::Base64Url => end_base64(h, bytes_ref),
                         // Hex / Latin1 / Ascii have no carry-over state — `end`
                         // is just a `write` with no trailing flush.
                         DecodingMode::Hex => match bytes_ref {
@@ -971,8 +965,7 @@ mod tests {
     #[test]
     fn utf16le_lone_high_then_bmp_emits_wtf8_then_char() {
         // Buffered high surrogate followed by a non-low unit: Node emits the
-        // lone high *and* the trailing BMP char (it does not collapse to
-        // U+FFFD as the pre-#1182 behaviour did).
+        // lone high *and* the trailing BMP char; it does not collapse to U+FFFD.
         let mut s = StringDecoderHandle::with_mode(DecodingMode::Utf16Le);
         // 0x3DD8 (high surrogate) + 0x6100 ('a' in UTF-16LE).
         let out = write_utf16le(&mut s, &[0x3D, 0xD8, 0x61, 0x00]);
@@ -988,5 +981,18 @@ mod tests {
         let out = write_utf16le(&mut s, &[0x4D, 0xDC]);
         assert_eq!(out, "\u{1F44D}".as_bytes());
         assert!(!contains_wtf8_surrogate(&out));
+    }
+
+    #[test]
+    fn base64_modes_use_their_own_alphabet_and_padding_across_writes() {
+        for (mode, middle, tail) in [
+            (DecodingMode::Base64, "+//+", "/+8="),
+            (DecodingMode::Base64Url, "-__-", "_-8"),
+        ] {
+            let mut s = StringDecoderHandle::with_mode(mode);
+            assert_eq!(write_base64(&mut s, &[251, 255]), "");
+            assert_eq!(write_base64(&mut s, &[254, 255, 239]), middle);
+            assert_eq!(end_base64(&mut s, None), tail);
+        }
     }
 }

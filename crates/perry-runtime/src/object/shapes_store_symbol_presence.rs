@@ -28,7 +28,7 @@ impl ShapeRecord {
     /// kind, function-method absence, the enumeration bits and the ENUM facts
     /// byte) from `facts`, the facts of its key list ([`ListFacts::of`], or
     /// an image's for a list it proved plain).
-    pub(super) fn refresh_key_list_facts(&mut self, facts: &ListFacts) {
+    pub(in crate::object::shapes) fn refresh_key_list_facts(&mut self, facts: &ListFacts) {
         self.refresh_symbol_presence_with(facts);
         self.refresh_element_kind_with(facts);
         self.refresh_function_method_absence_with(facts);
@@ -79,6 +79,25 @@ impl ListFacts {
         enum_bits: crate::object::key_attrs::ENUM_ANY,
     };
 
+    /// R-STATIC-BAND S4.4 (R-RECORD-IMAGE): the facts of an image list of
+    /// string keys (immutable, dense, no symbol) that the driver read key by
+    /// key with this type's rules: a band descriptor row's, or an index-key
+    /// seed row's.
+    pub(crate) const fn of_image_list(
+        no_function_method: bool,
+        element_descriptors: bool,
+        enum_bits: u32,
+    ) -> ListFacts {
+        ListFacts {
+            immutable: true,
+            dense: true,
+            no_pointer: true,
+            no_function_method,
+            element_descriptors,
+            enum_bits,
+        }
+    }
+
     /// The facts of `record`'s key list, read key by key.
     ///
     /// # Safety
@@ -113,7 +132,11 @@ impl ListFacts {
         for i in 0..n {
             let bits = (*slots.add(i as usize)).to_bits();
             let v = crate::JSValue::from_bits(bits);
-            let entry = if summary != 0 { ka::keys_entry(keys, i) } else { 0 };
+            let entry = if summary != 0 {
+                ka::keys_entry(keys, i)
+            } else {
+                0
+            };
             facts.no_pointer &= !v.is_pointer();
             facts.enum_bits |= ka::key_enum_bits(bits, if enum_attrs { entry } else { 0 });
             let string = v.is_any_string();
@@ -122,13 +145,12 @@ impl ListFacts {
             }
             let bytes = crate::string::js_string_key_bytes(v, &mut scratch);
             if string {
-                facts.no_function_method &= bytes
-                    .is_some_and(|b| !perry_abi::FUNCTION_METHOD_KEYS.contains(&b));
+                facts.no_function_method &=
+                    bytes.is_some_and(|b| !perry_abi::FUNCTION_METHOD_KEYS.contains(&b));
             }
             if entry != 0
                 && bytes.is_some_and(|b| {
-                    b == b"length"
-                        || crate::object::canonical_array_index_bytes(b).is_some()
+                    b == b"length" || crate::object::canonical_array_index_bytes(b).is_some()
                 })
             {
                 facts.element_descriptors = true;

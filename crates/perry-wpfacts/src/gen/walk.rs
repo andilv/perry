@@ -42,23 +42,53 @@ impl<'a> Gen<'a> {
             .iter()
             .map(|(_, m)| once::once_closures(m))
             .collect();
-        self.m.eval_deps = (0..modules.len()).map(|mi| self.eval_deps_of(mi)).collect();
-        // Constructor phase analysis first (needs every class).
-        for mi in 0..modules.len() {
-            let shapes = crate::ctor_phase::plain_shapes(&modules[mi].1.classes);
-            for c in self.classes_of(mi) {
-                let tm = self.mods[mi].classes[&c.name];
-                let setters = self.chain_setters(tm);
-                let ph = crate::ctor_phase::analyze_in_present_ms(
-                    c,
-                    &shapes,
-                    &Default::default(),
-                    true,
-                    &setters,
-                    self.m.ns_pairs,
-                );
-                self.ctor_phase.insert(tm, ph);
+        // Rule ONCE: the declared functions are registered already
+        // (`Gen::new`); closures take theirs in `register_fn`.
+        for mi in 0..self.once_ids.len() {
+            let ids: Vec<(u32, Option<u32>)> = self.once_ids[mi]
+                .iter()
+                .map(|(&id, o)| (id, o.at_most_once()))
+                .collect();
+            for (id, n) in ids {
+                if let (Some(n), Some(&f)) = (n, self.mods[mi].funcs.get(&id)) {
+                    self.m.funcs[f as usize].at_most_once = Some(n);
+                }
             }
+        }
+        self.m.eval_deps = (0..modules.len()).map(|mi| self.eval_deps_of(mi)).collect();
+        // Constructor phase analysis first (needs every class). Parents
+        // first: rule M's callees through the chain (RULEM1
+        // `chain_callees`) read the parents' phases.
+        let mut order: Vec<(usize, TmplId, &'a perry_hir::Class)> = Vec::new();
+        for mi in 0..modules.len() {
+            for c in self.classes_of(mi) {
+                order.push((mi, self.mods[mi].classes[&c.name], c));
+            }
+        }
+        let depth = |m: &crate::model::Model, tm: TmplId| {
+            let (mut d, mut cur) = (0usize, m.tmpls[tm as usize].parent);
+            while let Some(p) = cur {
+                d += 1;
+                cur = m.tmpls[p as usize].parent;
+            }
+            d
+        };
+        order.sort_by_key(|&(mi, tm, _)| (depth(&self.m, tm), mi, tm));
+        let shapes: Vec<_> = (0..modules.len())
+            .map(|mi| crate::ctor_phase::plain_shapes(&modules[mi].1.classes))
+            .collect();
+        for (mi, tm, c) in order {
+            let setters = self.chain_setters(tm);
+            let callees = self.chain_callees(tm);
+            let ph = crate::ctor_phase::analyze_in_present_ms(
+                c,
+                &shapes[mi],
+                &Default::default(),
+                &callees,
+                &setters,
+                self.m.ns_pairs,
+            );
+            self.ctor_phase.insert(tm, ph);
         }
         self.settle_rule_m(&modules, None);
         self.ctor_phase_present(&modules, None);
@@ -481,6 +511,8 @@ impl<'a> Gen<'a> {
         }
         let saved = (self.order_ok, self.loop_depth);
         (self.order_ok, self.loop_depth) = (true, 0);
+        // Rule ONCE: this body's own at-most-once fact.
+        let amo_saved = std::mem::replace(&mut self.at_most_once_pos, true);
         let list_saved = self.list_enter_body();
         // The whole top-level body is one narrowing body; a unit's slice of
         // it is not (its locals are the whole body's).
@@ -496,6 +528,7 @@ impl<'a> Gen<'a> {
             self.narrow_exit_body(top);
         }
         (self.order_ok, self.loop_depth) = saved;
+        self.at_most_once_pos = amo_saved;
         self.list_body = list_saved;
         // Codegen invokes this owned body when the module evaluates. Follow
         // that explicit FuncId edge only after the owning init is activated.

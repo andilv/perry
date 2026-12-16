@@ -1,9 +1,8 @@
 //! A body region's entry tests (`emit_number_entry_tests`) read loop-carried
-//! locals, and a read of a possibly-String slot used to open `str_addref`
-//! blocks. The entry branch was then written into the block saved before the
-//! tests, leaving the last block without a terminator (invalid IR), and the
-//! test's addref was never released. The test reads only the tag: it must
-//! open no block and take no reference.
+//! locals. The read of a possibly-String slot must read only the tag: opening a
+//! `str_addref` block would write the entry branch into the block saved before the tests,
+//! leaving the last block without a terminator (invalid IR), and the addref would never
+//! be released.
 use perry_codegen::{compile_module, CompileOptions};
 use perry_diagnostics::SourceCache;
 use perry_hir::lower_module;
@@ -37,8 +36,12 @@ fn unterminated_blocks(ir: &str) -> Vec<String> {
     fn close(label: &str, last: &str, bad: &mut Vec<String>) {
         let stmt = last.split_once(" = ").map_or(last, |(_, r)| r);
         let op = stmt.split_whitespace().next().unwrap_or("");
-        if !label.is_empty() && !last.is_empty()
-            && !matches!(op, "br" | "ret" | "switch" | "unreachable" | "invoke" | "resume")
+        if !label.is_empty()
+            && !last.is_empty()
+            && !matches!(
+                op,
+                "br" | "ret" | "switch" | "unreachable" | "invoke" | "resume"
+            )
         {
             bad.push(format!("{label}: ends with `{last}`"));
         }

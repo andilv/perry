@@ -336,7 +336,7 @@ static EMPTY_INDEX: [u32; 1] = [u32::MAX];
 static mut CHECKED_LAYOUT: crate::object::layout_desc::PerryLayoutDesc =
     crate::object::layout_desc::PerryLayoutDesc {
         image_keys: std::ptr::null_mut(),
-        shape_id: 0,
+        shape_id: std::sync::atomic::AtomicU32::new(0),
         gc_plan: 0,
         family: 0x41574202,
         variant: 0,
@@ -779,8 +779,7 @@ mod proto_image {
                     None,
                 );
                 (*attrs).words[i] = previous;
-                (*list).slots[1 + i] =
-                    crate::JSValue::string_ptr(atom.string.cast_mut()).bits();
+                (*list).slots[1 + i] = crate::JSValue::string_ptr(atom.string.cast_mut()).bits();
             }
             (*list).slots[0] = crate::value::POINTER_TAG
                 | (std::ptr::addr_of_mut!((*attrs).arr) as u64 & crate::value::POINTER_MASK);
@@ -870,9 +869,18 @@ fn an_image_prototype_key_list_is_the_list_the_keys_compute() {
         crate::test_support::bootstrap_test_thread();
         let cell = proto_image::list() as usize;
         let expected = vec![
-            (b"constructor".to_vec(), crate::object::key_attrs::ENTRY_NON_ENUMERABLE),
-            (b"next".to_vec(), crate::object::key_attrs::ENTRY_NON_ENUMERABLE),
-            (b"return".to_vec(), crate::object::key_attrs::ENTRY_NON_ENUMERABLE),
+            (
+                b"constructor".to_vec(),
+                crate::object::key_attrs::ENTRY_NON_ENUMERABLE,
+            ),
+            (
+                b"next".to_vec(),
+                crate::object::key_attrs::ENTRY_NON_ENUMERABLE,
+            ),
+            (
+                b"return".to_vec(),
+                crate::object::key_attrs::ENTRY_NON_ENUMERABLE,
+            ),
         ];
         unsafe {
             // A declaration whose source order disagrees with the cell never

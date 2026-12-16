@@ -118,7 +118,7 @@ pub(super) fn baseline_of(t: &CanonicalTable) -> CanonBaseline {
             nodes.push(x);
         }
     }
-    let mut heads: Vec<((u32, u64), u32)> = t.edges.iter().map(|(k, v)| (*k, *v)).collect();
+    let mut heads: Vec<((u32, u64), u32)> = t.edges.iter().collect();
     heads.sort_unstable();
     CanonBaseline {
         nodes,
@@ -461,6 +461,12 @@ pub(crate) fn snap_image_canon_replay(
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
 pub(super) fn reset_to(t: &mut CanonicalTable, b: &CanonBaseline) {
+    // GC review C4/C5: a restore rewrites every row, so it never runs on an
+    // adopted band (whose rows must stay band nodes). The capture runs it on
+    // a thread of its own whose trie is born fresh (`snap_image.rs`, the
+    // replay worker spawned for `snap_image_canon_replay_apart`), and only
+    // the primary agent ever adopts the band (`claim_static_band`, once).
+    assert!(!t.nodes.is_image(), "snapshot restore on an adopted band");
     t.nodes.clear();
     for (id, x) in b.nodes.iter().enumerate() {
         t.nodes.push(Node {
@@ -524,7 +530,7 @@ pub(super) fn view_of(t: &CanonicalTable) -> TrieView {
             owner,
         ));
     }
-    let mut heads: Vec<((u32, u64), u32)> = t.edges.iter().map(|(k, v)| (*k, *v)).collect();
+    let mut heads: Vec<((u32, u64), u32)> = t.edges.iter().collect();
     heads.sort_unstable();
     TrieView {
         nodes,
@@ -789,7 +795,7 @@ mod tests {
             }
             v
         };
-        let mut heads: Vec<_> = t.edges.iter().map(|(k, v)| (*k, *v)).collect();
+        let mut heads: Vec<_> = t.edges.iter().collect();
         heads.sort_unstable();
         assert_eq!(heads.len(), r.edges.len());
         for (k, h) in heads {

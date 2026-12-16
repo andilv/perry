@@ -1,23 +1,60 @@
-//! #6386: direct lowering for DataView accessor method calls.
+//! DataView accessor method calls: `dv.getUint32(off, le)`, `dv.setFloat64(off, v)`.
 //!
-//! `dv.getFloat64(off, le)` / `dv.setInt32(off, v)` on a receiver whose
-//! STATIC type is `DataView` previously lowered to the fully generic
-//! `js_typed_feedback_native_call_method_by_id` tower — per call: a method-id
-//! resolution, a typed-feedback observation, an args `Vec` + handle-scope
-//! setup, then the buffer-registry dispatch ladder (`is_registered_buffer` →
-//! own-prop shadow probe → `is_data_view` → suffix re-parse). This lowers the
-//! same calls to one `js_data_view_{get,set}_direct` call carrying the
-//! pre-resolved element-kind code.
+//! #6386: a call of the `get*`/`set*` family on a receiver whose static type
+//! is `DataView` (or is unknown) lowers to one `js_data_view_{get,set}_direct`
+//! call carrying the pre-resolved element-kind code. That runtime entry
+//! re-checks the receiver (a variable whose static type was violated at run
+//! time, a shadowed method, exotica) and falls back to the generic dispatcher.
 //!
-//! The runtime entry re-checks the receiver (a variable whose static type
-//! was violated at runtime, a shadowed method, exotica) and falls back to the
-//! generic dispatcher, so this is a pure fast path — semantics unchanged.
+//! DVINLINE1/2: the access is inline where the receiver is selected as a
+//! DataView, the same contract typed arrays have ("types pick the lowering,
+//! the header proves it"): the receiver's declared type names `DataView`
+//! (alone or beside `null`/`undefined`), or the whole-program facts prove the
+//! site (`native_member_proven`: every receiver value is a DataView birth, no
+//! receiver owns the key and no write reaches it on `%DataView.prototype%`,
+//! wpfacts `NativeFamily::DataView`). The selection is never trusted: the
+//! value's own cell admits it, in O(1), at every access, with no call:
+//!
+//! 1. the receiver is a heap pointer whose header names exactly a DataView
+//!    view (`byte_cell::resolve`; the type compare also rejects a
+//!    length-tracking view), whose owner is a plain ArrayBuffer: neither
+//!    resizable nor detached, neither shared nor a native arena. `null`,
+//!    `undefined` and every other value fail it;
+//! 2. (declared sites) the view's link word is its owner, i.e. it has no
+//!    property bag: no own `getUint32` and no recorded `[[Prototype]]`; and
+//!    `%DataView.prototype%` carries no shadow bit (its agent slot
+//!    `INTRINSIC_DATA_VIEW_PROTO`: never written, defined, deleted or relinked
+//!    by the program, the runtime's `data_view_prototype_unwritten`). A
+//!    facts-proven site needs neither: the facts say no receiver owns the key
+//!    and no write reaches the member;
+//! 3. the offset is an exact integer `i` in `[0, 2^31)` with
+//!    `i + size <= byteLength` (the view's length word: exact for a view over
+//!    a fixed-length, attached buffer, which step 1 established). `ToIndex`
+//!    of such a Number is the Number itself;
+//! 4. `littleEndian` is a literal, absent, or a Boolean / `undefined` at run
+//!    time (ToBoolean without a call);
+//! 5. (set) the value is a plain Number: ToNumber has no side effect, and an
+//!    integer kind's ToIntN is the low bits of `fptosi` for `|v| < 2^63`.
+//!
+//! Then the bytes are read or written unaligned, byte-swapped for the
+//! non-native order. Every other case (out of bounds, a non-index offset, a
+//! detached, resized or shared buffer, a bagged or non-DataView receiver, a
+//! value needing ToNumber/ToBigInt, the BigInt and Float16 kinds) takes the
+//! runtime entry with the operands already evaluated: each operand is
+//! evaluated exactly once on every path, and the entry performs the complete
+//! GetViewValue / SetViewValue in spec order (the RangeError and TypeError
+//! texts are its own). No call or safepoint lies between the cell loads and
+//! the access, so a moving collection cannot invalidate the data pointer; the
+//! loads are plain loads that LLVM may hoist where nothing can write them.
 
 use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::expr::FnCtx;
-use crate::types::{DOUBLE, I32};
+use crate::types::{DOUBLE, F32, I1, I16, I32, I64, I8};
+
+/// The DataView view brand (`GC_TYPE_BUFFER_DATA_VIEW`, without the view bit).
+pub(crate) const DATA_VIEW_BRAND: u8 = crate::runtime_abi::GC_TYPE_BUFFER_DATA_VIEW;
 
 /// Classify a DataView accessor method name: `Some((is_set, kind_code))` for
 /// the `get*`/`set*` numeric family. `kind_code` is the ABI contract with
@@ -48,13 +85,83 @@ fn classify_data_view_accessor(method: &str) -> Option<(bool, i32)> {
     Some((is_set, kind_code))
 }
 
-/// Try to lower `object.<property>(args)` as a direct DataView accessor call.
+/// The byte width of an inline kind; `None` for the kinds that stay on the
+/// runtime entry (BigInt64/BigUint64 box a BigInt or need ToBigInt; Float16
+/// rounds through the runtime's binary16 helpers).
+fn inline_width(kind_code: i32) -> Option<u32> {
+    match kind_code {
+        0 | 1 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        7 => Some(8),
+        _ => None,
+    }
+}
+
+fn lane_type(width: u32) -> crate::types::LlvmType {
+    match width {
+        1 => I8,
+        2 => I16,
+        4 => I32,
+        _ => I64,
+    }
+}
+
+/// The byte order the `littleEndian` operand selects, where it is static:
+/// absent or a `false` literal is big-endian, a `true` literal little-endian.
+fn static_little(args: &[Expr], index: usize) -> Option<bool> {
+    match args.get(index) {
+        None => Some(false),
+        Some(Expr::Bool(b)) => Some(*b),
+        Some(Expr::Undefined) => Some(false),
+        _ => None,
+    }
+}
+
+/// How a site lowers: the runtime entry alone, the inline arm behind the
+/// declared receiver's full admission (step 2 included), or the inline arm
+/// at a facts-proven site (step 2 dropped).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Admission {
+    Declared,
+    Proven,
+}
+
+/// Does the receiver's declared type name `DataView` (alone, or beside
+/// `null` / `undefined`)? Only a selector: the cell test decides.
+pub(crate) fn declared_data_view(ctx: &FnCtx<'_>, object: &Expr) -> bool {
+    if crate::type_analysis::receiver_class_name(ctx, object).as_deref() == Some("DataView") {
+        return true;
+    }
+    let Expr::LocalGet(id) = object else {
+        return false;
+    };
+    // The annotation only selects the checked arm (even for a reassigned
+    // binding): the cell test admits the live value at every access.
+    let members = match ctx.local_type_hint(id) {
+        Some(perry_hir::types::Type::Named(n)) => return n == "DataView",
+        Some(perry_hir::types::Type::Union(members)) => members,
+        _ => return false,
+    };
+    let mut named = false;
+    for member in members {
+        match member {
+            perry_hir::types::Type::Named(n) if n == "DataView" => named = true,
+            perry_hir::types::Type::Null | perry_hir::types::Type::Void => {}
+            _ => return false,
+        }
+    }
+    named
+}
+
+/// Try to lower `object.<property>(args)` as a DataView accessor call.
 /// Returns `Ok(None)` when the method/arity doesn't match the direct form —
 /// the generic dispatch path then handles it (missing REQUIRED arguments stay
 /// on the generic path so its argument-defaulting behavior is preserved
 /// exactly; extra arguments beyond the accessor's arity likewise).
 pub(super) fn try_emit_data_view_accessor(
     ctx: &mut FnCtx<'_>,
+    callee: &Expr,
     object: &Expr,
     property: &str,
     args: &[Expr],
@@ -67,9 +174,70 @@ pub(super) fn try_emit_data_view_accessor(
     if args.len() < min_args || args.len() > max_args {
         return Ok(None);
     }
+    // Decided before any operand is emitted: the inline arm and the runtime
+    // entry share the one evaluation of the operands below.
+    let admission = if ctx.disable_buffer_fast_path || inline_width(kind_code).is_none() {
+        None
+    } else if crate::builtin_proto::native_member_proven(ctx, callee) {
+        Some(Admission::Proven)
+    } else if declared_data_view(ctx, object) {
+        Some(Admission::Declared)
+    } else {
+        None
+    };
+    let inline = admission.and_then(|a| inline_width(kind_code).map(|w| (w, a)));
     // #11789 sweep: the receiver is held across every argument and each
     // argument across the ones after it.
     let (recv, lowered, group) = super::lower_operands_rooted(ctx, object, args)?;
+    let little_index = if is_set { 2 } else { 1 };
+    let result = match inline {
+        Some((width, admission)) => {
+            let little = static_little(args, little_index);
+            let proof = crate::expr::u8_buffer_read::byte_view_param_for(
+                ctx,
+                object,
+                &recv,
+                &[DATA_VIEW_BRAND],
+            );
+            emit_inline(
+                ctx,
+                proof.as_ref(),
+                &recv,
+                &lowered,
+                is_set,
+                kind_code,
+                width,
+                admission,
+                little,
+                args.len(),
+                call_byte_offset,
+            )
+        }
+        None => emit_direct_call(
+            ctx,
+            &recv,
+            &lowered,
+            is_set,
+            kind_code,
+            args.len(),
+            call_byte_offset,
+        ),
+    };
+    group.release(ctx);
+    Ok(Some(result))
+}
+
+/// The runtime entry `js_data_view_{get,set}_direct` on the evaluated
+/// operands.
+fn emit_direct_call(
+    ctx: &mut FnCtx<'_>,
+    recv: &str,
+    lowered: &[String],
+    is_set: bool,
+    kind_code: i32,
+    argc: usize,
+    call_byte_offset: u32,
+) -> String {
     // Absent littleEndian lowers to undefined — the runtime evaluates its
     // truthiness exactly like the generic path's `truthy(args[2])`.
     let undef = ctx
@@ -78,16 +246,16 @@ pub(super) fn try_emit_data_view_accessor(
     // The accessors can throw (RangeError on an out-of-bounds offset, the
     // offset's `valueOf`) — record the call location for the error message.
     crate::expr::calls::emit_call_location_at(ctx, call_byte_offset);
-    let argc = args.len().to_string();
+    let argc = argc.to_string();
     let kind = kind_code.to_string();
     let blk = ctx.block();
-    let result = if is_set {
+    if is_set {
         let little = lowered.get(2).unwrap_or(&undef);
         blk.call(
             DOUBLE,
             "js_data_view_set_direct",
             &[
-                (DOUBLE, &recv),
+                (DOUBLE, recv),
                 (DOUBLE, &lowered[0]),
                 (DOUBLE, &lowered[1]),
                 (DOUBLE, little),
@@ -101,14 +269,314 @@ pub(super) fn try_emit_data_view_accessor(
             DOUBLE,
             "js_data_view_get_direct",
             &[
-                (DOUBLE, &recv),
+                (DOUBLE, recv),
                 (DOUBLE, &lowered[0]),
                 (DOUBLE, little),
                 (I32, &kind),
                 (I32, &argc),
             ],
         )
+    }
+}
+
+/// Steps 1 to 5 of the module docs, the access, and the runtime entry on
+/// every miss. `little`: the static byte order, or `None` to test the
+/// operand at run time.
+#[allow(clippy::too_many_arguments)]
+fn emit_inline(
+    ctx: &mut FnCtx<'_>,
+    proof: Option<&crate::collectors::ByteViewParamAccess>,
+    recv: &str,
+    lowered: &[String],
+    is_set: bool,
+    kind_code: i32,
+    width: u32,
+    admission: Admission,
+    little: Option<bool>,
+    argc: usize,
+    call_byte_offset: u32,
+) -> String {
+    // An integer read at a facts-proven site merges its lane as an i32 and
+    // converts once after the merge (`int_merge` below).
+    let int_merge = !is_set && kind_code <= 5 && admission == Admission::Proven;
+    let slow = ctx.new_block("dv.slow");
+    let access_b = ctx.new_block("dv.access");
+    let done = ctx.new_block("dv.done");
+    let slow_l = ctx.block_label(slow);
+    let access_l = ctx.block_label(access_b);
+    let done_l = ctx.block_label(done);
+
+    let (cell, unbagged) = admit_cell(ctx, proof, recv, admission == Admission::Declared, &slow_l);
+    let blk = ctx.block();
+    // Step 3: an exact integer offset in [0, 2^31) with offset + width <= length.
+    let key = &lowered[0];
+    let converted = blk.fptosi(DOUBLE, key, I32);
+    // Out of range or NaN, `fptosi` is poison; frozen, it is some i32 that
+    // cannot convert back to the key, so the round trip rejects it.
+    let index = blk.freeze(I32, &converted);
+    let back = blk.sitofp(I32, &index, DOUBLE);
+    let exact = blk.fcmp("oeq", &back, key);
+    let non_negative = blk.icmp_sge(I32, &index, "0");
+    let index = blk.zext(I32, &index, I64);
+    let end = blk.add(I64, &index, &width.to_string());
+    let len = blk.zext(I32, &cell.len, I64);
+    let in_bounds = blk.icmp_ule(I64, &end, &len);
+    let mut ok = blk.and(I1, &unbagged, &exact);
+    ok = blk.and(I1, &ok, &non_negative);
+    ok = blk.and(I1, &ok, &in_bounds);
+    // Step 4: the byte order.
+    let little_index = if is_set { 2 } else { 1 };
+    let dynamic_little = match little {
+        Some(_) => None,
+        None => {
+            let bits = blk.bitcast_double_to_i64(&lowered[little_index]);
+            let is_true = blk.icmp_eq(I64, &bits, crate::nanbox::TAG_TRUE_I64);
+            let is_false = blk.icmp_eq(I64, &bits, crate::nanbox::TAG_FALSE_I64);
+            let is_undef = blk.icmp_eq(I64, &bits, crate::nanbox::TAG_UNDEFINED_I64);
+            let known = blk.or(I1, &is_true, &is_false);
+            let known = blk.or(I1, &known, &is_undef);
+            ok = blk.and(I1, &ok, &known);
+            Some(is_true)
+        }
     };
-    group.release(ctx);
-    Ok(Some(result))
+    // Step 5: a plain Number value.
+    if is_set {
+        let bits = blk.bitcast_double_to_i64(&lowered[1]);
+        let number = if kind_code <= 5 {
+            // |v| < 2^63 (biased exponent below 1086): a finite Number whose
+            // ToIntN is the low bits of `fptosi i64`. NaN, infinities, huge
+            // values and every NaN-boxed value have a larger exponent field.
+            let doubled = blk.shl(I64, &bits, "1");
+            let exponent = blk.lshr(I64, &doubled, "53");
+            blk.icmp_ult(I64, &exponent, "1086")
+        } else {
+            crate::codegen::emit_plain_number_bits_test(blk, &bits)
+        };
+        ok = blk.and(I1, &ok, &number);
+    }
+    blk.cond_br(&ok, &access_l, &slow_l);
+
+    ctx.current_block = access_b;
+    let blk = ctx.block();
+    let addr = blk.add(I64, &cell.data, &index);
+    let ptr = blk.inttoptr(I64, &addr);
+    let ty = lane_type(width);
+    let native_little = cfg!(target_endian = "little");
+    // Raw lane bits <-> the requested order: swap when it differs from the
+    // target's. A dynamic order selects between the two.
+    let to_order = |blk: &mut crate::block::LlBlock, raw: &str| -> String {
+        if width == 1 {
+            return raw.to_string();
+        }
+        let intrinsic = format!("llvm.bswap.i{}", width * 8);
+        match (little, &dynamic_little) {
+            (Some(l), _) if l == native_little => raw.to_string(),
+            (Some(_), _) => blk.call(ty, &intrinsic, &[(ty, raw)]),
+            (None, Some(is_little)) => {
+                let swapped = blk.call(ty, &intrinsic, &[(ty, raw)]);
+                let (when_little, when_big) = if native_little {
+                    (raw.to_string(), swapped)
+                } else {
+                    (swapped, raw.to_string())
+                };
+                blk.select(I1, is_little, ty, &when_little, &when_big)
+            }
+            (None, None) => unreachable!("a dynamic order has its test"),
+        }
+    };
+    let fast = if is_set {
+        let value = &lowered[1];
+        let raw = match kind_code {
+            6 => {
+                let narrowed = blk.fptrunc(DOUBLE, value, F32);
+                let r = blk.fresh_reg();
+                blk.emit_raw(format!("{r} = bitcast float {narrowed} to i32"));
+                r
+            }
+            7 => blk.bitcast_double_to_i64(value),
+            _ => {
+                // In range (checked above): truncation, then the low bits,
+                // is ToIntN / ToUintN.
+                let wide = blk.fptosi(DOUBLE, value, I64);
+                if ty == I64 {
+                    wide
+                } else {
+                    blk.trunc(I64, &wide, ty)
+                }
+            }
+        };
+        let ordered = to_order(blk, &raw);
+        blk.store_aligned(ty, &ordered, &ptr, 1);
+        blk.bitcast_i64_to_double(crate::nanbox::TAG_UNDEFINED_I64)
+    } else {
+        let raw = blk.load_aligned(ty, &ptr, 1);
+        let lane = to_order(blk, &raw);
+        match kind_code {
+            0 | 2 if int_merge => blk.sext(ty, &lane, I32),
+            1 | 3 if int_merge => blk.zext(ty, &lane, I32),
+            4 | 5 if int_merge => lane,
+            0 | 2 | 4 => blk.sitofp(ty, &lane, DOUBLE),
+            1 | 3 | 5 => blk.uitofp(ty, &lane, DOUBLE),
+            6 => {
+                let f = blk.bitcast_i32_to_float(&lane);
+                let f = blk.fpext(F32, &f, DOUBLE);
+                crate::expr::nanbox_inline::canonicalize_lane_f64(blk, &f)
+            }
+            _ => {
+                let f = blk.bitcast_i64_to_double(&lane);
+                crate::expr::nanbox_inline::canonicalize_lane_f64(blk, &f)
+            }
+        }
+    };
+    let fast_end = ctx.block().label.clone();
+    ctx.block().br(&done_l);
+
+    ctx.current_block = slow;
+    let _fallback_decision = crate::fallback_diag::decision(
+        "DataView accessor guard declined; complete GetViewValue/SetViewValue required",
+        "receiver brand/bag/offset/order/value admissibility",
+    );
+    let slow_value = emit_direct_call(
+        ctx,
+        recv,
+        lowered,
+        is_set,
+        kind_code,
+        argc,
+        call_byte_offset,
+    );
+    if int_merge {
+        // At a facts-proven site every receiver is a DataView birth whose
+        // accessor is the intrinsic, so the runtime entry answers a Number of
+        // the element type's range (GetViewValue, RawBytesToNumeric) or
+        // throws: its i32 bits are exact (`fptoui` for Uint32). Frozen, a
+        // conversion can never be poison. The merged lane converts to a Number
+        // once, so a ToInt32 / ToUint32 consumer (`Math.imul`, `|`, `&`, `^`,
+        // the shifts, an Int32Array store) reads the integer bits directly:
+        // `fptosi (uitofp i32 x)` folds to `x`.
+        let blk = ctx.block();
+        let converted = if kind_code == 5 {
+            blk.fptoui(DOUBLE, &slow_value, I32)
+        } else {
+            blk.fptosi(DOUBLE, &slow_value, I32)
+        };
+        let slow_lane = blk.freeze(I32, &converted);
+        let slow_end = ctx.block().label.clone();
+        ctx.block().br(&done_l);
+        ctx.current_block = done;
+        let blk = ctx.block();
+        let merged = blk.phi(I32, &[(&fast, &fast_end), (&slow_lane, &slow_end)]);
+        return match kind_code {
+            1 | 3 | 5 => blk.uitofp(I32, &merged, DOUBLE),
+            _ => blk.sitofp(I32, &merged, DOUBLE),
+        };
+    }
+    let slow_end = ctx.block().label.clone();
+    ctx.block().br(&done_l);
+
+    ctx.current_block = done;
+    ctx.block()
+        .phi(DOUBLE, &[(&fast, &fast_end), (&slow_value, &slow_end)])
+}
+
+/// Steps 1 and 2 of the module docs for an evaluated receiver `recv`: the
+/// DataView cell (from the entry proof `proof` when there is one, else
+/// resolved here; every other value branches to `slow_l`), and the i1 "no
+/// own property and a pristine `%DataView.prototype%`" test, the constant
+/// `true` unless `declared` (a facts-proven site needs neither). Shared by the
+/// accessor methods and the `byteLength` / `byteOffset` / `buffer` reads
+/// (`property_get::data_view_named`).
+pub(crate) fn admit_cell(
+    ctx: &mut FnCtx<'_>,
+    proof: Option<&crate::collectors::ByteViewParamAccess>,
+    recv: &str,
+    declared: bool,
+    slow_l: &str,
+) -> (crate::expr::byte_cell::Access, String) {
+    // Step 1: header, owner, store (no call, no safepoint). An immutable
+    // binding whose loops call accessors holds the entry proof instead: one
+    // resolution (and the bag test) per entry and after each call.
+    let (cell, bag_tested) = match proof {
+        Some(param) => {
+            let bits = ctx.block().bitcast_double_to_i64(recv);
+            let raw = ctx.block().and(I64, &bits, crate::nanbox::POINTER_MASK_I64);
+            let admitted = ctx.new_block("dv.hoisted");
+            let admitted_l = ctx.block_label(admitted);
+            ctx.block().cond_br(&param.valid_i1, &admitted_l, slow_l);
+            ctx.current_block = admitted;
+            let len = ctx.block().load(I32, &param.length_slot);
+            let owner = ctx.block().load(I64, &param.owner_raw_slot);
+            let cell = crate::expr::byte_cell::Access {
+                raw,
+                word: String::new(),
+                owner,
+                data: param.data_i64.clone(),
+                len,
+            };
+            (cell, true)
+        }
+        None => (
+            crate::expr::byte_cell::resolve(ctx, recv, &[DATA_VIEW_BRAND], slow_l),
+            false,
+        ),
+    };
+    // Step 2 (declared sites): the prototype's shadow bit, then no bag (an
+    // unbagged view links its owner directly). A proof's refresh tested both
+    // (`byte_cell::refresh_param`), and only a call, which dirties the
+    // proof, can change either.
+    let unbagged = if !declared || bag_tested {
+        "true".to_string()
+    } else {
+        let word = crate::expr::agent_ptr::emit_intrinsic_shadow_word(
+            ctx,
+            crate::runtime_abi::INTRINSIC_DATA_VIEW_PROTO,
+        );
+        let blk = ctx.block();
+        let pristine = crate::proto_constants::emit_word_unshadowed(blk, &word);
+        let link_addr = blk.add(I64, &cell.raw, &crate::runtime_abi::BYTES_LINK.to_string());
+        let link_ptr = blk.inttoptr(I64, &link_addr);
+        let link = blk.load(I64, &link_ptr);
+        let own = blk.icmp_eq(I64, &link, &cell.owner);
+        blk.and(I1, &own, &pristine)
+    };
+    (cell, unbagged)
+}
+
+/// R-RECV-ONCE: a never-reassigned DataView parameter whose loops call its
+/// accessors gets the entry proof the byte-cell parameters use
+/// (`byte_cell::materialize_param`): its header, owner, data and length are
+/// resolved once per entry and again only after a call dirtied the proof.
+pub(crate) fn install_param_proof(ctx: &mut FnCtx<'_>, body: &[perry_hir::Stmt], id: u32) {
+    if !declared_data_view(ctx, &Expr::LocalGet(id)) || !accessor_in_loop(body, id) {
+        return;
+    }
+    let Some(slot) = ctx.locals.get(&id).cloned() else {
+        return;
+    };
+    let boxed = ctx.block().load(DOUBLE, &slot);
+    crate::expr::byte_cell::materialize_param(ctx, id, &boxed, &[DATA_VIEW_BRAND]);
+}
+
+/// A loop of `body` calls a DataView accessor on local `id`, or reads its
+/// `byteLength` / `byteOffset` / `buffer`.
+fn accessor_in_loop(body: &[perry_hir::Stmt], id: u32) -> bool {
+    let on_id = |object: &Expr| matches!(object, Expr::LocalGet(r) if *r == id);
+    crate::expr::u8_buffer_read::loop_matches(body, &|expr| match expr {
+        Expr::Call { callee, .. } => matches!(callee.as_ref(),
+            Expr::PropertyGet { object, property, .. }
+                if on_id(object) && classify_data_view_accessor(property).is_some()),
+        Expr::PropertyGet {
+            object, property, ..
+        } => {
+            on_id(object)
+                && crate::expr::property_get::data_view_named::DataViewNamed::of(property).is_some()
+        }
+        _ => false,
+    })
+}
+
+/// The DataView brand set of an entry proof: its refresh also admits only an
+/// unbagged view (a bag is attached by a runtime call, which dirties the proof).
+pub(crate) fn is_data_view_proof(brands: &[u8]) -> bool {
+    brands == [DATA_VIEW_BRAND]
 }

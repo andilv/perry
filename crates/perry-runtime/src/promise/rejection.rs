@@ -172,7 +172,7 @@ fn rejection_diag(stage: &str, promise: *mut Promise) {
         reason.to_bits(),
         describe_rejection_reason(reason),
     );
-    eprintln!("{}", std::backtrace::Backtrace::force_capture());
+    eprintln!("{}", crate::diagnostic_backtrace());
 }
 
 /// Tag-class + preview description of a rejection reason for the
@@ -421,7 +421,7 @@ fn emit_rejection_handled(promise: *mut Promise) {
 /// without an inner trap it would longjmp into the microtask trap and be
 /// silently swallowed. Node treats it as an ordinary uncaught exception:
 /// `uncaughtException` listeners see it, otherwise the process dies. Mirrors
-/// `timer::with_timer_uncaught_trap`, which does the same for timer callbacks
+/// `exception::with_uncaught_trap`, which does the same for timer callbacks
 /// fired from the same drain.
 fn with_listener_uncaught_trap<F: FnOnce()>(f: F) {
     // The body runs under the trap shim (`exception::trap`). The
@@ -492,24 +492,19 @@ fn report_unhandled(promise: *mut Promise) {
 }
 
 /// Surface the rejection reason instead of the bare, opaque
-/// "Uncaught (in promise)" line (#4841): an unhandled rejection that carried a
-/// `TypeError: ...` previously printed nothing useful, forcing users to wrap
-/// every call in `.catch` just to learn what failed. Prefer the rejection
-/// Error's `stack` (it begins with `<Name>: <message>` and carries `at <frame>`
-/// file:line lines) so the throw site is visible — mirrors the synchronous
-/// uncaught-throw handler (`exception::print_uncaught`). Falls back to ToString
+/// "Uncaught (in promise)" line (#4841), so users need not wrap every call in `.catch`
+/// to learn what failed. Prefer the rejection Error's `stack` (it begins with `<Name>:
+/// <message>` and carries `at <frame>` file:line lines) so the throw site is visible — mirrors
+/// the synchronous uncaught-throw handler (`exception::print_uncaught`). Falls back to ToString
 /// for non-Error reasons / empty stacks.
 fn print_unhandled_diagnostic(reason: f64) {
     let bits = reason.to_bits();
     if (bits >> 48) == 0x7FFD {
         let ptr = (bits & 0x0000_FFFF_FFFF_FFFF) as usize;
-        // Band+plausibility gate (2026-07-02 audit): a POINTER-tagged rejection
-        // reason can be a registry HANDLE (a fetch Response id in the 0x40000
-        // band — `fetch().then(r => { throw r })` uncaught) — the old bare
-        // `>= 0x10000` deref'd the id as memory instead of printing the
-        // fallback line.
-        // #8113: `GcHeader.obj_type == GC_TYPE_ERROR` (which subsumes the
-        // band+plausibility gate above), not a raw offset-0 read.
+        // A POINTER-tagged rejection reason can be a registry HANDLE (a fetch Response id in the
+        // 0x40000 band, e.g. `fetch().then(r => { throw r })` uncaught), so the id must never be
+        // dereferenced as memory. #8113: gate on `GcHeader.obj_type == GC_TYPE_ERROR`, not on a
+        // raw offset-0 read.
         if unsafe { crate::error::ptr_is_native_error(ptr) } {
             // #9486: through the accessor — see above. This is the line that
             // prints an unhandled rejection's trace, so a null read here is

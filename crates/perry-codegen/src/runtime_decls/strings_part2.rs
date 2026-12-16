@@ -58,6 +58,7 @@ pub(crate) fn declare_phase_b_strings_part2(module: &mut LlModule) {
     module.declare_function("js_math_acosh", DOUBLE, &[DOUBLE]);
     module.declare_function("js_math_atanh", DOUBLE, &[DOUBLE]);
     module.declare_function("js_math_hypot", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_math_hypot_n", DOUBLE, &[PTR, I32]);
     module.declare_function("js_object_is", DOUBLE, &[DOUBLE, DOUBLE]);
     // Path + URI (wired in expr.rs; runtime already implemented).
     module.declare_function("js_path_normalize", I64, &[I64]);
@@ -169,6 +170,11 @@ pub(crate) fn declare_phase_b_strings_part2(module: &mut LlModule) {
         "js_typed_array_subarray",
         I64,
         &[I64, I32, DOUBLE, I32, DOUBLE],
+    );
+    module.declare_function(
+        "js_typed_array_subarray_call",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE, I32],
     );
     // Object introspection / mutation (Agent A's accessor-descriptor work).
     module.declare_function("js_object_has_own", DOUBLE, &[DOUBLE, DOUBLE]);
@@ -818,6 +824,10 @@ pub(crate) fn declare_phase_b_strings_part2(module: &mut LlModule) {
     module.declare_function("js_array_some", DOUBLE, &[I64, I64]);
     module.declare_function("js_array_every", DOUBLE, &[I64, I64]);
     module.declare_function("js_array_callback_element", DOUBLE, &[I64, I32]);
+    module.declare_function("js_array_map_begin", I64, &[I64]);
+    module.declare_function("js_array_map_put", VOID, &[I64, I32, DOUBLE]);
+    module.declare_function("js_array_map_end", DOUBLE, &[I64]);
+    module.declare_function("js_array_reduce_end", DOUBLE, &[DOUBLE]);
 
     // Phase E: async/await runtime support.
     // Promise polling: state is 0=pending, 1=fulfilled, 2=rejected.
@@ -887,9 +897,8 @@ pub(crate) fn declare_phase_b_strings_part2(module: &mut LlModule) {
     // js_clear_exception() resets the exception state.
     // js_has_exception() returns i32 (1 if exception is active, 0 otherwise).
     // js_enter_finally() / js_leave_finally() bracket finally blocks.
-    // One shape on every native target, windows-msvc included — the
-    // SEH/catchpad variant was removed in #7354 because funclet EH cannot
-    // coexist with rewrite-statepoints-for-gc (see
+    // One shape on every native target, windows-msvc included: funclet EH (SEH/catchpad)
+    // cannot coexist with rewrite-statepoints-for-gc (#7354, see
     // `stmt/try_stmt.rs::emit_eh_dispatch`). WASI keeps setjmp transport:
     // js_try_push(frame sp) arms a handler, js_try_end() pops it.
     module.declare_function("js_eh_pad_enter", VOID, &[PTR, I64]);
@@ -1155,6 +1164,7 @@ pub(crate) fn declare_phase_b_strings_part2(module: &mut LlModule) {
     // Normalize a Request/Response subclass object (for example NextResponse)
     // to its native Fetch registry handle; bare handles pass through.
     module.declare_function("js_fetch_unwrap_handle", DOUBLE, &[DOUBLE]);
+    module.declare_function("js_fetch_is_userland_object", crate::types::I32, &[DOUBLE]);
     // Response BodyInit metadata is reset before argument evaluation so a
     // throwing init expression cannot leak it into a later construction.
     module.declare_function("js_response_body_init_reset", DOUBLE, &[]);
@@ -1228,7 +1238,7 @@ pub(crate) fn declare_phase_b_strings_part2(module: &mut LlModule) {
 
     // Response body getters — handles flow as NaN-boxed POINTER_TAG f64
     // (Phase 1 unification, refs #421). Accessors call `handle_id` to
-    // unbox on entry; codegen no longer needs the fptosi conversion.
+    // unbox on entry; codegen needs no fptosi conversion.
     module.declare_function("js_fetch_response_status", DOUBLE, &[DOUBLE]);
     module.declare_function("js_fetch_response_status_text", I64, &[DOUBLE]);
     module.declare_function("js_fetch_response_ok", DOUBLE, &[DOUBLE]);

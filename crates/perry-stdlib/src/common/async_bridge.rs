@@ -443,6 +443,9 @@ pub extern "C" fn js_stdlib_process_pending() -> i32 {
     // another heap and must be settled — and its converter run — there.
     let agent = current_agent();
 
+    #[cfg(all(target_os = "wasi", feature = "turnloop-http-client"))]
+    crate::turnloop_client::web::pump();
+
     // Process simple resolutions first
     let simple_resolutions: Vec<PendingResolution> = {
         let mut pending = PENDING_RESOLUTIONS.lock().unwrap();
@@ -609,6 +612,10 @@ pub(crate) fn install_turnloop_http_client_active() {
 /// Registered with perry-runtime via js_register_stdlib_has_active()
 /// so the runtime's trampoline calls this when perry-stdlib is linked.
 pub extern "C" fn js_stdlib_has_active_handles() -> i32 {
+    #[cfg(all(target_os = "wasi", feature = "turnloop-http-client"))]
+    if crate::turnloop_client::web::has_pending() {
+        return 1;
+    }
     // External wrapper crates (perry-ext-argon2, -bcrypt, …) dispatch
     // their CPU-bound work through `perry_ffi_spawn_blocking`. Until
     // the closure has run + queued its result, the awaiter's Promise
@@ -737,11 +744,8 @@ pub(super) fn queue_rejection_string(promise: usize, message: String) {
 
 /// Reject `promise_ptr` with `message` on the next pump.
 ///
-/// The tokio-free spelling of `spawn_for_promise(p, async { Err(message) })`,
-/// which bindings used for an argument error found before any work started:
-/// the promise is pinned across the window exactly as the spawn pinned it, and
-/// it settles in the same place, `js_stdlib_process_pending`. What is gone is
-/// the task hop — the rejection no longer waits for a tokio tick to queue it.
+/// For an argument error found before any work started: the promise is pinned
+/// across the window and settles in `js_stdlib_process_pending`.
 ///
 /// # Safety
 /// `promise_ptr` must point to a live Perry Promise.

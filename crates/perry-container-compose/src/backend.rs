@@ -45,11 +45,8 @@ pub struct SecurityProfile {
 
 impl SecurityProfile {
     /// Parse a `security_opt: Vec<String>` from `ComposeService` into
-    /// the structured `SecurityProfile`. Pre-fix the engine had a
-    /// `// Could be parsed from security_opt` TODO and silently
-    /// dropped these fields — a security regression where users
-    /// thought they were hardening containers but the flags never
-    /// reached the runtime.
+    /// the structured `SecurityProfile`. The recognised entries below reach the
+    /// runtime where the backend supports them; other entries are ignored.
     ///
     /// Recognised entries (compose-spec §service.security_opt):
     /// - `"seccomp=<path>"` / `"seccomp:<path>"` → `seccomp`
@@ -188,6 +185,49 @@ pub trait CliProtocol: Send + Sync {
     fn parse_inspect_output(&self, stdout: &str) -> Result<ContainerInfo>;
     fn parse_list_images_output(&self, stdout: &str) -> Result<Vec<ImageInfo>>;
     fn parse_container_id(&self, stdout: &str) -> Result<String>;
+}
+
+/// `stop [--time N] <id>`, the argv shared by the docker and apple protocols.
+fn cli_stop_args(id: &str, timeout: Option<u32>) -> Vec<String> {
+    let mut args = vec!["stop".into()];
+    if let Some(t) = timeout {
+        args.extend(["--time".into(), t.to_string()]);
+    }
+    args.push(id.into());
+    args
+}
+
+/// `exec [--workdir W] [-e K=V]... <id> <cmd...>`, shared by the docker and
+/// apple protocols.
+fn cli_exec_args(
+    id: &str,
+    cmd: &[String],
+    env: Option<&HashMap<String, String>>,
+    workdir: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["exec".into()];
+    if let Some(w) = workdir {
+        args.extend(["--workdir".into(), w.into()]);
+    }
+    if let Some(e) = env {
+        for (k, v) in e {
+            args.extend(["-e".into(), format!("{k}={v}")]);
+        }
+    }
+    args.push(id.into());
+    args.extend(cmd.iter().cloned());
+    args
+}
+
+/// `build -t <image> [-f <file>] <context>`, shared by the docker and apple
+/// protocols.
+fn cli_build_args(spec: &ComposeServiceBuild, image_name: &str) -> Vec<String> {
+    let mut args = vec!["build".into(), "-t".into(), image_name.to_string()];
+    if let Some(ref f) = spec.containerfile {
+        args.extend(["-f".into(), f.clone()]);
+    }
+    args.push(spec.context.as_deref().unwrap_or(".").to_string());
+    args
 }
 
 #[cfg(test)]
@@ -374,13 +414,9 @@ mod tests {
 
     #[test]
     fn test_docker_run_with_security_argv_when_option_value_equals_image() {
-        // Regression: the image slot used to be located by string value,
-        // so a container name equal to the image reference matched the
-        // `--name` VALUE first and the security flags were spliced
-        // between `--name` and its value:
-        //   run --name --security-opt seccomp=default alpine alpine
-        // which corrupts both the name and the command. The image is now
-        // located by construction, so duplicate values are harmless.
+        // The image slot is located by construction, not by string value: a
+        // container name equal to the image reference must not split `--name`
+        // from its value when the security flags are spliced in.
         let proto = DockerProtocol;
         let spec = ContainerSpec {
             image: "alpine".into(),

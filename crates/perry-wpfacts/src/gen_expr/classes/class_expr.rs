@@ -43,6 +43,52 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// The first evaluation's own steps (`ClassExprFresh::
+    /// shared_first_evaluation`), which codegen runs after the evaluation
+    /// stored the shared class into its owner
+    /// (`class_first_evaluation::lower`: `store_evaluation_owner`, then
+    /// `first_init`). Rule R-OWNER-CV: the snapshot of the class's own
+    /// captures in that sequence reads the owner after its store, so a
+    /// capture that is the owner is the evaluated class `cv`, as
+    /// `captured_args` is; never the owner's entry `undefined`.
+    fn shared_first_init(
+        &mut self,
+        fx: &Fx,
+        template: &str,
+        owner: Option<u32>,
+        cv: NodeId,
+        s: &Expr,
+    ) {
+        let mi = fx.module;
+        let steps: &[Expr] = match s {
+            Expr::Sequence(steps) => steps,
+            other => std::slice::from_ref(other),
+        };
+        for step in steps {
+            match (step, owner) {
+                (
+                    Expr::RegisterClassCaptures {
+                        class_name,
+                        captures,
+                    },
+                    Some(o),
+                ) if class_name == template && !self.cell_locals.contains(&(mi, o)) => {
+                    for (i, c) in captures.iter().enumerate() {
+                        let v = match c {
+                            Expr::LocalGet(g) if *g == o => cv,
+                            _ => self.snapshot_read(fx, c),
+                        };
+                        let env = self.class_env(mi, template, i);
+                        self.m.edge(v, env);
+                    }
+                }
+                _ => {
+                    let _ = self.expr(fx, step);
+                }
+            }
+        }
+    }
+
     /// A class expression's evaluation.
     pub(in crate::gen_expr) fn expr_class_expr(&mut self, fx: &Fx, e: &Expr) -> NodeId {
         let mi = fx.module;
@@ -62,21 +108,30 @@ impl<'a> Gen<'a> {
             } => {
                 let cv = self.class_value(mi, template);
                 // Rule C (DECISIONS 251): one template, one class object per
-                // evaluation.
+                // evaluation. Rule ONCE: an expression whose first evaluation
+                // is the shared class, evaluated at most once (at loop depth
+                // 0 of an at-most-once body), has only that evaluation.
+                let once = shared_first_evaluation.is_some()
+                    && self.at_most_once_pos
+                    && self.loop_depth == 0;
                 let publish = |g: &mut Self| {
                     if let Some(tm) = g.resolve_class_name(mi, template) {
                         g.m.tmpls[tm as usize].per_evaluation = true;
                     }
                 };
                 #[cfg(test)]
-                self.packet_class_effect(
-                    mi,
-                    template,
-                    crate::summary::packet::ClassAction::PerEvaluation,
-                    publish,
-                );
+                if !once {
+                    self.packet_class_effect(
+                        mi,
+                        template,
+                        crate::summary::packet::ClassAction::PerEvaluation,
+                        publish,
+                    );
+                }
                 #[cfg(not(test))]
-                publish(self);
+                if !once {
+                    publish(self);
+                }
                 if let Some(id) = evaluation_owner {
                     // The class's self binding gets the class before its
                     // statics run. A binding the HIR made a cell (codegen's
@@ -132,7 +187,7 @@ impl<'a> Gen<'a> {
                     self.m.edge(v, env);
                 }
                 if let Some(s) = shared_first_evaluation {
-                    let _ = self.expr(fx, s);
+                    self.shared_first_init(fx, template, *evaluation_owner, cv, s);
                 }
                 if let Some(p) = evaluated_parent {
                     let v = self.expr(fx, p);
