@@ -24,6 +24,8 @@ pub struct ProgramFactsView {
     /// Known body classifications; absent without the verification mode.
     pub verification_bodies:
         Option<std::sync::Arc<std::collections::BTreeMap<(u32, String), bool>>>,
+    pub verification_native:
+        std::sync::Arc<std::collections::BTreeMap<u32, perry_api_manifest::NativeSignature>>,
     pub verification_module: Option<String>,
     pub verification_sites: Option<std::sync::Arc<Vec<crate::verify_facts::SiteClaim>>>,
     pub dynamic_code_reach: perry_hir::dynamic_code::DynamicCodeReach,
@@ -229,6 +231,10 @@ pub struct FactsArrRep {
     /// may hold stores its elements as I32 words (`expr::rest_elems`), so a
     /// rep-keyed load decodes the word through that accessor (B2).
     pub at_rest: bool,
+    /// wpfacts `ArrRep::noptr` (R-NOPTR-ELEM): no element word of any Array
+    /// the value may hold is ever a pointer (a double, an INT32 box, a
+    /// singleton special or the hole), so a Boxed store retires none.
+    pub noptr: bool,
 }
 
 /// wpfacts `ElemRep`.
@@ -325,6 +331,7 @@ impl FactsArrRep {
             fixed: a.fixed && b.fixed,
             im: a.im && b.im,
             at_rest: a.at_rest && b.at_rest,
+            noptr: a.noptr && b.noptr,
         }
     }
 }
@@ -372,10 +379,23 @@ pub enum AccessorKind {
     Set,
 }
 
+/// Verification projection of a binding at a normal async resume.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FactsResume {
+    pub primitives: u16,
+    pub classes: Vec<u32>,
+    pub other: bool,
+    pub interval: Option<(i64, i64)>,
+    pub zero_tol: bool,
+}
+
 /// The slice-2 elision inputs of one module.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ElisionFacts {
     pub dynamic_code_reach: perry_hir::dynamic_code::DynamicCodeReach,
+    /// Verification only. A missing entry makes no claim, an empty set
+    /// claims the continuation never receives a value.
+    pub resume_inputs: std::collections::BTreeMap<u32, FactsResume>,
     /// Local id → receiver facts.
     pub locals: std::collections::BTreeMap<u32, FactsRecv>,
     /// HIR function id → receiver facts of its `this`.
@@ -403,10 +423,16 @@ pub struct ElisionFacts {
     /// `-0` entering their slot, and a sign-observing operation reading one
     /// is a false proof (`verify_facts::zero_sign`).
     pub zero_tolerant_locals: std::collections::BTreeSet<u32>,
-    /// Some Number node keeps its interval by −0 tolerance
-    /// (`ProgramFacts::zero_sign_tolerated`): check mode's int32 witnesses
-    /// of elements and signatures admit `-0`.
-    pub zero_sign_tolerated: bool,
+    /// Some Array element node keeps its interval by −0 tolerance
+    /// (`ProgramFacts::zero_sign_tolerated_elems`): check mode's I32
+    /// element witness admits `-0` (the element rep carries no bit).
+    pub zero_tolerant_elems: bool,
+    /// Check mode (VFZERO1, wpfacts `zero_absorbs`): the `+`/`-`/`*` sites,
+    /// `(byte offset, operator, nest)`, whose result the zero-sign solve
+    /// claimed never `-0` over a tolerated operand, with the side mask of
+    /// those operands (1 left, 2 right). `verify_facts::zero_sign::absorb`
+    /// tests the claim where the operation runs.
+    pub zero_absorbs: std::collections::BTreeMap<(u32, u8, u8), u8>,
     /// The families `family_reach` says are never created or observed
     /// (`FamilyReach::never`, a bit per family in table order); 0 without
     /// the fact. Check mode's family claim only: no lowering reads it.
@@ -476,6 +502,10 @@ pub struct ElisionFacts {
     /// `element_offset`, the owner kind every receiver value of the site
     /// has (`expr::typed_element`).
     pub ta_elements: std::collections::BTreeMap<u32, u8>,
+    /// R-TA-VIEW: the `ta_elements` sites whose receiver may be a
+    /// `subarray` view of an owner of the site's kind
+    /// (`expr::typed_element::site_view`).
+    pub ta_view_elements: std::collections::BTreeSet<u32>,
     pub primitive_reads: std::collections::BTreeSet<(u32, String)>,
     pub primitive_elements: std::collections::BTreeSet<u32>,
     pub primitive_locals: std::collections::BTreeSet<u32>,
@@ -904,15 +934,25 @@ pub struct FactsSignature {
     pub ret: FactsRep,
     /// The class id of the one class every `this` holds (E2).
     pub this_class: Option<u32>,
-    /// −0 tolerance (wpfacts PR D): an I32 parameter may receive `-0` (no
-    /// use observes it); the check-mode entry witness admits it.
-    pub zero_ok: bool,
+    /// −0 tolerance (wpfacts PR D), check mode only (VFZERO1): per
+    /// parameter, its I32 slot may receive `-0` (no use observes it), so
+    /// the slot witness admits it there; empty in a normal build.
+    pub zero_tol: Vec<bool>,
+    /// Check mode: the I32 result may be a `-0` no use observes.
+    pub ret_zero_tol: bool,
     /// VR-3b: per parameter, the value record it is (wpfacts
     /// `Rep::Record`, its layout in `ElisionFacts::record_layouts`); such a
     /// slot's `params` entry is Boxed. Empty when no parameter is one.
     pub record_params: Vec<Option<FactsRecRep>>,
     /// The value record the function returns (`ret` is then Boxed).
     pub record_ret: Option<FactsRecRep>,
+}
+
+impl FactsSignature {
+    /// Check mode: parameter slot `i` admits a tolerated `-0` (`zero_tol`).
+    pub fn zero_ok(&self, i: usize) -> bool {
+        self.zero_tol.get(i).copied().unwrap_or(false)
+    }
 }
 
 /// `field_read_calls`).

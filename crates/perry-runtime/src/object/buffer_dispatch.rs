@@ -632,10 +632,11 @@ pub(crate) unsafe fn array_buffer_slice(addr: usize, args: &[f64]) -> f64 {
 /// shadow bit (`prototype_unwritten(Buffer)`, which reads clear through the
 /// stand-in until `Buffer.prototype` is built). `None` while it is unwritten,
 /// for a receiver that is not a Buffer, for a name that is not such a member
-/// (an inherited `%TypedArray%` member is not this fact), and when the lookup
-/// still finds the builtin member, whose body is the name dispatch: the caller
-/// then runs exactly what it runs on an unwritten prototype. The receiver's
-/// own properties are the caller's, read before this.
+/// (an inherited `%TypedArray%` member is not this fact). A builtin member the
+/// lookup still finds is returned as that same closure, so its identity
+/// matches `Buffer.prototype[name]`; a caller that dispatches checks
+/// `is_buffer_prototype_method_thunk` itself. The receiver's own properties
+/// are the caller's, read before this.
 #[inline(always)]
 pub(crate) fn buffer_written_member(addr: usize, name: &str) -> Option<JSValue> {
     if crate::object::builtin_proto::prototype_unwritten(
@@ -646,12 +647,21 @@ pub(crate) fn buffer_written_member(addr: usize, name: &str) -> Option<JSValue> 
     crate::typedarray_hook_slots::buffer_written_member(addr, name)
 }
 
+/// Canonical `Buffer.prototype` method closure for an unwritten prototype
+/// (#10527). Callers must check own properties and [`buffer_written_member`]
+/// first.
+#[inline(always)]
+pub(crate) fn buffer_prototype_method(addr: usize, name: &str) -> Option<JSValue> {
+    crate::typedarray_hook_slots::buffer_prototype_method_value(addr, name)
+}
+
 /// The name dispatch once the program has written `Buffer.prototype`, linked
 /// through the typed-array hook group (`dispatch_buffer_method` reaches it
 /// behind the shadow bit). A Buffer's own property and a non-Buffer receiver
-/// are [`dispatch_builtin_buffer_method`]'s, as is a name whose lookup still
-/// finds the builtin member; any other own member of `Buffer.prototype` is
-/// what `[[Get]](buf, name)` finds, called with the Buffer as `this`.
+/// are [`dispatch_builtin_buffer_method`]'s. A builtin member the lookup
+/// finds runs the body it names, which an aliasing write can make differ from
+/// `name`; any other own member of `Buffer.prototype` is what
+/// `[[Get]](buf, name)` finds, called with the Buffer as `this`.
 ///
 /// # Safety
 /// As [`dispatch_buffer_method`].
@@ -663,6 +673,13 @@ pub(crate) unsafe fn dispatch_written_buffer_lookup(
 ) -> f64 {
     if !crate::buffer::buffer_has_own_prop(addr, method_name) {
         if let Some(member) = buffer_written_member_lookup(addr, method_name) {
+            if let Some(builtin) =
+                crate::object::native_module::callable_exports::buffer_prototype_thunk_method(
+                    member,
+                )
+            {
+                return dispatch_builtin_buffer_body(addr, builtin, args_ptr, args_len, false);
+            }
             let buf_f64 = f64::from_bits(JSValue::pointer(addr as *mut u8).bits());
             let args = if !args_ptr.is_null() && args_len > 0 {
                 std::slice::from_raw_parts(args_ptr, args_len)
@@ -700,9 +717,6 @@ pub(crate) fn buffer_written_member_lookup(addr: usize, name: &str) -> Option<JS
         )
         .unwrap_or_else(JSValue::undefined)
     });
-    if crate::object::native_module::callable_exports::is_buffer_prototype_method_thunk(value) {
-        return None;
-    }
     Some(value)
 }
 
@@ -823,7 +837,7 @@ pub(crate) type BufferDispatch = unsafe fn(usize, &str, *const f64, usize) -> f6
 /// bytes the view spans after them, not to the length read before.
 pub(crate) unsafe fn byte_view_copy_within(view: f64, target: f64, start: f64, end: f64) -> f64 {
     let addr = (view.to_bits() & crate::value::POINTER_MASK) as usize;
-    let len = crate::buffer::store::raw_length(addr) as i64;
+    let len = crate::buffer::store::validated_length(addr) as i64;
     let rel = |v: f64| -> i64 {
         let n = crate::builtins::js_number_coerce(v);
         if n.is_nan() {
@@ -849,26 +863,40 @@ pub(crate) unsafe fn byte_view_copy_within(view: f64, target: f64, start: f64, e
     let count = (final_ - from).min(len - to);
     if count > 0 {
         crate::buffer::bytes::no_gc(|scope| {
-            if let Ok(data) = crate::buffer::bytes::bytes_mut(view, scope) {
+            crate::buffer::bytes::bytes_mut(view, scope).map(|data| {
                 let span = data.len() as i64;
                 let count = count.min(span - from).min(span - to);
                 if count > 0 {
                     data.copy_within(from as usize..(from + count) as usize, to as usize);
                 }
-            }
-        });
+            })
+        })
+        .unwrap_or_else(|_| crate::buffer::store::invalid_view());
     }
     view
 }
 
 /// The builtin name dispatch: the receiver's own property, the `#BUFNS` view
 /// members, then the Buffer and typed-array method bodies by name.
-#[inline(never)]
 pub(crate) unsafe fn dispatch_builtin_buffer_method(
     addr: usize,
     method_name: &str,
     args_ptr: *const f64,
     args_len: usize,
+) -> f64 {
+    dispatch_builtin_buffer_body(addr, method_name, args_ptr, args_len, true)
+}
+
+/// [`dispatch_builtin_buffer_method`]; `own_lookup` false runs the builtin
+/// body even when the receiver owns a member of that name, as a call through
+/// a `Buffer.prototype` closure does.
+#[inline(never)]
+pub(crate) unsafe fn dispatch_builtin_buffer_body(
+    addr: usize,
+    method_name: &str,
+    args_ptr: *const f64,
+    args_len: usize,
+    own_lookup: bool,
 ) -> f64 {
     let buf_f64 = f64::from_bits(JSValue::pointer(addr as *mut u8).bits());
     let buf_ptr = addr as *mut crate::buffer::BufferHeader;
@@ -893,7 +921,7 @@ pub(crate) unsafe fn dispatch_builtin_buffer_method(
             crate::buffer::store::PROTOTYPE_KEY.as_bytes(),
         ],
     );
-    if own_method {
+    if own_method && own_lookup {
         let own_scope = crate::gc::RuntimeHandleScope::new();
         let own_receiver = own_scope.root_nanbox_f64(buf_f64);
         let own = crate::buffer::buffer_read_own_prop(addr, method_name)
@@ -1227,14 +1255,7 @@ pub(crate) unsafe fn dispatch_builtin_buffer_method(
                     other_addr as *const crate::buffer::BufferHeader,
                 ));
             }
-            let other_key = if other_addr != 0 {
-                other_addr
-            } else if JSValue::from_bits(other.to_bits()).is_string() {
-                crate::value::js_get_string_pointer_unified(other) as usize
-            } else {
-                0
-            };
-            if other_key == 0 || crate::buffer::asymmetric_key_meta(other_key).is_none() {
+            if crate::string::asymmetric_key_meta(other).is_none() {
                 crate::validators::throw_invalid_arg_type(
                     "otherKeyObject",
                     "an instance of KeyObject",
@@ -1318,18 +1339,7 @@ pub(crate) unsafe fn dispatch_builtin_buffer_method(
             .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED))
         }
         "indexOf" | "lastIndexOf" | "includes" => node_buffer_search(addr, method_name, args),
-        // `buf.at(i)` — supports negative indices like Array.prototype.at.
-        "at" => {
-            let len = crate::buffer::store::raw_length(buf_ptr as usize) as i32;
-            let mut idx = arg_i32(0);
-            if idx < 0 {
-                idx += len;
-            }
-            if idx < 0 || idx >= len {
-                return f64::from_bits(crate::value::TAG_UNDEFINED);
-            }
-            crate::buffer::js_buffer_get(buf_ptr, idx) as f64
-        }
+        "at" => crate::buffer::buffer_at(addr, arg_or_zero(0)),
         "swap16" => {
             crate::buffer::js_buffer_swap16(buf_f64);
             buf_f64

@@ -1,0 +1,238 @@
+//! What a native-library function hands back, and what it does with what it
+//! is handed, reaches the program (NATRET1). The package's entry declares its
+//! functions as body-less `export declare function` (as @perryts/webgpu
+//! does); an import of one is foreign code for the whole-program facts: its
+//! result is unknown, the callbacks it is handed run, now or later, and what
+//! it is handed may be written. Each program runs with the facts on and under
+//! `PERRY_VERIFY_FACTS=1` (a false fact exits 86) and prints what it prints
+//! with the facts off.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+#[path = "fixtures/native_library_call_flows/mod.rs"]
+mod natfix;
+use natfix::{compile_fails, compile_run, package};
+
+const MAIN: &str = include_str!("fixtures/native_library_call_flows/main.ts");
+const MAIN_EXPECTED: &str = include_str!("fixtures/native_library_call_flows/main.expected");
+const EXACT: &str = include_str!("fixtures/native_library_call_flows/exact.ts");
+const EXACT_EXPECTED: &str = include_str!("fixtures/native_library_call_flows/exact.expected");
+
+fn check(main: &str, expected: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    if package(root).is_none() {
+        return;
+    }
+    std::fs::write(root.join("main.ts"), main).unwrap();
+    let (code, out) = compile_run(root, &[], "on");
+    assert_eq!(code, Some(0), "facts on: {out}");
+    assert_eq!(out, expected, "facts on print what facts off print");
+    let (code, out) = compile_run(root, &[("PERRY_VERIFY_FACTS", "1")], "vf");
+    assert_eq!(code, Some(0), "verify-facts finds no false fact: {out}");
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn native_library_call_flows_reach_the_program() {
+    check(MAIN, MAIN_EXPECTED);
+}
+
+#[test]
+fn all_primitive_symbol_import_runs_kept_callbacks() {
+    check(EXACT, EXACT_EXPECTED);
+}
+
+#[test]
+fn nativeabi_wrong_primitive_result_stops_at_the_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if package(root).is_none() {
+        return;
+    }
+    std::fs::write(
+        root.join("main.ts"),
+        r#"
+import {num as read} from "natfix";
+console.log(read());
+"#,
+    )
+    .unwrap();
+    let (rc, _) = compile_run(
+        root,
+        &[
+            ("PERRY_VERIFY_FACTS", "1"),
+            ("PERRY_FACTS_SABOTAGE", "nativeabi"),
+        ],
+        "bad",
+    );
+    assert_eq!(rc, Some(86));
+}
+
+#[test]
+fn nativeabi_json_hooks_and_promise() {
+    check(
+        r#"
+import {readJson as encode, done} from "natfix";
+const item = { get n() { console.log("getter"); return 17; } };
+const outer = { toJSON() { console.log("toJSON"); return item; } };
+console.log(encode(outer));
+done(23).then((n:number) => console.log(n));
+"#,
+        "toJSON\ngetter\n{\"n\":17}\n23\n",
+    );
+}
+
+#[test]
+fn nativeabi_wrong_result_stops_at_the_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if package(root).is_none() {
+        return;
+    }
+    std::fs::write(
+        root.join("main.ts"),
+        r#"
+import {readJson as encode} from "natfix";
+console.log(encode({ n: 17 }));
+"#,
+    )
+    .unwrap();
+    let (rc, _) = compile_run(
+        root,
+        &[
+            ("PERRY_VERIFY_FACTS", "1"),
+            ("PERRY_FACTS_SABOTAGE", "nativeabi"),
+        ],
+        "bad",
+    );
+    assert_eq!(rc, Some(86));
+}
+
+/// R-EXT-RESULT / R-EXT-CALLEE on a library that declares the premise.
+const BORN: &str = include_str!("fixtures/native_library_call_flows/born.ts");
+
+#[test]
+fn native_born_values_reach_no_program_object() {
+    check(
+        BORN,
+        include_str!("fixtures/native_library_call_flows/born.expected"),
+    );
+}
+
+/// A test of a field of a native-born value: present and truthy, absent,
+/// and set to a falsy value by native code.
+const TRUTHY: &str = include_str!("fixtures/native_library_call_flows/truthy.ts");
+
+#[test]
+fn a_field_test_on_a_native_born_value_takes_both_branches() {
+    check(
+        TRUTHY,
+        include_str!("fixtures/native_library_call_flows/truthy.expected"),
+    );
+}
+
+#[test]
+fn nbtruthy_a_native_value_claimed_to_fail_its_field_test_stops() {
+    if let Some(rc) = sabotage(TRUTHY, "nbtruthy") {
+        assert_eq!(rc, 86);
+    }
+}
+
+fn born_sabotage(kind: &str) -> Option<i32> {
+    sabotage(BORN, kind)
+}
+
+fn sabotage(main: &str, kind: &str) -> Option<i32> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    package(root)?;
+    std::fs::write(root.join("main.ts"), main).unwrap();
+    compile_run(
+        root,
+        &[("PERRY_VERIFY_FACTS", "1"), ("PERRY_FACTS_SABOTAGE", kind)],
+        "sab",
+    )
+    .0
+}
+
+#[test]
+fn extresult_wrong_result_kind_stops_at_the_boundary() {
+    if let Some(rc) = born_sabotage("extresult") {
+        assert_eq!(rc, 86);
+    }
+}
+
+/// `natfix` writes a buffer and sets a property by name: its declaration of
+/// the premise is refused at the link, naming an entry.
+#[test]
+fn a_false_program_access_declaration_is_a_compile_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    if package(root).is_none() {
+        return;
+    }
+    let manifest = root.join("node_modules/natfix/package.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let declared = text.replace(
+        r#""abiVersion": "0.5","#,
+        r#""abiVersion": "0.5", "programAccess": "handed","#,
+    );
+    assert_ne!(text, declared);
+    std::fs::write(&manifest, declared).unwrap();
+    std::fs::write(
+        root.join("main.ts"),
+        "import { num } from \"natfix\";\nconsole.log(num());\n",
+    )
+    .unwrap();
+    let out = compile_fails(root);
+    // The first refused entry in name order.
+    assert!(
+        out.contains("programAccess") && out.contains("imports the runtime entry `js_buffer_set`"),
+        "{out}"
+    );
+}
+
+/// The check follows references: `natind`'s manifest function calls a
+/// function of a second object, which reads a property by name. Both are
+/// entry points of the archive (global definitions).
+#[test]
+fn a_lookup_reached_through_another_object_is_a_compile_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    if package(root).is_none() {
+        return;
+    }
+    std::fs::write(
+        root.join("main.ts"),
+        "import { get } from \"natind\";\nconsole.log(get({ a: 1 }));\n",
+    )
+    .unwrap();
+    let out = compile_fails(root);
+    assert!(
+        out.contains("programAccess") && out.contains("`js_object_get_field_by_name`"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(reached from `js_natind_get`)")
+            || out.contains("(reached from `natind_helper`)"),
+        "{out}"
+    );
+}
+
+/// `natdead` names a lookup entry only from a unit no entry point reaches:
+/// the declaration holds.
+#[test]
+fn a_lookup_in_an_unreached_unit_is_not_reached() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    if package(root).is_none() {
+        return;
+    }
+    std::fs::write(
+        root.join("main.ts"),
+        "import { same } from \"natdead\";\nconsole.log(same(7));\n",
+    )
+    .unwrap();
+    let (code, out) = compile_run(root, &[("PERRY_VERIFY_FACTS", "1")], "dead");
+    assert_eq!((code, out.as_str()), (Some(0), "7\n"));
+}

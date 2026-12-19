@@ -627,31 +627,6 @@ pub extern "C" fn js_headers_setheaders_entries_json(handle: f64) -> *mut String
     js_string_from_bytes(s.as_ptr(), s.len() as u32)
 }
 
-/// A flat `{ "name": "value", … }` JSON object of a Headers object for the
-/// `fetch(url, { headers })` request path (parsed as a
-/// `HashMap<String, String>`), repeated names combined as `get` does. Null
-/// when `handle` is not a Headers object (the caller falls back to `{}`).
-#[unsafe(no_mangle)]
-pub extern "C" fn js_headers_fetch_object_json(handle: f64) -> *mut StringHeader {
-    let Some(store) = headers_store_of(handle) else {
-        return std::ptr::null_mut();
-    };
-    let mut seen: Vec<String> = Vec::new();
-    let mut out = serde_json::Map::new();
-    for (k, _) in &store.entries {
-        if seen.iter().any(|s| s == k) {
-            continue;
-        }
-        seen.push(k.clone());
-        if let Some(v) = store.get(k) {
-            out.insert(k.clone(), serde_json::Value::String(v));
-        }
-    }
-    let s =
-        serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string());
-    js_string_from_bytes(s.as_ptr(), s.len() as u32)
-}
-
 /// The list sorted by name (WHATWG: iteration is sorted, Set-Cookie values
 /// in insertion order). Shared by `forEach`, `keys`, `values`, `entries`
 /// and `[Symbol.iterator]` so all five agree (refs #576).
@@ -733,8 +708,7 @@ pub extern "C" fn js_headers_values(handle: f64) -> f64 {
     )
 }
 
-/// `headers.entries()` / `headers[Symbol.iterator]()` — sorted `[name,
-/// value]` pairs, as an (iterable) array.
+/// Sorted entry snapshot for the native array path and the prototype iterator.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_headers_entries(handle: f64) -> f64 {
     let entries = snapshot_sorted(handle);
@@ -804,7 +778,7 @@ extern "C" fn proto_values(_: *const ClosureHeader, this: JsThis) -> f64 {
     unsafe { js_headers_values(receiver(this)) }
 }
 extern "C" fn proto_entries(_: *const ClosureHeader, this: JsThis) -> f64 {
-    unsafe { js_headers_entries(receiver(this)) }
+    perry_runtime::array::array_values_iter(unsafe { js_headers_entries(receiver(this)) })
 }
 extern "C" fn proto_for_each(
     _: *const ClosureHeader,
@@ -818,7 +792,7 @@ extern "C" fn proto_for_each(
 /// WebIDL operations: `{ writable, enumerable, configurable }`.
 const OPERATION: u8 = 0x07;
 
-fn define(
+pub(super) fn define(
     proto: *mut perry_runtime::ObjectHeader,
     name: &str,
     info: *const JsFunctionInfo,

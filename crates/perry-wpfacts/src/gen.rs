@@ -12,6 +12,7 @@ mod compare;
 mod define_keys;
 mod export;
 pub(crate) use export::UNDESCRIBED;
+mod exports_key;
 mod for_in;
 mod glue;
 pub(crate) mod in_bounds;
@@ -120,6 +121,13 @@ pub(crate) enum ParamGuard {
     Keys(Vec<String>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StepSlot {
+    Value(bool),
+    Fulfilled,
+    Rejected,
+}
+
 pub(crate) struct ModInfo {
     pub path: String,
     pub locals: FxHashMap<u32, NodeId>,
@@ -134,9 +142,8 @@ pub(crate) struct ModInfo {
     pub scope: FxHashMap<String, NodeId>,
     pub ns_tok: Tok,
     pub site_counter: u32,
-    /// A plain-async step's iter-result slot, per function and `done` flag
-    /// of its writes (`Gen::iter_res_node`).
-    pub iterres: FxHashMap<(FnIdx, bool), NodeId>,
+    /// Shared step driver inputs. Each continuation has its own local.
+    pub iterres: FxHashMap<(FnIdx, StepSlot), NodeId>,
     pub iterout: FxHashMap<FnIdx, NodeId>,
     /// Per for-of loop (its value local): what its step yields
     /// (`Gen::step_yield_node`).
@@ -203,6 +210,8 @@ pub struct Gen<'a> {
     /// NDISP2: every HIR-specialized member op (`member_ops`).
     pub(crate) member_ops: Vec<crate::member_ops::MemberOp>,
     pub(crate) element_sites: Vec<ElementSite>,
+    /// Check mode: every `+`, `-`, `*` operation (`zero_absorbs`).
+    pub(crate) binary_sites: Vec<crate::zero_absorbs::BinarySite>,
     /// `(module, element_offset, value node)` of every `IndexGet` copy
     /// (`canonical_numbers`, P3 B1).
     pub(crate) element_values: Vec<(u32, u32, NodeId)>,
@@ -492,6 +501,16 @@ pub struct Gen<'a> {
     /// handle-free hash call is read as a member of the `crypto` namespace
     /// again (rule CHAIN-IS-CALL off; `gen_call.rs`).
     pub chain_call_sabotage: bool,
+    /// Negative control `nativeexport`: an import of a body-less extern
+    /// binds nothing (the pre-NATRET1 empty callee), `link_exports`.
+    pub native_export_sabotage: bool,
+    /// Negative control `extresult` (`Gen::native_call`).
+    pub ext_result_sabotage: bool,
+    /// The birth of each manifest extern's function value: one function
+    /// object per link symbol (the linker binds a symbol to one address),
+    /// as a module export has one birth. Its identity, not a memo: two
+    /// reads of one extern are the same value (`Gen::native_fn_value`).
+    pub extern_births: std::collections::BTreeMap<String, Tok>,
     /// Integer intervals are generated (`FactsConfig::no_int_ranges`).
     pub int_ranges: bool,
     /// Array literals record their birth length (`solve::arr_len`;
@@ -514,6 +533,14 @@ pub struct Gen<'a> {
     /// Rule ALIAS-GUARD: the `(v, x)` pairs of `let v = x` right before
     /// the early-exit guard being narrowed (`narrow::guard_aliases`).
     pub(crate) guard_aliases: Vec<(u32, u32)>,
+    /// Rule EXIT-ARM (`Gen::exit_arm_begin`): while the early-exit guard
+    /// after an `if` is narrowed, the locals the arm that completes may
+    /// write, each with the collector of the writes the `if` made.
+    pub(crate) exit_arm_written: Vec<(u32, NodeId)>,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=exitnarrow`): the early-exit
+    /// guard narrows a local the completing arm wrote as if the arm had not
+    /// run.
+    pub exit_narrow_sabotage: bool,
     /// A name-keyed fold (`Expr::WeakRefDeref`, the FinalizationRegistry
     /// pair) is also the ordinary method call its helper makes on a
     /// receiver of another kind (`reach::name_folds`).
@@ -562,6 +589,14 @@ pub struct Gen<'a> {
     /// branch's writes are dropped from the reads after it, also a branch
     /// that falls through to them.
     pub leaving_write_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=vardeclwrite`): a loop's
+    /// `var` declarators are not writes of the local
+    /// (`Gen::narrow_enter_loop`).
+    pub var_decl_write_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=assertw`): an asserting or
+    /// predicate call narrows a local its own argument list wrote (rule
+    /// ARG-WRITE, `narrow::holds_past_args`).
+    pub arg_write_sabotage: bool,
     /// The loops and `switch`es (`jumps`) and `try` statements (`tries`)
     /// the walk is inside: where an unlabeled `break`/`continue` lands, and
     /// whether a `throw` or a `finally` stays inside a narrowing's code.
@@ -582,6 +617,13 @@ pub struct Gen<'a> {
     /// `Model::once_fns`, every at-most-once body (rule ONCE) to
     /// `FuncInfo::at_most_once`.
     pub(crate) once_ids: Vec<FxHashMap<u32, once::Once>>,
+    /// Rule R-EXPORTS-KEY: per module, the reads tied to one `require_x()`
+    /// (`exports_key::module_exports`), emitted as `Cons::ExportsLoad`.
+    pub(crate) exports_keys: Vec<exports_key::ModuleExports>,
+    /// Sabotage `exportskey-guard`: R-EXPORTS-KEY skips its cycle guard (G).
+    pub exportskey_sabotage: bool,
+    /// Negative control for SITEW. Omit the literal's accessor installation.
+    pub sitew_sabotage: bool,
     /// RPG1b: the walk is at a statement of a function body (`order_ok`),
     /// inside that many loops of it (`StoreSite::in_loop`).
     pub order_ok: bool,
@@ -590,8 +632,8 @@ pub struct Gen<'a> {
     /// (`FuncInfo::at_most_once`; the module's top level): at loop depth 0 a
     /// class expression of it is evaluated at most once.
     pub at_most_once_pos: bool,
-    /// Object-literal IIFE parameter node → the literal template it births.
-    pub iife_birth: FxHashMap<NodeId, TmplId>,
+    /// Object-literal IIFE (module, function id) → the literal template it births.
+    pub iife_birth: FxHashMap<(u32, u32), TmplId>,
     /// Construction-phase analysis of plain functions used as constructors.
     pub fn_phase: FxHashMap<FnIdx, CtorPhase>,
     /// DECISIONS 149b: the receiver-rooted stores (`rooted.rs`), by
@@ -933,6 +975,7 @@ impl<'a> Gen<'a> {
             folded_sites: Vec::new(),
             member_ops: Vec::new(),
             element_sites: Vec::new(),
+            binary_sites: Vec::new(),
             element_values: Vec::new(),
             field_reads: Vec::new(),
             load_sites: Vec::new(),
@@ -1042,6 +1085,9 @@ impl<'a> Gen<'a> {
             export_sources: Default::default(),
             dynimport_sabotage: false,
             chain_call_sabotage: false,
+            native_export_sabotage: false,
+            ext_result_sabotage: false,
+            extern_births: Default::default(),
             int_ranges: true,
             arr_lengths: true,
             new_array_site: None,
@@ -1050,6 +1096,8 @@ impl<'a> Gen<'a> {
             guard_ranges: true,
             guard_presence: true,
             guard_aliases: Vec::new(),
+            exit_arm_written: Vec::new(),
+            exit_narrow_sabotage: false,
             name_folds: true,
             leaving_writes: true,
             zs_ok: false,
@@ -1061,6 +1109,8 @@ impl<'a> Gen<'a> {
             last_if_test: None,
             compound_get: None,
             leaving_write_sabotage: false,
+            var_decl_write_sabotage: false,
+            arg_write_sabotage: false,
             jumps: 0,
             tries: 0,
             dynimport_seen: Default::default(),
@@ -1068,6 +1118,9 @@ impl<'a> Gen<'a> {
             roots: Vec::new(),
             init_fn_of: FxHashMap::default(),
             once_ids: Vec::new(),
+            exports_keys: Vec::new(),
+            exportskey_sabotage: false,
+            sitew_sabotage: false,
             order_ok: false,
             loop_depth: 0,
             at_most_once_pos: false,
@@ -1133,6 +1186,7 @@ impl<'a> Gen<'a> {
                 iterout: FxHashMap::default(),
                 stepyield: FxHashMap::default(),
             });
+            self.register_shared_captures(mi);
             for f in self.functions_of(mi as usize) {
                 let kind = Some(perry_hir::fn_proto::FnProtoKind::of_function(
                     self.modules[mi as usize].1,
@@ -1236,6 +1290,15 @@ impl<'a> Gen<'a> {
                 for spec in &imp.specifiers {
                     let (local, node) = match (spec, target) {
                         (ImportSpecifier::Named { imported, local }, Some(t)) => {
+                            if self.native_import(imp, t, imported).is_some()
+                                && !self.native_export_sabotage
+                            {
+                                // A direct call needs only the ABI. Materialize
+                                // the foreign function on a value use.
+                                self.unnamed_imports
+                                    .insert((mi, local.clone()), (imp, Some(imported.clone())));
+                                continue;
+                            }
                             let a = self.m.atom(imported);
                             (local.clone(), self.export_node(t, a))
                         }

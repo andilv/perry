@@ -152,6 +152,11 @@ unsafe fn write_member_key(buf: &mut String, key_bits: u64, f: u32) {
         write_escaped_string(buf, key_str);
         buf.push(':');
     } else if crate::string::js_string_key_bytes(JSValue::from_bits(key_bits), &mut key_sso)
+        .or_else(|| {
+            super::stringify::ptr_is_tracked_heap_object(key_bits as *const u8)
+                .then(|| bytes_from_header(key_bits as *const StringHeader))
+                .flatten()
+        })
         .is_some_and(|bytes| super::stringify_scalars::write_wtf8_key(buf, bytes))
     {
         buf.push(':');
@@ -205,10 +210,11 @@ unsafe fn stringify_object_walk(
         write_url_href_json(ptr as *mut crate::ObjectHeader, buf);
         return;
     }
-    // An elements-backed object keeps its indices outside its keys, so the
+    // An elements-backed object keeps its indices outside its keys, and a
+    // native-module namespace keeps only its module name in its slots, so the
     // slot walk below cannot see them: SerializeJSONObject over its
     // EnumerableOwnProperties, the keys and [[Get]] that Object.values uses.
-    if crate::array::subclass_elements::own_elements(ptr as usize).is_some() {
+    if keys_not_in_slots(ptr) {
         *global_proof = false;
         stringify_elements_backed_object(ptr, buf, depth, to_json_resolved);
         return;
@@ -762,9 +768,7 @@ unsafe fn stringify_object_walk(
             buf.push_str("false");
         } else if val_tag == STRING_TAG {
             let str_ptr = (field_bits & POINTER_MASK) as *const StringHeader;
-            if let Some(s) = str_from_header(str_ptr) {
-                write_escaped_string(buf, s);
-            } else {
+            if !write_heap_string(buf, str_ptr) {
                 buf.push_str("null");
             }
         } else if val_tag == crate::value::SHORT_STRING_TAG {
@@ -809,9 +813,17 @@ unsafe fn stringify_object_walk(
     }
 }
 
-/// SerializeJSONObject for an elements-backed object: the own enumerable
-/// string keys in `Object.keys` order, each value read by [[Get]] (an
-/// element, a moved index's own key and a mapped cell answer alike).
+/// Whether `ptr`'s own enumerable properties live outside its slots: an
+/// elements-backed object or a native-module namespace.
+pub(super) unsafe fn keys_not_in_slots(ptr: *const u8) -> bool {
+    crate::array::subclass_elements::own_elements(ptr as usize).is_some()
+        || (*(ptr as *const crate::ObjectHeader)).class_id == crate::object::NATIVE_MODULE_CLASS_ID
+}
+
+/// SerializeJSONObject for an elements-backed object or a native-module
+/// namespace: the own enumerable string keys in `Object.keys` order, each
+/// value read by [[Get]] (an element, a moved index's own key and a mapped
+/// cell answer alike).
 #[cold]
 #[inline(never)]
 #[optimize(size)]

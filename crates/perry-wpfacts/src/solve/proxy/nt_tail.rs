@@ -169,11 +169,11 @@ impl Model {
             Cons::InterpRuns { .. } => {}
             // FB-WALK-SITE: a Proxy is a value too; the walk feeds its sites.
             Cons::WalkLive => self.walk_live(n),
-            Cons::Load { key, dst, .. } if self.internal_read_atom(key, dst).is_some() => {
+            Cons::Load { key, dst, .. } | Cons::ExportsLoad { key, dst, .. } if self.internal_read_atom(key, dst).is_some() => {
                 let t = self.tok(TokKind::Proxy(p));
                 self.load_from(t, t, key, dst);
             }
-            Cons::Load { key, dst, .. } => self.proxy_get_into(p, key, NO_NODE, dst),
+            Cons::Load { key, dst, .. } | Cons::ExportsLoad { key, dst, .. } => self.proxy_get_into(p, key, NO_NODE, dst),
             // Not a Map: what an element read of the Proxy reads.
             Cons::MapEntryAt { dst, .. } => {
                 let ek = self.elem_key();
@@ -385,7 +385,29 @@ impl Model {
                 if !self.proxy_made(p, ProxyOp::DelIdx(idx)) {
                     let t = self.proxies[p as usize].target;
                     let ret = self.node_l("proxy-delete-ret");
-                    self.proxy_trap(p, "deleteProperty", Some(Key::any()), vec![t, idx], ret);
+                    // The trap's key is ToPropertyKey of the value (13.5.1.2
+                    // via 13.3.3; 7.1.19): a String or a Symbol is itself,
+                    // any other value (a Number, an object whose
+                    // ToPrimitive runs) some String or Symbol, never the
+                    // Number the program wrote (rule R-NUM-KEY).
+                    let k = self.node_l("proxy-delete-key");
+                    self.cons(
+                        idx,
+                        Cons::TypeIs {
+                            mask: prim::STR | prim::SYMBOL,
+                            dst: k,
+                        },
+                    );
+                    let other = self.proxy_key_arg(Key::any(), idx);
+                    self.cons(
+                        idx,
+                        Cons::Guard {
+                            test: crate::model::guard::NOT_STR,
+                            from: other,
+                            dst: k,
+                        },
+                    );
+                    self.proxy_trap(p, "deleteProperty", Some(Key::any()), vec![t, k], ret);
                     self.proxy_inv(p, Some((Key::any(), idx)), true);
                     self.cons(t, Cons::DeleteIdx { idx, reason });
                 }
@@ -574,7 +596,7 @@ impl Model {
             // ToObject of an object (7.1.18). None runs a trap: the Proxy is
             // an object token there like any other, and the ordinary rule
             // decides.
-            Cons::GreaterThan { .. } | Cons::IntegerEqual { .. } | Cons::SameObject { .. } | Cons::ProxyArmTarget { .. }
+            Cons::GreaterThan { .. } | Cons::IntegerEqual { .. } | Cons::PrimEqual { .. } | Cons::TypeofValue { .. } | Cons::SameObject { .. } | Cons::ProxyArmTarget { .. }
             | Cons::DeclaredArm { .. }
             | Cons::Guard { .. }
             | Cons::Defined { .. }

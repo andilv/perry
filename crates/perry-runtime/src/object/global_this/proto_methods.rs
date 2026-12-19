@@ -1474,6 +1474,39 @@ fn install_webcrypto_proto_getter(
     );
 }
 
+/// `proto[Symbol.for(registry_key)]` as a builtin method named
+/// `[registry_key]`, with a method's descriptor (`{ writable, configurable }`).
+fn install_registered_symbol_method(
+    proto_obj: *mut ObjectHeader,
+    registry_key: &str,
+    info: *const crate::closure::JsFunctionInfo,
+    arity: u32,
+) {
+    if proto_obj.is_null() {
+        return;
+    }
+    let key = crate::string::js_string_from_bytes(registry_key.as_ptr(), registry_key.len() as u32);
+    let symbol =
+        unsafe { crate::symbol::js_symbol_for(crate::value::js_nanbox_string(key as i64)) };
+    let name = format!("[{registry_key}]");
+    let closure = super::install_static::create_builtin_method(&name, info, arity);
+    if closure.is_null() {
+        return;
+    }
+    unsafe {
+        crate::symbol::js_object_set_symbol_property(
+            crate::value::js_nanbox_pointer(proto_obj as i64),
+            symbol,
+            crate::value::js_nanbox_pointer(closure as i64),
+        );
+    }
+    crate::symbol::set_symbol_property_attrs(
+        proto_obj as usize,
+        (symbol.to_bits() & crate::value::POINTER_MASK) as usize,
+        crate::object::PropertyAttrs::new(true, false, true),
+    );
+}
+
 /// The `global-url` prototype member tables, installed by `web_hooks`.
 pub(super) fn web_url_proto_methods(builtin_name: &str, proto_obj: *mut ObjectHeader) {
     match builtin_name {
@@ -1482,7 +1515,8 @@ pub(super) fn web_url_proto_methods(builtin_name: &str, proto_obj: *mut ObjectHe
 
             // Node's own-key order and descriptors: `size`, then the WebIDL
             // operations in interface order, all enumerable; then the
-            // symbols, `Symbol.toStringTag` before `Symbol.iterator`.
+            // symbols, `util.inspect.custom`, `Symbol.toStringTag`,
+            // `Symbol.iterator`.
             install_web_getter_accessor(
                 proto_obj,
                 "size",
@@ -1557,6 +1591,12 @@ pub(super) fn web_url_proto_methods(builtin_name: &str, proto_obj: *mut ObjectHe
                     entries = value;
                 }
             }
+            install_registered_symbol_method(
+                proto_obj,
+                "nodejs.util.inspect.custom",
+                crate::fn_info!(#[realm("URLSearchParams.prototype[\"@runtime:nodejs.util.inspect.custom\"]")] export crate::url::search_params::usp_proto_inspect_custom, 2; with_name("[nodejs.util.inspect.custom]"), with_declared(2), with_flags(FN_BUILTIN | FN_NON_CONSTRUCTOR)),
+                2,
+            );
             unsafe { install_web_builtin_to_string_tag(proto_obj, "URLSearchParams") };
             // WHATWG: `@@iterator` is the same function as `entries`.
             install_builtin_iterator_symbol(proto_obj, entries);
@@ -1737,20 +1777,13 @@ pub(super) fn web_webfetch_proto_methods(builtin_name: &str, proto_obj: *mut Obj
             unsafe { install_web_builtin_to_string_tag(proto_obj, builtin_name) };
         }
         "Blob" | "File" => {
-            install_noop_proto_methods(
-                proto_obj,
-                &[
-                    ("arrayBuffer", realm_noop_arraybuffer_0_metadata!(length)),
-                    ("bytes", realm_noop_bytes_0_metadata!(length)),
-                    ("slice", realm_noop_slice_0_metadata!(length)),
-                    ("stream", realm_noop_stream_0_metadata!(length)),
-                    ("text", realm_noop_text_0_metadata!(length)),
-                ],
-            );
             // A File inherits `size`/`type` from Blob.prototype. These getters
             // are how an instance whose native handle sits in its backing
             // (a subclass, or a custom new.target) reaches that state.
             let accessors: &[&str] = if builtin_name == "Blob" {
+                if let Some(install) = crate::object::global_fetch::BLOB_PROTOTYPE.get() {
+                    install(proto_obj);
+                }
                 &["type", "size"]
             } else {
                 &["name", "lastModified"]

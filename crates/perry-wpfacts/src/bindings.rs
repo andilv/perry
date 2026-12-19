@@ -46,8 +46,9 @@ pub(crate) struct BindingNodes<'m> {
 
 /// Every node a per-binding fact reads through `BindingNodes::of`: each
 /// module's locals, each function's `this`, the arguments of the calls
-/// `collect` gives ranges for, and the receiver and index of each element
-/// site. `Model::binding_reads` holds them while the summaries are built.
+/// `collect` gives ranges for, the callee of each `new f(..)` site
+/// (R-NEW-CLASS), and the receiver and index of each element site.
+/// `Model::binding_reads` holds them while the summaries are built.
 pub(crate) fn binding_reads(g: &Gen) -> FxHashSet<NodeId> {
     let mut s: FxHashSet<NodeId> = FxHashSet::default();
     for info in &g.mods {
@@ -62,6 +63,7 @@ pub(crate) fn binding_reads(g: &Gen) -> FxHashSet<NodeId> {
     for (_, _, args) in &g.call_args_at {
         s.extend(args.iter().copied());
     }
+    s.extend(g.new_callees_at.iter().map(|&(_, _, c)| c));
     for site in &g.element_sites {
         s.extend([site.recv, site.idx]);
     }
@@ -326,6 +328,16 @@ pub struct ArrRep {
     /// `rest_elems`): each element slot holds an I32 word
     /// `INT32_TAG | (u32)v` for the Array's whole life.
     pub at_rest: bool,
+    /// R-NOPTR-ELEM: no element word of any token is ever a pointer. The
+    /// element node (`Model::all_fields`, the node `elem` reads) holds no
+    /// object, String, BigInt or Symbol value and no ⊤: every element word
+    /// is a double, an INT32 box, a singleton special or the hole. The same
+    /// claim on the same node under the same token admission as `elem` F64
+    /// ("only Numbers"), asking "no pointer kind" instead; true whenever
+    /// `elem` is F64 or I32. A Boxed store over such an Array retires no
+    /// pointer, so it needs no test of the old word
+    /// (`perry-codegen expr::index_set_rep`).
+    pub noptr: bool,
 }
 
 /// The encoding of a value's slot: how its word is stored and passed.
@@ -368,6 +380,7 @@ impl ArrRep {
             fixed: a.fixed && b.fixed,
             im: a.im && b.im,
             at_rest: a.at_rest && b.at_rest,
+            noptr: a.noptr && b.noptr,
         }
     }
 }
@@ -409,20 +422,27 @@ impl Rep {
         }
     }
 
-    /// `boxed`, `f64`, `i32`, or `arr<elem,floor[,dense][,fixed]>`.
+    /// `boxed`, `f64`, `i32`, or
+    /// `arr<elem,floor[,dense][,fixed][,im][,rest][,np]>` (`np`: `noptr`,
+    /// named only beside Boxed elements, where it is not implied).
     pub fn name(self) -> String {
         match self {
             Rep::Boxed => "boxed".into(),
             Rep::F64 => "f64".into(),
             Rep::I32 => "i32".into(),
             Rep::Arr(r) => format!(
-                "arr<{},{}{}{}{}{}>",
+                "arr<{},{}{}{}{}{}{}>",
                 r.elem.name(),
                 r.floor,
                 if r.dense { ",dense" } else { "" },
                 if r.fixed { ",fixed" } else { "" },
                 if r.im { ",im" } else { "" },
-                if r.at_rest { ",rest" } else { "" }
+                if r.at_rest { ",rest" } else { "" },
+                if r.noptr && r.elem == ElemRep::Boxed {
+                    ",np"
+                } else {
+                    ""
+                }
             ),
             Rep::Record(r) => format!("rec<{}{}>", r.tmpl, if r.opt { ",opt" } else { "" }),
         }
@@ -439,7 +459,9 @@ pub struct BindingFacts {
     pub zero_tol: bool,
     /// One of its values can reach an int consumer (`demand`).
     pub int_demand: bool,
-    /// Diagnostic-only TOP provenance; never consumed by emitted-code decisions.
+    /// A logical await result whose verification reads these facts.
+    pub await_site: bool,
+    /// TOP admits any value at a verification point. Its provenance is diagnostic only.
     pub top: bool,
     pub top_cause: Option<String>,
     /// Class ids of the class templates (fact units) it can hold, sorted.
@@ -795,6 +817,10 @@ pub struct ModuleBindings {
     /// PR-C1), with the least length lower bound of their receivers; sorted
     /// (`element_floors`).
     pub element_floors: Vec<(u32, u32)>,
+    /// Check mode (VFZERO1): the `+`/`-`/`*` sites whose result the
+    /// zero-sign solve claimed never `-0` over a tolerated operand,
+    /// `(byte offset, operator, nest, side mask)` (`zero_absorbs`).
+    pub zero_absorbs: Vec<(u32, u8, u8, u8)>,
     /// Module-scope bindings (by local id) whose every value is this one
     /// integer Number, sorted (`const_numbers`, N6).
     pub const_numbers: Vec<(u32, i64)>,
@@ -1002,7 +1028,7 @@ fn facts_of(g: &Gen, nodes: &[NodeId]) -> BindingFacts {
         .copied()
         .find(|&n| m.nodes[n as usize].pts.contains_tok(TOP));
     let mut out = BindingFacts {
-        top: m.explain && top_at.is_some(),
+        top: top_at.is_some(),
         top_cause: top_at.filter(|_| m.explain).map(|n| m.top_origin(n)),
         ..Default::default()
     };
@@ -1195,7 +1221,11 @@ pub(crate) fn arr_rep_beside(m: &Model, nodes: &[NodeId], ignored: u16) -> Optio
 /// - `fixed`: that interval is one value;
 /// - `dense`: born hole-free with `floor > 0` (Invariant D);
 /// - `elem`: `rep_of` of its element node (`all_fields`), I32 for int32
-///   Numbers with int demand, F64 for Numbers, else Boxed.
+///   Numbers with int demand, F64 for Numbers, else Boxed;
+/// - `noptr`: that node holds no pointer kind (R-NOPTR-ELEM,
+///   `ArrRep::noptr`): no points-to token (so no object, Symbol or ⊤) and no
+///   String, BigInt or other non-Number primitive but `true`, `false`,
+///   `null` and `undefined`. A token with no element node proves nothing.
 pub(crate) fn tok_arr_rep(m: &Model, t: Tok, tm: u32, hole_free: bool) -> ArrRep {
     let (lo, fixed) = match m.arr_len.get(&t) {
         Some(&ln) => {
@@ -1212,6 +1242,11 @@ pub(crate) fn tok_arr_rep(m: &Model, t: Tok, tm: u32, hole_free: bool) -> ArrRep
         },
     };
     let floor = u32::try_from(lo.max(0)).unwrap_or(u32::MAX);
+    let noptr = m.all_fields.get(&t).is_some_and(|&e| {
+        use crate::model::prim::{BOOL, NULL, NUM, UNDEF};
+        let node = &m.nodes[e as usize];
+        node.pts.is_empty() && node.prim & !(NUM | BOOL | NULL | UNDEF) == 0
+    });
     let elem = match m.all_fields.get(&t) {
         Some(&e) => {
             let node = &m.nodes[e as usize];
@@ -1254,6 +1289,7 @@ pub(crate) fn tok_arr_rep(m: &Model, t: Tok, tm: u32, hole_free: bool) -> ArrRep
         fixed,
         im: fixed && m.arr_immutable(t),
         at_rest: m.rest_tmpls.contains(&tm),
+        noptr,
     }
 }
 
@@ -1509,7 +1545,7 @@ fn class_object_of(m: &Model, nodes: &[NodeId]) -> Option<u32> {
     one
 }
 
-pub(crate) fn collect(g: &Gen) -> Vec<ModuleBindings> {
+pub(crate) fn collect(g: &Gen, verify: bool) -> Vec<ModuleBindings> {
     let mut out: Vec<ModuleBindings> = (0..g.mods.len()).map(|_| Default::default()).collect();
     let nodes = BindingNodes::new(&g.m);
     for (mi, info) in g.mods.iter().enumerate() {
@@ -1519,6 +1555,17 @@ pub(crate) fn collect(g: &Gen) -> Vec<ModuleBindings> {
             .map(|(&id, &n)| (id, facts_of_binding(g, &nodes, n)))
             .collect();
         v.sort_by_key(|(id, _)| *id);
+        if verify {
+            perry_hir::walker::module_for_each_expr(g.modules[mi].1, &mut |expr| {
+                if let perry_hir::Expr::AwaitSite {
+                    site, resume: true, ..
+                } = expr
+                    && let Ok(i) = v.binary_search_by_key(site, |(id, _)| *id)
+                {
+                    v[i].1.await_site = true;
+                }
+            });
+        }
         out[mi].locals = v;
     }
     for f in &g.m.funcs {

@@ -52,12 +52,13 @@ pub(crate) mod typed_array_methods;
 mod undeclared;
 #[cfg(test)]
 pub(crate) mod effects_for_tests {
-    pub(crate) use super::effects::interpretable;
+    pub(crate) use super::effects::{interpretable, run_native};
 }
 
 pub(crate) use accessor_lookup::{
     annexb_lookup, annexb_lookup_prim, is_realm_accessor, lookup_native_descriptor,
-    lookup_own_native_descriptor, realm_accessor_call, realm_accessor_recv, realm_accessor_run,
+    lookup_own_native_descriptor, native_getter_call, realm_accessor_call, realm_accessor_recv,
+    realm_accessor_run, realm_getter_on, value_getter_key,
 };
 pub use call_effects::dynamic_code::{
     async_hook_may_run, async_resource, interpreted_code_runs, set_dyn_eval,
@@ -78,7 +79,7 @@ pub(crate) use call_effects::site_births::{
     trap_descriptor, viewed_buffer,
 };
 pub(crate) use call_effects::site_births::{clone_kinds, clone_site};
-pub(crate) use call_effects::site_births::{clone_tree, json_value};
+pub(crate) use call_effects::site_births::{clone_tree, json_reviver_walk, json_value};
 use call_effects::site_births::{
     object_ctor_result, site_dense_arr, site_new_array, site_slice_arr, site_tmpl, site_view,
 };
@@ -180,6 +181,7 @@ pub use native_protocol::sentinel_user_global;
 pub(crate) use native_protocol::{anon_tmpl, ee_store, unresolved_namespace};
 pub(crate) use native_protocol::{
     array_methods_writes, census_native_op_writes, census_native_written, typed_metadata_writes,
+    write_covered,
 };
 pub use native_protocol::{
     canonical_native_proto, cjs_linked, global_any_field, global_any_names, global_any_new,

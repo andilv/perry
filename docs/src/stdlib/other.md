@@ -109,6 +109,11 @@ ee.emit("data", "hello");
 
 ## worker_threads
 
+`markAsUncloneable(obj)` returns `undefined`. Marking an ordinary object makes
+`structuredClone` and `postMessage` throw `DataCloneError` when they encounter
+it, even inside another object. Passing a proxy to `markAsUncloneable` throws
+`TypeError` without invoking its traps.
+
 Omitted or falsy Worker `name` options use `WorkerThread` for both the parent
 Worker object and the worker namespace `threadName`. Explicit non-empty string
 names remain unchanged.
@@ -262,6 +267,14 @@ per path; unsupported or over-budget helpers emit a diagnostic and throw if the
 Worker is constructed. The original filename expression still runs at runtime.
 Static `file:` URLs are decoded before file lookup, including Bun embedded paths
 such as `file:///$bunfs/root/worker.js` mapped through `--bunfs-root`.
+
+## Node environment flags
+
+`process.allowedNodeEnvironmentFlags` exposes the Node 26.8.1 option list for
+feature detection. Its `has()` method accepts spellings such as `trace_warnings`
+and `--inspect=9229`. The set ignores `add()`, `delete()` and `clear()`.
+Like Node, `size` and `forEach()` count repeated aliases, while iteration yields
+each flag once. Membership does not enable Node runtime options in a Perry binary.
 
 ## child_process
 

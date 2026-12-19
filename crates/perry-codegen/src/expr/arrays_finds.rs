@@ -284,6 +284,7 @@ pub(crate) fn lower_uint8array_get_i32(
     // caller's.
     if !numeric_index_has_integer_array_index_proof(ctx, index) {
         let read = Expr::Uint8ArrayGet {
+            element_offset: 0,
             array: Box::new(array.clone()),
             index: Box::new(index.clone()),
         };
@@ -814,10 +815,6 @@ pub(crate) fn lower(
             Ok(nanbox_pointer_inline(blk, &arr_ptr))
         }
         Expr::GetIterator(o) => {
-            // #1831: `yield*` iterator resolution. `js_get_iterator` returns the
-            // operand's `Symbol.iterator` result when iterable (effect, custom
-            // iterables) or the operand unchanged when it is already an iterator
-            // (a perry generator object). Returns a NaN-boxed JSValue directly.
             let v = lower_expr(ctx, o)?;
             Ok(ctx.block().call(DOUBLE, "js_get_iterator", &[(DOUBLE, &v)]))
         }
@@ -937,7 +934,11 @@ pub(crate) fn lower(
                 MaterializationReason::FunctionAbi,
             ))
         }
-        Expr::Uint8ArrayGet { array, index } => {
+        Expr::Uint8ArrayGet {
+            array,
+            index,
+            element_offset,
+        } => {
             // A symbol-keyed read (`u8[Symbol.toStringTag]`,
             // `u8[Symbol.iterator]`) must resolve through the symbol-property
             // path, which exposes the `%TypedArray%.prototype` symbol accessors
@@ -979,7 +980,7 @@ pub(crate) fn lower(
             // keep their native proof; misses keep the boxed [[Get]] protocol.
             if let Some(value) = crate::try_lower!(
                 ctx,
-                super::ta_element_read::try_lower(ctx, array, index, false)
+                super::ta_element_read::try_lower(ctx, array, index, *element_offset, false)
             )? {
                 return Ok(value);
             }
@@ -1031,7 +1032,11 @@ pub(crate) fn lower(
                 },
             )
         }
-        Expr::BufferIndexGet { buffer, index } => {
+        Expr::BufferIndexGet {
+            buffer,
+            index,
+            element_offset,
+        } => {
             // Proven-bounds inline load keeps the native fast path.
             if let Some(value) =
                 lower_buffer_load(ctx, buffer, index, BufferAccessSpec::buffer_index_get())?
@@ -1041,7 +1046,7 @@ pub(crate) fn lower(
             }
             if let Some(value) = crate::try_lower!(
                 ctx,
-                super::ta_element_read::try_lower(ctx, buffer, index, false)
+                super::ta_element_read::try_lower(ctx, buffer, index, *element_offset, false)
             )? {
                 return Ok(value);
             }
@@ -1069,6 +1074,7 @@ pub(crate) fn lower(
             array,
             index,
             value,
+            element_offset,
         } => {
             if let Some(store) =
                 lower_buffer_store(ctx, array, index, value, BufferAccessSpec::uint8array_set())?
@@ -1101,6 +1107,33 @@ pub(crate) fn lower(
                     stored,
                     MaterializationReason::FunctionAbi,
                 ));
+            }
+            // R-TA-SITE-DECL: a site the facts prove an owner of one kind
+            // takes the single proven store (expr/typed_element.rs).
+            if super::typed_element::site_kind(ctx, *element_offset).is_some() {
+                let strict = ctx.is_strict_fn;
+                if let Some(stored) = super::typed_element::try_lower_store(
+                    ctx,
+                    array,
+                    index,
+                    value,
+                    *element_offset,
+                    strict,
+                )? {
+                    if value_discarded {
+                        return Ok(double_literal(0.0));
+                    }
+                    return Ok(stored);
+                }
+            }
+            if !super::ta_element_read::byte_receiver_is_proven(ctx, array) {
+                return super::index_set_typed_array::lower_dynamic_byte_store(
+                    ctx,
+                    array,
+                    index,
+                    value,
+                    ctx.is_strict_fn,
+                );
             }
             // A value that needs ToNumber (an object, a string, a Boolean, a
             // BigInt, ...) takes the runtime's element store with the JS
@@ -1265,6 +1298,7 @@ pub(crate) fn lower(
             buffer,
             index,
             value,
+            element_offset,
         } => {
             if let Some(store) = lower_buffer_store(
                 ctx,
@@ -1281,6 +1315,32 @@ pub(crate) fn lower(
                     store.result,
                     MaterializationReason::FunctionAbi,
                 ));
+            }
+            // R-TA-SITE-DECL, as `Uint8ArraySet`.
+            if super::typed_element::site_kind(ctx, *element_offset).is_some() {
+                let strict = ctx.is_strict_fn;
+                if let Some(stored) = super::typed_element::try_lower_store(
+                    ctx,
+                    buffer,
+                    index,
+                    value,
+                    *element_offset,
+                    strict,
+                )? {
+                    if value_discarded {
+                        return Ok(double_literal(0.0));
+                    }
+                    return Ok(stored);
+                }
+            }
+            if !super::ta_element_read::byte_receiver_is_proven(ctx, buffer) {
+                return super::index_set_typed_array::lower_dynamic_byte_store(
+                    ctx,
+                    buffer,
+                    index,
+                    value,
+                    ctx.is_strict_fn,
+                );
             }
             // The same rule as `Uint8ArraySet`: a value that needs ToNumber
             // takes the runtime's complete `[[Set]]` with the JS value.

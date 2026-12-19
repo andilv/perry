@@ -177,7 +177,14 @@ pub(in crate::builtins) fn bobj_method(
                     "Map" => m.map_vals(t),
                     _ => elems,
                 };
-                let _ = cb_call(m, call, cb, this, vec![first, elems, recv]);
+                let _ = cb_call(
+                    m,
+                    call,
+                    cb,
+                    this,
+                    vec![first, elems, recv],
+                    ArgList::Complete,
+                );
             }
             ret_prim(m, call, prim::UNDEF);
         }
@@ -211,14 +218,14 @@ pub(in crate::builtins) fn bobj_method(
                 _ => (c.arg(0).copied(), c.arg(0).copied()),
             };
             if let Some(f) = on_ok {
-                let arg = if name == Some("finally") {
-                    let u = m.node_l("undef");
-                    m.add_prim(u, prim::UNDEF);
-                    u
+                // Both finally reactions invoke the same cleanup with no
+                // arguments. The value and reason travel via the thunks.
+                let args = if name == Some("finally") {
+                    vec![]
                 } else {
-                    v
+                    vec![v]
                 };
-                let r = cb_call_in(m, call, f, ThisArg::Undef, vec![arg], or);
+                let r = cb_call_in(m, call, f, ThisArg::Undef, args, ArgList::Complete, or);
                 if name != Some("finally") {
                     crate::builtins::adopt_r(m, call, r, ov, or);
                 } else {
@@ -236,20 +243,30 @@ pub(in crate::builtins) fn bobj_method(
                     );
                 }
             }
-            if let Some(f) = on_err {
+            if let Some(f) = on_err.filter(|_| name != Some("finally")) {
                 let ej = m.node_l("rejection");
                 m.edge(m.caught, ej);
                 m.edge(tr, ej);
-                let r = cb_call_in(m, call, f, ThisArg::Undef, vec![ej], or);
-                if name != Some("finally") {
-                    crate::builtins::adopt_r(m, call, r, ov, or);
+                let r = cb_call_in(m, call, f, ThisArg::Undef, vec![ej], ArgList::Complete, or);
+                crate::builtins::adopt_r(m, call, r, ov, or);
+            }
+            // PerformPromiseThen replaces a non-callable handler with
+            // an empty one. NewPromiseReactionJob then forwards the
+            // original completion, including its fulfillment/throw kind.
+            for (handler, from, dst) in [(on_ok, v, ov), (on_err, tr, or)] {
+                match handler {
+                    Some(f) if name != Some("finally") && c.spread.is_empty() => {
+                        m.cons(
+                            f,
+                            Cons::Guard {
+                                test: crate::model::guard::NOT_CALLABLE,
+                                from,
+                                dst,
+                            },
+                        );
+                    }
+                    _ => m.edge(from, dst),
                 }
-            }
-            if name == Some("finally") || on_ok.is_none() || !c.spread.is_empty() {
-                m.edge(v, ov);
-            }
-            if name == Some("finally") || on_err.is_none() || !c.spread.is_empty() {
-                m.edge(tr, or);
             }
             if name == Some("finally") {
                 let ej = m.node_l("rejection");
@@ -315,6 +332,7 @@ pub(in crate::builtins) fn bobj_method(
                 0,
                 recv,
                 CallSite {
+                    arg_list: crate::model::ArgList::Complete,
                     ordered_spreads: Vec::new(),
                     first_arg_fixed: false,
                     spread_pos: None,
@@ -378,7 +396,7 @@ pub(in crate::builtins) fn bobj_method(
                     .copied()
                     .map(ThisArg::Node)
                     .unwrap_or(ThisArg::Undef);
-                let _ = cb_call(m, call, cb, this, vec![text, text, recv]);
+                let _ = cb_call(m, call, cb, this, vec![text, text, recv], ArgList::Complete);
             }
             ret_prim(m, call, prim::UNDEF);
         }
@@ -770,7 +788,15 @@ fn worker_method(m: &mut Model, t: Tok, n: &str, call: CallId) -> bool {
             m.add_prim(this, prim::UNDEF);
             if let Some(&cb) = c.arg(1) {
                 let host = m.host_report;
-                let _ = cb_call_in(m, call, cb, ThisArg::Node(this), vec![payload], host);
+                let _ = cb_call_in(
+                    m,
+                    call,
+                    cb,
+                    ThisArg::Node(this),
+                    vec![payload],
+                    ArgList::Unstated,
+                    host,
+                );
             }
             if web {
                 ret_prim(m, call, prim::UNDEF);
@@ -792,6 +818,11 @@ fn worker_method(m: &mut Model, t: Tok, n: &str, call: CallId) -> bool {
         }
         "terminate" => {
             let pr = site_tmpl(m, call, "Promise");
+            // worker_pump resolves a pending termination with the exit
+            // code. worker_terminate_by_id resolves an already stopped
+            // worker immediately with undefined.
+            let value = promise_value(m, pr);
+            m.add_prim(value, prim::NUM | prim::UNDEF);
             ret_tok(m, call, pr);
         }
         _ => return false,

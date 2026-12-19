@@ -250,9 +250,7 @@ impl Walk {
             } if property == "WebSocket" && matches!(object.as_ref(), Expr::GlobalGet(_)) => {
                 hand_lowered(set, Surface::Global(property))
             }
-            // `new globalThis.X()`, `new net.BlockList()`: `expr/new_dynamic.rs`
-            // reroutes a member callee to the constructor arms by its property
-            // name (`lower_new`, `lower_global_intrinsic_new`).
+            // The runtime constructor read from a member still needs its provider.
             Expr::NewDynamic { callee, .. } => {
                 // Host construction always reads the actual property value;
                 // it never takes the standalone global-intrinsic shortcuts.
@@ -410,6 +408,7 @@ mod tests {
                 byte_offset: 0,
                 byte_end: 0,
                 callee_text: None,
+                cjs_class_ref: None,
             };
             assert!(
                 providers_of(vec![expr, Expr::ClassRef(name.into())]).is_empty(),
@@ -452,6 +451,7 @@ mod tests {
                 byte_offset: 0,
                 byte_end: 0,
                 callee_text: None,
+                cjs_class_ref: None,
             };
             assert!(providers_of(vec![read(), construct]).is_empty(), "{name}");
         }

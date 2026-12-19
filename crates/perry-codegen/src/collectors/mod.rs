@@ -12,6 +12,8 @@ mod byte_read_key;
 mod byte_read_key_tests;
 mod cjs_scaffolding;
 mod clamp_detect;
+#[cfg(test)]
+mod clamp_detect_tests;
 mod class_accessors;
 mod closures;
 pub(crate) mod contents_stable;
@@ -80,6 +82,8 @@ pub(crate) mod suffix_strings;
 mod this_as_value;
 pub(crate) mod typed_locals;
 mod uppercase_strings;
+#[cfg(test)]
+mod walker_coverage_tests;
 
 use perry_hir::Stmt;
 

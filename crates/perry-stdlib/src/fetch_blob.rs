@@ -197,11 +197,8 @@ unsafe fn blob_string_option(value: f64) -> String {
 }
 
 /// `new Blob(parts, { type })` — allocate a Blob handle from the
-/// flattened bytes of `parts`.  Returns a NaN-boxed POINTER_TAG
-/// handle identical to the one `response.blob()` produces, so all
-/// subsequent `blob.size` / `blob.type` / `blob.text()` /
-/// `blob.arrayBuffer()` / `blob.slice()` dispatch flows through the
-/// existing `module == "blob"` arm in codegen.
+/// flattened bytes of `parts`. Uses the same handle representation and
+/// prototype as `response.blob()`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_blob_new(parts: f64, content_type: f64) -> f64 {
     let mut body: Vec<u8> = Vec::new();
@@ -245,8 +242,8 @@ pub unsafe extern "C" fn js_blob_from_raw_bytes_v1(
 /// Blob, with `name` / `last_modified_ms` populated so
 /// `js_file_name` / `js_file_last_modified` can read them back. The
 /// returned handle is both `instanceof File` and `instanceof Blob` (same
-/// registry, distinguished by file metadata); dispatch routes File-specific
-/// property reads via `module == "blob", class_name == "File"` in codegen.
+/// registry, distinguished by file metadata). File.prototype inherits the
+/// operations installed on Blob.prototype.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_file_new(
     parts: f64,
@@ -346,6 +343,21 @@ pub unsafe extern "C" fn js_url_revoke_object_url(url: f64) {
     OBJECT_URL_REGISTRY.lock().unwrap().remove(&s);
 }
 
+/// The Blob handle id an unrevoked object URL names, as node's
+/// `resolveObjectURL` finds it: node parses the URL and splits its pathname at
+/// ':' into `nodedata` and the id, so a query or fragment is not part of the
+/// lookup. `fetch()` of a `blob:` URL resolves through the same lookup.
+pub(crate) fn object_url_blob_id(url: &str) -> Option<usize> {
+    let path = url.strip_prefix("blob:")?;
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let mut parts = path.split(':');
+    let (Some("nodedata"), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let key = format!("blob:nodedata:{id}");
+    OBJECT_URL_REGISTRY.lock().unwrap().get(&key).copied()
+}
+
 /// `import { resolveObjectURL } from "node:buffer"` (node lib/internal/blob.js
 /// `resolveObjectURL`): `url` goes through ToString (`${url}`, so a program
 /// `toString` runs), then a `blob:nodedata:<id>` URL whose id is registered
@@ -359,18 +371,7 @@ pub unsafe extern "C" fn js_buffer_resolve_object_url(url: f64) -> f64 {
     let Some(s) = string_from_header(str_ptr) else {
         return undefined;
     };
-    // node parses the URL and splits its pathname at ':' into `nodedata`
-    // and the id: a query or fragment is not part of the pathname.
-    let Some(path) = s.strip_prefix("blob:") else {
-        return undefined;
-    };
-    let path = path.split(['?', '#']).next().unwrap_or("");
-    let mut parts = path.split(':');
-    let (Some("nodedata"), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
-        return undefined;
-    };
-    let key = format!("blob:nodedata:{id}");
-    let id = OBJECT_URL_REGISTRY.lock().unwrap().get(&key).copied();
+    let id = object_url_blob_id(&s);
     // The id is rooted until revoke, so it cannot have been recycled; check the
     // kind anyway rather than copy whatever handle now owns the number.
     let data = id.and_then(|id| {

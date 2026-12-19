@@ -34,7 +34,7 @@ impl<'a> Gen<'a> {
     ) -> NodeId {
         // The object-literal IIFE: `(o => { js_object_literal_define(o, …);
         // …; return o })(seed)`. Its defines are the literal's birth.
-        if let (Expr::Closure { params, .. }, [seed]) = (callee, args) {
+        if let (Expr::Closure { params, func_id, .. }, [seed]) = (callee, args) {
             if crate::decl_units::obj_literal_iife(params) && literal_seed(seed) {
                 // An exported method literal's seed is its shape class,
                 // its constructor storing `undefined` into every field the
@@ -73,8 +73,11 @@ impl<'a> Gen<'a> {
                         .find_map(|t| self.m.tmpl_of(t))
                 });
                 if let Some(tm) = tm {
-                    let pn = self.local(fx.module, params[0].id);
-                    self.iife_birth.insert(pn, tm);
+                    // SITEW: register_fn must create the parameter in the
+                    // IIFE's own frame. Calling local here creates it in
+                    // the caller, so the IIFE summary installs each run's
+                    // getter on the union of every run's literal births.
+                    self.iife_birth.insert((fx.module, *func_id), tm);
                 }
                 #[cfg(test)]
                 if let Expr::Closure { func_id, .. } = callee {
@@ -130,7 +133,9 @@ impl<'a> Gen<'a> {
             }
         };
         if let Expr::ExternFuncRef { name, .. } = callee {
-            if self.is_runtime_extern(fx.module, name) {
+            if self.is_runtime_extern(fx.module, name)
+                && (self.m.native_externs.is_empty() || !self.m.native_externs.contains_key(&(String::new(), name.clone())))
+            {
                 let lits: Vec<Option<String>> = args
                     .iter()
                     .enumerate()
@@ -190,6 +195,14 @@ impl<'a> Gen<'a> {
     ) -> NodeId {
         let lit = self.call_lit_arg.take();
         let code_unit = std::mem::take(&mut self.code_unit_arg);
+        if let Expr::ExternFuncRef { name, .. } = callee {
+            if let Some(sig) = self.native_signature(fx.module, name) {
+                if spread.is_empty() && args.len() <= sig.params.len() {
+                    return self.native_call(fx, args, site.map(|s| s.0), sig);
+                }
+                return self.native_foreign(fx.module, &sig, args, spread);
+            }
+        }
         if let Expr::PropertyGet {
             object, property, ..
         } = callee
@@ -443,38 +456,12 @@ impl<'a> Gen<'a> {
                 let key = self.m.atom(name);
                 self.mcall(recv, Key::Named(key), args, spread)
             }
-            // ASSUMED (owner 2026-11-16, "Assume it for now", interim): a
-            // native-library extern whose manifest signature is all
-            // primitives reaches no program object. Its arguments are
-            // checked, not converted (`js_native_abi_check_*`: a TypeError,
-            // which every catch already sees as the runtime error; `bool`
-            // is ToBoolean): no program code runs, nothing escapes, the
-            // realm is not held. The result is the descriptor's kind.
-            Expr::ExternFuncRef { name, .. } if self.native_extern(fx.module, name).is_some() => {
-                let r = self
-                    .native_extern(fx.module, name)
-                    .unwrap_or(crate::NativeResult::Undefined);
-                self.m
-                    .native_extern_fired
-                    .push((fx.module, site.map(|(offset, _)| offset)));
-                let _ = (args, spread);
-                self.prim_node(match r {
-                    crate::NativeResult::Number => prim::NUM,
-                    crate::NativeResult::String => prim::STR,
-                    crate::NativeResult::Boolean => prim::BOOL,
-                    crate::NativeResult::Undefined => prim::UNDEF,
-                })
-            }
             Expr::ExternFuncRef { name, .. } if self.is_runtime_extern(fx.module, name) => {
                 self.zs_observe(&args);
                 self.runtime_extern(fx, name, args, spread, vec![])
             }
             _ => {
-                // A body-less `declare function` called by its name is
-                // foreign code (owner 2026-11-16: only an all-primitive
-                // extern reaches no program object, the arm above): its
-                // value is the extern model's ⊤, and what the call hands it
-                // escapes to foreign code (`Model::foreign_calls`).
+                // A body-less declaration without a modeled signature calls foreign code.
                 let foreign = match callee {
                     Expr::ExternFuncRef { name, .. } => self.declared_extern(fx.module, name),
                     _ => false,
@@ -547,14 +534,6 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// The result kind of a call of `name` when it is a native-library
-    /// extern under the native-extern assumption (`FactsConfig::native_externs`):
-    /// a declared extern, not an import or module binding of that name.
-    fn native_extern(&self, mi: u32, name: &str) -> Option<crate::NativeResult> {
-        let r = *self.m.native_externs.get(name)?;
-        (!self.is_import(mi, name) && !self.mods[mi as usize].scope.contains_key(name)).then_some(r)
-    }
-
     /// S8: `object.property` is a bare name on the global sentinel (the
     /// module declares no global 0) that the sentinel does not route by
     /// name and the main realm declares neither on the global object nor
@@ -618,6 +597,14 @@ impl<'a> Gen<'a> {
             return dst;
         }
         // A declared extern read as a value: a call of ⊤ may call it.
+        // With a manifest signature of a library that declares the premise
+        // it is its own token (R-EXT-CALLEE); otherwise it stays unknown
+        // code.
+        if declared_extern {
+            if let Some(sig) = self.native_signature(mi, name).filter(|s| s.handed) {
+                return self.native_fn_value(mi, &sig.symbol);
+            }
+        }
         if declared_extern && !name.starts_with("js_") {
             self.m.foreign_fn_value = true;
         }
@@ -1277,6 +1264,9 @@ impl<'a> Gen<'a> {
                         },
                     );
                 }
+                if self.sitew_sabotage && birth_tm.is_some() {
+                    return self.prim_node(prim::UNDEF);
+                }
                 for (i, which) in [(2usize, 0u8), (3, 1)] {
                     if let Some(f) = arg(i) {
                         self.m.cons(
@@ -1642,9 +1632,13 @@ impl<'a> Gen<'a> {
 
     /// The literal template born by an object-literal IIFE when the first
     /// argument is that IIFE's parameter.
-    fn iife_param_template(&self, _fx: &Fx, args: &[NodeId]) -> Option<TmplId> {
-        let first = *args.first()?;
-        self.iife_birth.get(&first).copied()
+    fn iife_param_template(&self, fx: &Fx, args: &[NodeId]) -> Option<TmplId> {
+        let first = args.first()?;
+        let f = self.m.funcs.get(fx.f as usize)?;
+        if f.params.first()? != first {
+            return None;
+        }
+        self.iife_birth.get(&(fx.module, f.func_id)).copied()
     }
 }
 

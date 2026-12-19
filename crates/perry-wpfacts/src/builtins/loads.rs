@@ -901,6 +901,16 @@ fn module_object(m: &Model, t: Tok, key: &str) -> Option<BuiltinNs> {
 /// `module_cjs_extensions_value`, which the CommonJS support module's
 /// install replaces): what the program's require reaches there.
 pub(crate) fn module_object_value(m: &mut Model, ns: BuiltinNs, dst: NodeId) {
+    if let BuiltinNs::Module(display) = ns {
+        if m.declarations
+            .named(display, m)
+            .is_some_and(|i| m.declarations.shape(i).string_array)
+        {
+            let array = m.declared_string_array(display);
+            m.edge(array, dst);
+            return;
+        }
+    }
     match ns {
         BuiltinNs::Module("node:module._cache") => {
             let _ = require_parts(m);
@@ -975,6 +985,12 @@ pub(crate) fn declared_own_values(m: &mut Model, t: Tok, dst: NodeId) {
 
 /// OrdinaryGetOwnProperty inspects only the holder. Its parent's family
 /// and the completeness of the inherited chain do not affect its own keys.
+/// A native prototype token is its realm declaration under the name the
+/// realm gives it: `<name>.prototype`, the declaration a summarized parent
+/// is merged with (`merged_realm_proto`), an intrinsic's own name
+/// (`%GeneratorPrototype%`), or, for the prototype object of a builtin
+/// family itself (`family_prototype_entry`: `Iterator.prototype`), the
+/// declaration every member read of that family resolves in.
 pub(crate) fn descriptor_prototype(
     m: &Model,
     t: Tok,
@@ -985,12 +1001,36 @@ pub(crate) fn descriptor_prototype(
     }
     let entry = match &m.toks[t as usize] {
         TokKind::ObjectProto => members::realm_entry("Object.prototype"),
-        TokKind::NativeProto(name, _) => members::realm_entry(&format!("{name}.prototype"))
+        TokKind::NativeProto(name, ns) => members::realm_entry(&format!("{name}.prototype"))
             .or_else(|| super::merged_realm_proto(name))
-            .or_else(|| members::realm_entry(name)),
+            .or_else(|| members::realm_entry(name))
+            .filter(|e| e.kind == RealmKind::Prototype)
+            .or_else(|| family_prototype_entry(m, name, *ns)),
         _ => None,
     };
     entry.filter(|e| e.kind == RealmKind::Prototype)
+}
+
+/// The realm declaration of the prototype object of builtin family `ns`
+/// itself, when `name` is that builtin's global (`proto_family`: no kind
+/// under the family, so the token is the family's one prototype) and the
+/// realm declares it under an intrinsic name: the declaration the family's
+/// member reads resolve in (`member_native::realm_holder`;
+/// `Iterator.prototype` is the intrinsic `%Iterator.prototype%`, which the
+/// realm declares as `%IteratorPrototype%`).
+fn family_prototype_entry(
+    m: &Model,
+    name: &str,
+    ns: Option<BuiltinNs>,
+) -> Option<&'static perry_hir::realm_manifest::RealmEntry> {
+    let (family, None, global) = proto_family(ns?)? else {
+        return None;
+    };
+    if global != name {
+        return None;
+    }
+    let shape = super::intrinsic::member_native::realm_holder(m, family, None)?;
+    members::realm_entry(m.declarations.shape(shape).name)
 }
 
 pub(super) fn descriptor_key_matches(
@@ -1469,6 +1509,11 @@ pub fn prim_load(m: &mut Model, prim: u16, key: Key, dst: NodeId) {
                 };
                 m.add_tok(dst, bf);
             }
+        }
+        // Rule R-LEN: of the primitives only a String has a `length`, its
+        // `u32` code unit count (`StringHeader.utf16_len`).
+        Some(Mem::Prim(prim::NUM)) if name == "length" && prim & prim::STR != 0 => {
+            m.len_u32_into(dst)
         }
         Some(Mem::Prim(p)) => m.add_prim(dst, p),
         Some(Mem::Ctor) => {
@@ -2065,6 +2110,11 @@ fn tok_read(m: &mut Model, t: Tok, key: Key, dst: NodeId) {
             }
         },
         TokKind::Builtin(BuiltinNs::Process) => {
+            // IPC bootstrap may supply a native closure. Keep the ordinary
+            // lookup below too: a process without a channel lacks the key.
+            if !m.unit_mode && !m.process_ipc_sabotage {
+                process_ipc_load(m, key, dst);
+            }
             // `process.mainModule` is the CommonJS main record the support
             // module installed (or `undefined`); a computed key may name it.
             if m.key_may_name_str(key, "mainModule") {
@@ -2163,6 +2213,23 @@ fn tok_read(m: &mut Model, t: Tok, key: Key, dst: NodeId) {
                     return opaque_member(m, dst);
                 }
                 super::effects::getter_load(m, e, t, a, dst);
+            }
+            // A key the realm declares as a host array of strings held by
+            // reference (`tls.rootCertificates`): the one array the runtime
+            // made, or what the program stored there.
+            Some(n)
+                if !m.unit_mode
+                    && m.namespace_string_array(BuiltinNs::Module(module), n)
+                        .is_some() =>
+            {
+                let Key::Named(a) = key else { unreachable!() };
+                if opaque_written(m, t, a, NativeMiss::Load(dst)) {
+                    return opaque_member(m, dst);
+                }
+                let arr = m
+                    .namespace_string_array(BuiltinNs::Module(module), n)
+                    .expect("guarded");
+                m.edge(arr, dst);
             }
             _ if hostval_load(m, t, module, key, name.as_deref(), dst) => {}
             _ if pn151_ruleb_load(m, t, key, name.as_deref(), dst) => {}

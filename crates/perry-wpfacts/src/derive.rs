@@ -42,12 +42,12 @@ pub(crate) use native_member::native_member;
 use pure_read::pure_read;
 use site::{
     accessor_one, accessor_verdict, indexed_length, may_own_data_key, nullish_arms, own_length,
-    site_facts, AccOne,
+    site_facts, typeerror_arms, AccOne,
 };
 pub(crate) use site::{exact_array, why_indexed};
 pub use site::{Access, DispatchObligation, SiteFacts, Verdict};
 use store::judge_store;
-use template::{layout_exit, only_proto_first_writers, private_own_slot, template_facts};
+use template::{accessor_exit, layout_exit, only_proto_first_writers, private_own_slot, template_facts};
 pub use template::{FieldFacts, KindFact, TemplateFacts};
 
 use crate::model::*;
