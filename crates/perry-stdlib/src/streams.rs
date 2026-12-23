@@ -368,6 +368,8 @@ mod idalloc;
 mod native;
 mod objects;
 mod pipe;
+#[cfg(test)]
+mod pipe_gc;
 mod pull;
 use pull::{close_pending, error_pending, invoke_start};
 pub(super) use pull::{maybe_pull, maybe_pull_force};
@@ -389,7 +391,9 @@ pub use from_source::{
     js_jsx_render_stream_from_value, js_readable_stream_from_blob,
     js_readable_stream_from_iterable, js_readable_stream_from_response,
 };
-pub(crate) use readable::{alloc_closed_readable, alloc_readable_from_bytes};
+pub(crate) use readable::{
+    alloc_closed_readable, alloc_errored_readable, alloc_readable_from_bytes,
+};
 pub use readable::{
     js_readable_stream_cancel, js_readable_stream_deferred_byte_source,
     js_readable_stream_get_reader, js_readable_stream_get_reader_with_options,
@@ -436,7 +440,6 @@ pub use self::strategy::{
     js_byte_length_queuing_strategy_new, js_count_queuing_strategy_new,
     js_streams_strategy_high_water_mark,
 };
-use self::strategy::{read_high_water_mark, read_queuing_strategy_size};
 
 pub(crate) use self::expando::stream_expando_get;
 #[cfg(test)]
@@ -623,6 +626,14 @@ pub(crate) fn stream_id(value: f64) -> usize {
         Some(id) => id,
         None => state::object_address(value),
     }
+}
+
+/// The reason of a stream already in the errored state (no chunk left to read).
+pub(crate) fn errored_readable_reason(stream: RsRef) -> Option<f64> {
+    with_rs(stream, |s| {
+        (s.state == ReadableState::Errored).then(|| f64::from_bits(s.error_value()))
+    })
+    .flatten()
 }
 
 /// The error a readable stream ended with, if any. A stream built from an
@@ -863,13 +874,7 @@ fn readable_high_water_mark(hwm: f64, is_byte_stream: bool) -> f64 {
     }
 }
 
-/// `super(source)` of `class X extends ReadableStream`: `this` itself becomes
-/// the stream. 0 when `this` cannot carry it.
-fn attach_readable(this: f64, start_cb: i64, pull_cb: i64, cancel_cb: i64, hwm: f64) -> usize {
-    let data = ReadableStreamData::new(readable_high_water_mark(hwm, false), false);
-    attach_rs_to(this, data, [start_cb, pull_cb, cancel_cb, 0]).0
-}
-
+#[cfg(test)]
 fn alloc_writable(write_cb: i64, close_cb: i64, abort_cb: i64, hwm: f64) -> usize {
     alloc_writable_with_strategy(write_cb, close_cb, abort_cb, hwm, 0)
 }
@@ -881,10 +886,15 @@ fn alloc_writable_with_strategy(
     hwm: f64,
     strategy_size_cb: i64,
 ) -> usize {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let callbacks = [write_cb, close_cb, abort_cb, strategy_size_cb]
+        .map(|cb| scope.root_raw_mut_ptr(cb as *mut ClosureHeader));
     let id = next_stream_id();
-    let ready = internal_promise();
-    let closed = internal_promise();
-    js_promise_resolve(ready, f64::from_bits(TAG_UNDEFINED));
+    let ready = scope.root_raw_mut_ptr(internal_promise());
+    let closed = scope.root_raw_mut_ptr(internal_promise());
+    js_promise_resolve(ready.get_raw_mut_ptr(), f64::from_bits(TAG_UNDEFINED));
+    let [write_cb, close_cb, abort_cb, strategy_size_cb] =
+        callbacks.map(|cb| cb.get_raw_mut_ptr::<ClosureHeader>() as i64);
     let high_water_mark = if hwm.is_nan() || hwm <= 0.0 { 1.0 } else { hwm };
     insert_ws(
         WsRef(id),
@@ -894,8 +904,8 @@ fn alloc_writable_with_strategy(
             abort_cb,
             strategy_size_cb,
             high_water_mark,
-            ready,
-            closed,
+            ready.get_raw_mut_ptr(),
+            closed.get_raw_mut_ptr(),
         ),
     );
     id

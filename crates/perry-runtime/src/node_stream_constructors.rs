@@ -85,9 +85,7 @@ fn validate_stream_encoding(value: f64) {
         let scope = crate::gc::RuntimeHandleScope::new();
         let value = scope.root_nanbox_f64(value);
         let text = crate::value::js_jsvalue_to_string(value.get_nanbox_f64());
-        let text = crate::fs::validate::read_js_string_pub(f64::from_bits(
-            JSValue::string_ptr(text).bits(),
-        ));
+        let text = crate::object::encoding_name(f64::from_bits(JSValue::string_ptr(text).bits()));
         crate::fs::validate::throw_type_error_with_code(
             &format!("Unknown encoding: {text}"),
             "ERR_UNKNOWN_ENCODING",
@@ -496,7 +494,8 @@ pub use web_adapter::{
     js_node_stream_duplex_from_web, js_node_stream_duplex_to_web, js_node_stream_from_web,
     js_node_stream_readable_from_web, js_node_stream_readable_to_web, js_node_stream_to_web,
     js_node_stream_writable_from_web, js_node_stream_writable_to_web,
-    js_register_node_stream_web_adapter_callbacks, js_register_web_stream_constructors,
+    js_register_node_stream_web_adapter_callbacks, js_register_web_compression_stream_constructors,
+    js_register_web_stream_constructors,
 };
 
 pub use crate::array::subclass_init::js_array_subclass_init;

@@ -9,7 +9,7 @@ use perry_ffi::{js_array_get, js_array_length, ArrayHeader, JsValue};
 // `rustls` is this crate's own direct dependency — the same rustls 0.23
 // `turnloop-tls` re-exports, which is why the config types unify with
 // `turnloop_tls_io`'s `Arc<rustls::ClientConfig>`.
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::danger::ServerCertVerifier;
 
 #[derive(Clone, Default)]
 pub(crate) struct TlsClientConfigData {
@@ -19,12 +19,20 @@ pub(crate) struct TlsClientConfigData {
     alpn_protocols: Vec<Vec<u8>>,
     version_mask: i32,
     custom_identity: bool,
+    /// The host an empty `servername` leaves to verify; no SNI is sent.
+    pub(crate) host_without_sni: Option<String>,
+    /// With `rejectUnauthorized: false`, the verifier a rejecting client would
+    /// run. It decides `socket.authorized` once the handshake is done.
+    audit: Option<Arc<dyn ServerCertVerifier>>,
 }
 
 impl TlsClientConfigData {
-    pub(crate) fn for_cached_config(ca: Option<Vec<Vec<u8>>>, certificate_pem: Vec<u8>) -> Self {
+    pub(crate) fn for_cached_config(
+        audit: Option<Arc<dyn ServerCertVerifier>>,
+        certificate_pem: Vec<u8>,
+    ) -> Self {
         Self {
-            ca,
+            audit,
             cert: certificate_pem,
             ..Self::default()
         }
@@ -100,6 +108,13 @@ unsafe fn material_list(value: f64) -> Option<Vec<Vec<u8>>> {
     }
 }
 
+unsafe fn is_empty_material(value: f64) -> bool {
+    let js = JsValue::from_bits(value.to_bits());
+    js.is_undefined()
+        || js.is_null()
+        || (js.is_any_string() && unsafe { value_bytes(value) }.is_some_and(|text| text.is_empty()))
+}
+
 unsafe fn option_value(options: f64, secure_context: f64, name: &str) -> Option<f64> {
     unsafe {
         crate::get_object_value_field(options, name).and_then(|value| {
@@ -146,8 +161,10 @@ unsafe fn tls_client_config_data(options: f64) -> TlsClientConfigData {
     unsafe {
         let secure_context = crate::get_object_value_field(options, "secureContext")
             .unwrap_or_else(|| f64::from_bits(JsValue::UNDEFINED.bits()));
-        let mut ca =
-            option_value(options, secure_context, "ca").and_then(|value| material_list(value));
+        // Node reads a falsy `ca` as absent; an empty array trusts nothing.
+        let mut ca = option_value(options, secure_context, "ca")
+            .filter(|value| !is_empty_material(*value))
+            .and_then(|value| material_list(value));
         if ca.is_none() {
             unsafe extern "C" {
                 fn js_tls_default_ca_is_configured() -> i32;
@@ -182,6 +199,8 @@ unsafe fn tls_client_config_data(options: f64) -> TlsClientConfigData {
                     let js = JsValue::from_bits(value.to_bits());
                     !js.is_undefined() && !js.is_null()
                 }),
+            host_without_sni: None,
+            audit: None,
         }
     }
 }
@@ -249,136 +268,19 @@ fn preflight_error(code: i32) -> &'static str {
     }
 }
 
-fn add_pem_roots(store: &mut rustls::RootCertStore, materials: &[Vec<u8>]) {
-    for material in materials {
-        let mut cursor = std::io::Cursor::new(material);
-        for cert in rustls_pemfile::certs(&mut cursor).flatten() {
-            let _ = store.add(cert);
-        }
-    }
-}
-
-fn configured_ca_certificates(data: Option<&TlsClientConfigData>) -> Vec<Vec<u8>> {
-    data.and_then(|data| data.ca.as_ref())
-        .into_iter()
-        .flatten()
-        .flat_map(|material| {
-            let mut cursor = std::io::Cursor::new(material);
-            rustls_pemfile::certs(&mut cursor)
-                .flatten()
-                .map(|cert| cert.as_ref().to_vec())
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-/// Node accepts an explicitly trusted self-signed certificate as a server
-/// leaf even when its BasicConstraints extension also marks it as a CA.
-/// rustls-webpki rejects that narrow shape as `CaUsedAsEndEntity`. Delegate
-/// every normal check to rustls and recover only when the presented leaf is
-/// byte-for-byte one of the configured CA certificates, retaining hostname
-/// validation and rustls's TLS handshake-signature checks.
-#[derive(Debug)]
-struct NodeConfiguredCaVerifier {
-    inner: Arc<rustls::client::WebPkiServerVerifier>,
-    roots: Arc<rustls::RootCertStore>,
-    configured: Vec<Vec<u8>>,
-    custom_identity: bool,
-}
-
 #[cfg(test)]
 #[path = "tls/rejection_tests.rs"]
 mod rejection_tests;
 
-mod certificate_cause;
-pub(crate) use certificate_cause::node_cause_code;
+mod node_verifier;
+pub(crate) use node_verifier::node_cause;
+pub use node_verifier::{certificate_common_name, NodeVerifier};
+mod openssl_chain;
+mod permissive;
+pub use permissive::AcceptAnyChain;
 
-fn is_ca_used_as_end_entity(error: &rustls::Error) -> bool {
-    let rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other)) = error else {
-        return false;
-    };
-    other.0.to_string() == "CaUsedAsEndEntity"
-}
-
-impl ServerCertVerifier for NodeConfiguredCaVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        server_name: &rustls::pki_types::ServerName<'_>,
-        ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if self.custom_identity {
-            let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
-            let provider = rustls::crypto::ring::default_provider();
-            match rustls::client::verify_server_cert_signed_by_trust_anchor(
-                &parsed,
-                &self.roots,
-                intermediates,
-                now,
-                provider.signature_verification_algorithms.all,
-            ) {
-                Ok(()) => return Ok(ServerCertVerified::assertion()),
-                Err(error)
-                    if is_ca_used_as_end_entity(&error)
-                        && self
-                            .configured
-                            .iter()
-                            .any(|cert| cert.as_slice() == end_entity.as_ref()) =>
-                {
-                    return Ok(ServerCertVerified::assertion());
-                }
-                Err(error) => {
-                    return Err(certificate_cause::classify(error, end_entity.as_ref()));
-                }
-            }
-        }
-        match self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        ) {
-            Err(error)
-                if is_ca_used_as_end_entity(&error)
-                    && self
-                        .configured
-                        .iter()
-                        .any(|cert| cert.as_slice() == end_entity.as_ref()) =>
-            {
-                let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
-                rustls::client::verify_server_name(&parsed, server_name)?;
-                Ok(ServerCertVerified::assertion())
-            }
-            result => {
-                result.map_err(|error| certificate_cause::classify(error, end_entity.as_ref()))
-            }
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
+fn signature_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    rustls::crypto::ring::default_provider().signature_verification_algorithms
 }
 
 /// The rustls client configuration Node's options describe. `turnloop_tls_io`
@@ -396,53 +298,68 @@ pub(crate) fn build_client_config(
     // `install_default` errors (ignored) if a provider is already set.
     let _ = rustls::crypto::ring::default_provider().install_default();
     if !verify {
-        return build_client_config_insecure(data);
+        return client_config_with(Arc::new(AcceptAnyChain), data);
     }
-    let mut root_store = rustls::RootCertStore::empty();
-    if let Some(ca) = data.and_then(|data| data.ca.as_ref()) {
-        add_pem_roots(&mut root_store, ca);
-    } else {
-        #[cfg(not(target_os = "wasi"))]
-        {
-            let native = rustls_native_certs::load_native_certs();
-            for cert in native.certs {
-                let _ = root_store.add(cert);
-            }
-        }
-        #[cfg(target_os = "wasi")]
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-    finish_verified_client_config(root_store, data)
+    client_config_with(Arc::new(node_verifier(data)), data)
 }
 
-fn finish_verified_client_config(
-    root_store: rustls::RootCertStore,
+impl TlsClientConfigData {
+    pub(crate) fn drop_audit(&mut self) {
+        self.audit = None;
+    }
+
+    /// Keep the rejecting client's verifier for a session that will not reject,
+    /// until the handshake has read it: it can hold a root store of its own.
+    pub(crate) fn with_audit(mut self) -> Self {
+        self.audit = Some(Arc::new(node_verifier(Some(&self))));
+        self
+    }
+}
+
+/// The verifier a rejecting client with these options runs: it trusts the
+/// `ca` option when given, else the system's roots.
+fn node_verifier(data: Option<&TlsClientConfigData>) -> NodeVerifier {
+    let skip_hostname = data.is_some_and(|data| data.custom_identity);
+    match data.and_then(|data| data.ca.as_deref()) {
+        Some(ca) => NodeVerifier::new(rustls::RootCertStore::empty().into(), ca, skip_hostname),
+        None => NodeVerifier::new(system_root_store(), &[], skip_hostname),
+    }
+}
+
+/// The system's roots, read once per process as Node does: macOS takes about
+/// 90 ms, on the event loop, and every connection without a `ca` needs them.
+fn system_root_store() -> Arc<rustls::RootCertStore> {
+    static ROOTS: std::sync::OnceLock<Arc<rustls::RootCertStore>> = std::sync::OnceLock::new();
+    if let Some(roots) = ROOTS.get() {
+        return roots.clone();
+    }
+    let mut root_store = rustls::RootCertStore::empty();
+    #[cfg(not(target_os = "wasi"))]
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = root_store.add(cert);
+    }
+    #[cfg(target_os = "wasi")]
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let root_store = Arc::new(root_store);
+    // A failed read stays out, so the next connection tries again.
+    if !root_store.is_empty() {
+        let _ = ROOTS.set(root_store.clone());
+    }
+    root_store
+}
+
+fn client_config_with(
+    verifier: Arc<dyn ServerCertVerifier>,
     data: Option<&TlsClientConfigData>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let root_store = Arc::new(root_store);
-    let configured = configured_ca_certificates(data);
-    let custom_identity = data.is_some_and(|data| data.custom_identity);
-    // Default clients need cause classification too. Keep rustls's existing
-    // empty-store path, which supports explicit `ca: []` without trusting it.
-    let node_verifier = if root_store.is_empty() && configured.is_empty() && !custom_identity {
-        None
-    } else {
-        Some(NodeConfiguredCaVerifier {
-            inner: rustls::client::WebPkiServerVerifier::builder(root_store.clone())
-                .build()
-                .map_err(|error| format!("tls certificate verifier: {error}"))?,
-            roots: root_store.clone(),
-            configured,
-            custom_identity,
-        })
-    };
     let versions = protocol_versions(data.map_or(0b11, |data| data.version_mask));
     let builder = rustls::ClientConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )
     .with_protocol_versions(&versions)
     .map_err(|error| format!("tls protocol versions: {error}"))?
-    .with_root_certificates(root_store);
+    .dangerous()
+    .with_custom_certificate_verifier(verifier);
     let mut config = if let Some((certs, key)) = data.and_then(client_auth_material) {
         builder
             .with_client_auth_cert(certs, key)
@@ -452,11 +369,7 @@ fn finish_verified_client_config(
     };
     if let Some(data) = data {
         config.alpn_protocols = data.alpn_protocols.clone();
-    }
-    if let Some(verifier) = node_verifier {
-        config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(verifier));
+        config.enable_sni = data.host_without_sni.is_none();
     }
     Ok(Arc::new(config))
 }
@@ -479,78 +392,6 @@ fn client_auth_material(
     Some((certs, key))
 }
 
-fn build_client_config_insecure(
-    data: Option<&TlsClientConfigData>,
-) -> Result<Arc<rustls::ClientConfig>, String> {
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{DigitallySignedStruct, SignatureScheme};
-
-    #[derive(Debug)]
-    struct NoVerify;
-
-    impl ServerCertVerifier for NoVerify {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::RSA_PKCS1_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA384,
-                SignatureScheme::RSA_PKCS1_SHA512,
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ECDSA_NISTP384_SHA384,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PSS_SHA384,
-                SignatureScheme::RSA_PSS_SHA512,
-                SignatureScheme::ED25519,
-            ]
-        }
-    }
-
-    let versions = protocol_versions(data.map_or(0b11, |data| data.version_mask));
-    let builder = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_protocol_versions(&versions)
-    .map_err(|error| format!("tls protocol versions: {error}"))?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoVerify));
-    let mut config = if let Some((certs, key)) = data.and_then(client_auth_material) {
-        builder
-            .with_client_auth_cert(certs, key)
-            .map_err(|error| format!("tls client certificate: {error}"))?
-    } else {
-        builder.with_no_client_auth()
-    };
-    if let Some(data) = data {
-        config.alpn_protocols = data.alpn_protocols.clone();
-    }
-    Ok(Arc::new(config))
-}
-
 /// The handshake outcome a socket publishes to JS, read out of the turnloop
 /// path's unbuffered session: what `socket.authorized` / `getProtocol()` /
 /// `getPeerCertificate()` report.
@@ -561,10 +402,14 @@ pub(crate) struct HandshakeFacts {
     pub(crate) peer: Vec<u8>,
     pub(crate) own_certificate: Vec<u8>,
     pub(crate) authorized: bool,
+    /// `socket.authorizationError` when `authorized` is false.
+    pub(crate) authorization_error: &'static str,
     pub(crate) servername: String,
-    /// A client session's `checkServerIdentity` step; a server has none.
-    /// `Err` is what the callback threw.
-    pub(crate) check_identity: Option<fn(f64) -> Result<f64, f64>>,
+    /// The handshake resumed an earlier session, so no certificate was sent.
+    pub(crate) resumed: bool,
+    /// A client session's `checkServerIdentity` step; a server has none. It
+    /// takes `resumed`, and `Err` is what the callback threw.
+    pub(crate) check_identity: Option<fn(f64, bool) -> Result<f64, f64>>,
 }
 
 impl HandshakeFacts {
@@ -574,36 +419,32 @@ impl HandshakeFacts {
         verify: bool,
         data: Option<&TlsClientConfigData>,
     ) -> Self {
-        let peer = session
-            .peer_certificates()
-            .and_then(|chain| chain.into_iter().next())
-            .unwrap_or_default();
+        let chain = session.peer_certificates().unwrap_or_default();
+        let peer = chain.first().cloned().unwrap_or_default();
+        // A rejecting session has already verified its peer; a server's
+        // `verify` is always set.
+        let verdict = match session.server_name().filter(|_| !verify) {
+            Some(name) => permissive::verdict(
+                data.and_then(|data| data.audit.as_deref()),
+                &chain,
+                name,
+                rustls::pki_types::UnixTime::now(),
+            ),
+            None => Ok(()),
+        };
         Self {
             protocol: session.protocol_version(),
             cipher: session.cipher_names(),
             alpn: session.alpn_protocol().unwrap_or_default(),
-            authorized: verify || trusted_by_configured_ca(data, &peer),
+            authorized: verdict.is_ok(),
+            authorization_error: verdict.err().unwrap_or_default(),
             peer,
             own_certificate: own_certificate(data),
             servername: servername.to_string(),
+            resumed: session.resumed(),
             check_identity: None,
         }
     }
-}
-
-/// Node treats a peer certificate that the caller itself supplied as `ca` as
-/// authorized even when verification was disabled.
-fn trusted_by_configured_ca(data: Option<&TlsClientConfigData>, peer: &[u8]) -> bool {
-    data.and_then(|data| data.ca.as_ref())
-        .is_some_and(|materials| {
-            materials.iter().any(|material| {
-                let mut cursor = std::io::Cursor::new(material);
-                let trusted = rustls_pemfile::certs(&mut cursor)
-                    .flatten()
-                    .any(|cert| cert.as_ref() == peer);
-                trusted
-            })
-        })
 }
 
 fn own_certificate(data: Option<&TlsClientConfigData>) -> Vec<u8> {
@@ -772,12 +613,15 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
                     let host = get_object_string_field(rooted_args[0].get(), "host")
                         .or_else(|| get_object_string_field(rooted_args[0].get(), "hostname"))
                         .unwrap_or_else(|| "localhost".to_owned());
-                    let servername =
-                        get_object_string_field(rooted_args[0].get(), "servername").unwrap_or(host);
+                    let servername = get_object_string_field(rooted_args[0].get(), "servername")
+                        .unwrap_or_else(|| host.clone());
                     let verify = get_object_bool_field(rooted_args[0].get(), "rejectUnauthorized")
                         .unwrap_or(true);
-                    let config = tls_client_config_data(rooted_args[0].get());
+                    let mut config = tls_client_config_data(rooted_args[0].get());
                     record_start(owner.get(), rooted_args[0].get(), &servername);
+                    if servername.is_empty() {
+                        verify_without_sni(owner.get(), &mut config, host);
+                    }
                     crate::payload_socket::once(owner.get(), "secureConnect", rooted_args[1].get());
                     if crate::payload_transport::socket_ptr(crate::payload_socket::link(
                         parent.get(),
@@ -826,12 +670,15 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
                 .map(|index| rooted_args[index].get())
                 .unwrap_or_else(|| f64::from_bits(0x7FFC_0000_0000_0001))
         };
-        let config = tls_client_config_data(metadata_options());
+        let mut config = tls_client_config_data(metadata_options());
         let owner = root_scope.root_nanbox(crate::payload_socket::new_socket(
             crate::payload_io::ROUTE,
             metadata_options(),
         ));
         record_start(owner.get(), metadata_options(), &servername);
+        if servername.is_empty() {
+            verify_without_sni(owner.get(), &mut config, host.clone());
+        }
         if let Some(index) = callback_arg {
             crate::payload_socket::once(owner.get(), "secureConnect", rooted_args[index].get());
         }
@@ -895,6 +742,13 @@ unsafe fn record_start(owner: f64, options: f64, servername: &str) {
             servername.len(),
         );
     }
+}
+
+/// `servername: ""` sends no SNI, and the host is the name to verify.
+fn verify_without_sni(owner: f64, config: &mut TlsClientConfigData, host: String) {
+    let state = crate::payload_socket::state(owner);
+    crate::native_transport::set_identity_host(state, &host);
+    config.host_without_sni = Some(host);
 }
 
 pub(crate) fn defer_failure(owner: f64, message: &str) {

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use perry_ext_net::native_transport::RootedSocket;
 use perry_ffi::{
     alloc_string, get_handle, get_handle_mut, JsClosure, JsValue, RawClosureHeader, StringHeader,
 };
@@ -42,15 +43,20 @@ pub(crate) use deferred_events::{
     queue_listen_error_parts, register_listen_callback, withdraw_listen_callbacks,
 };
 use deferred_events::{drain_deferred_close_for, drain_deferred_listen_for};
+pub(crate) mod limits;
 mod turnloop_listen;
 use turnloop_listen::try_listen_on_turnloop;
 pub(crate) use turnloop_listen::{
-    emit_connection, idle_close_ms, note_turnloop_request_aborted, queue_turnloop_upgrade,
-    turnloop_connection_closed,
+    emit_connection, idle_close, idle_close_ms, note_turnloop_request_aborted,
+    queue_turnloop_upgrade, turnloop_connection_closed,
 };
+
+/// Node's default `connectionsCheckingInterval`.
+const CONNECTIONS_CHECKING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Backing struct for an `http.Server` JS-side handle.
 pub struct HttpServer {
+    pub(super) tls: Option<Box<super::https_server::ServerTls>>,
     next_exchange_slot: usize,
     free_exchange_slots: Vec<usize>,
     pub async_id: u64,
@@ -127,6 +133,9 @@ pub struct HttpServer {
     /// so we track just the flag the `_http_server` introspection key
     /// exposes.
     pub connections_checking_interval_destroyed: bool,
+    /// The longest a receiving connection waits before its limits are read
+    /// again: an assignment has no other way to reach it.
+    pub connections_checking_interval: std::time::Duration,
     /// #5011 — mirrors Node's `server.unref()` / `server.ref()`. When
     /// `unref()`ed, a listening server no longer keeps the event loop
     /// alive, so the process can exit even while it's still bound. Starts
@@ -191,6 +200,7 @@ impl HttpServer {
     /// (https / http2 / test fixtures).
     pub fn with_handler(handler: i64) -> Self {
         Self {
+            tls: None,
             next_exchange_slot: 0,
             free_exchange_slots: Vec::new(),
             async_id: 0,
@@ -217,6 +227,7 @@ impl HttpServer {
             keep_alive: false,
             keep_alive_initial_delay: 0.0,
             connections_checking_interval_destroyed: false,
+            connections_checking_interval: CONNECTIONS_CHECKING_INTERVAL,
             refed: true,
             is_bun_server: false,
             bun_error_handler: 0,
@@ -335,7 +346,6 @@ pub(crate) fn any_owned_server(mut f: impl FnMut(&HttpServer) -> bool) -> bool {
     let mut found = false;
     let mut check = |s: &HttpServer| found |= s.owned_here() && f(s);
     perry_ffi::iter_handles_of::<HttpServer, _>(|s| check(s));
-    perry_ffi::iter_handles_of::<crate::server::https_server::HttpsServer, _>(|s| check(&s.base));
     perry_ffi::iter_handles_of::<crate::server::http2_server::Http2SecureServer, _>(|s| {
         check(&s.base)
     });
@@ -346,7 +356,6 @@ pub(crate) fn any_owned_server(mut f: impl FnMut(&HttpServer) -> bool) -> bool {
 pub(crate) fn owned_server_handles() -> Vec<i64> {
     let mut ids = Vec::new();
     perry_ffi::iter_handle_ids_of::<HttpServer, _>(|id| ids.push(id));
-    perry_ffi::iter_handle_ids_of::<crate::server::https_server::HttpsServer, _>(|id| ids.push(id));
     perry_ffi::iter_handle_ids_of::<crate::server::http2_server::Http2SecureServer, _>(|id| {
         ids.push(id)
     });
@@ -374,19 +383,13 @@ pub struct HttpPendingUpgrade {
 
 /// Read the `HttpServer` behind a JS server handle, whichever flavour it is.
 ///
-/// `https.Server` and `http2.SecureServer` both embed an `HttpServer` as
-/// `base`, and the turnloop connection layer needs the same five fields off
-/// all three (`keepAliveTimeout`, `listening`, `maxRequestsPerSocket`,
-/// `noDelay`, and the listener map) without caring which it has.
+/// HTTP and HTTPS share the ordinary payload. HTTP/2 embeds the same base.
 pub(crate) fn with_base_server<R>(handle: i64, f: impl FnOnce(&HttpServer) -> R) -> Option<R> {
     if let Some(server) = object::state(handle) {
         return Some(f(unsafe { &*server }));
     }
     if let Some(server) = get_handle::<HttpServer>(handle) {
         return Some(f(&server));
-    }
-    if let Some(server) = get_handle::<crate::server::https_server::HttpsServer>(handle) {
-        return Some(f(&server.base));
     }
     get_handle::<crate::server::http2_server::Http2SecureServer>(handle)
         .map(|server| f(&server.base))
@@ -403,9 +406,6 @@ pub(crate) fn with_base_server_mut<R>(
     }
     if let Some(server) = get_handle_mut::<HttpServer>(handle) {
         return Some(f(server));
-    }
-    if let Some(server) = get_handle_mut::<crate::server::https_server::HttpsServer>(handle) {
-        return Some(f(&mut server.base));
     }
     get_handle_mut::<crate::server::http2_server::Http2SecureServer>(handle)
         .map(|server| f(&mut server.base))
@@ -440,7 +440,7 @@ pub extern "C" fn js_node_http_create_server(handler: i64) -> i64 {
     } else {
         handle_to_pointer_f64(handler)
     };
-    object_handle(object::new_server(cb, undefined))
+    object_handle(object::new_server(cb, undefined, false))
 }
 
 perry_ffi::realm_decl! {
@@ -471,6 +471,11 @@ perry_ffi::realm_decl! {
         // runtime emits through the server's own `emit`.
         calls(field(result, emit), this = result, args = [str("request"), returned(2), returned(3)], throws = host);
         calls(field(result, emit), this = result, args = [str("checkContinue"), returned(2), returned(3)], throws = host);
+        calls(field(result, emit), this = result,
+            args = [str("dropRequest"), returned(2), field(returned(2), socket)], throws = host);
+        calls(field(returned(3), writeContinue), this = returned(3), args = [], throws = host);
+        calls(field(returned(3), writeHead), this = returned(3), args = [prim(num)], throws = host);
+        calls(field(returned(3), end), this = returned(3), args = [], throws = host);
         calls(field(result, emit), this = result,
             args = [str("upgrade"), returned(2), field(returned(2), socket), fresh(Buffer.prototype)], throws = host);
         calls(field(result, emit), this = result,
@@ -513,6 +518,11 @@ perry_ffi::realm_decl! {
         calls(field(result, emit), this = result, args = [str("request"), returned(2), returned(3)], throws = host);
         calls(field(result, emit), this = result, args = [str("checkContinue"), returned(2), returned(3)], throws = host);
         calls(field(result, emit), this = result,
+            args = [str("dropRequest"), returned(2), field(returned(2), socket)], throws = host);
+        calls(field(returned(3), writeContinue), this = returned(3), args = [], throws = host);
+        calls(field(returned(3), writeHead), this = returned(3), args = [prim(num)], throws = host);
+        calls(field(returned(3), end), this = returned(3), args = [], throws = host);
+        calls(field(result, emit), this = result,
             args = [str("upgrade"), returned(2), field(returned(2), socket), fresh(Buffer.prototype)], throws = host);
         calls(field(result, emit), this = result,
             args = [str("clientError"), fresh(Error.prototype), fresh(node:net.Socket.prototype)], throws = host);
@@ -522,7 +532,7 @@ perry_ffi::realm_decl! {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_node_http_server_new(first: f64, second: f64) -> f64 {
-    object::new_server(first, second)
+    object::new_server(first, second, false)
 }
 
 /// Largest `requestTimeout` Node accepts, mirroring its
@@ -562,6 +572,7 @@ pub(crate) fn sanitize_request_timeout(ms: f64) -> f64 {
 /// in `types.rs` so we don't introduce a second runtime-object-read API
 /// surface — keeps the crate independent of perry-runtime's internal
 /// ObjectHeader layout.
+#[cfg(test)]
 pub(crate) fn apply_server_options(server: &mut HttpServer, options_f64: f64) {
     use perry_ffi::JsValue;
     let v = JsValue::from_bits(options_f64.to_bits());
@@ -1311,38 +1322,6 @@ pub extern "C" fn js_node_http_server_process_pending() -> i32 {
         exchanges::finish(owner.get());
     }
 
-    let mut https_handles: Vec<i64> = Vec::new();
-    perry_ffi::iter_handle_ids_of::<crate::server::https_server::HttpsServer, _>(|id| {
-        https_handles.push(id)
-    });
-    https_handles.retain(|h| {
-        get_handle::<crate::server::https_server::HttpsServer>(*h)
-            .is_some_and(|s| s.base.owned_here())
-    });
-    for h in https_handles {
-        count += drain_deferred_listen_for::<crate::server::https_server::HttpsServer, _>(h, |s| {
-            &mut s.base
-        });
-        count += drain_deferred_close_for::<crate::server::https_server::HttpsServer, _>(h, |s| {
-            &mut s.base
-        });
-        // An HTTPS server's upgrades were never drained at all. It did not show
-        // until the turnloop path started answering an attached
-        // `WebSocketServer` on an `https.createServer()`: the `101` went out
-        // over TLS and the client opened, and then `wss.on('connection')` never
-        // fired, because the record queued against the HTTPS server's handle
-        // had no reader. The queue is keyed by server handle and is transport-
-        // agnostic, so this is the same drain as the HTTP one.
-        count += drain_upgrades(h);
-        count += crate::server::client_error::drain_client_errors(h);
-        while let Some(p) = crate::server::https_server::try_recv_pending_https_nonblocking(h) {
-            crate::server::https_server::process_pending_https(p);
-            count += 1;
-        }
-        count += crate::server::turnloop_serve::flush_bodies(h);
-        crate::server::turnloop_serve::settle_deferred_eofs(h);
-    }
-
     let mut h2_handles: Vec<i64> = Vec::new();
     perry_ffi::iter_handle_ids_of::<crate::server::http2_server::Http2SecureServer, _>(|id| {
         h2_handles.push(id)
@@ -1443,11 +1422,103 @@ pub(crate) fn try_recv_pending_nonblocking(server_handle: i64) -> Option<HttpPen
 
 /// A heap request's body reaches its stream once the `'request'` listeners
 /// have run, as node's parser pushes it after `parserOnIncoming` returns.
-pub(crate) fn deliver_heap_body(req: f64) {
+pub(crate) fn deliver_heap_body(req: f64, connection: Option<&RootedSocket>) {
     let handle = object_handle(req);
     if crate::server::request_payload::is_request(handle) {
-        crate::server::request_payload::deliver_body(handle);
+        crate::server::request_payload::deliver_body(handle, connection);
     }
+}
+
+/// The connection of an HTTP/1 request, read before the program can assign
+/// `req.socket`.
+pub(crate) fn connection_of(req: f64) -> Option<RootedSocket> {
+    if !crate::server::request_payload::is_request(object_handle(req)) {
+        return None;
+    }
+    let socket = unsafe { perry_ffi::runtime_get(req, b"socket") };
+    JsValue::from_bits(socket.to_bits())
+        .is_pointer()
+        .then(|| RootedSocket::new(socket))
+}
+
+/// Construct the response of an exchange on a server object and deliver both
+/// messages, as node's `parserOnIncoming`. A throw anywhere in it is an
+/// uncaught exception that stops the connection's parser. The response, unless
+/// there is none left to answer.
+fn dispatch_exchange(
+    owner: &perry_ffi::TransientRootedNanbox,
+    req: &perry_ffi::TransientRootedNanbox,
+    socket: &perry_ffi::TransientRootedNanbox,
+    pending: &mut HttpPendingRequest,
+) -> Option<f64> {
+    use crate::server::bun_server::call_catching;
+    use crate::server::turnloop_serve as serve;
+    use perry_ext_net::native_transport as net;
+
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let scope = perry_ffi::TransientRootScope::enter();
+    let connection = JsValue::from_bits(socket.get().to_bits())
+        .is_pointer()
+        .then(|| net::RootedSocket::new(socket.get()));
+    let route = pending.route.take();
+    if let (Some(id), Some((_, seq))) = (&connection, &route)
+        && serve::discard_after_throw(id, *seq)
+    {
+        return None;
+    }
+    let threw = |error: f64| {
+        let error = scope.root_nanbox(error);
+        if let Some(id) = &connection {
+            serve::callback_threw(id, serve::HEAD_THREW);
+        }
+        net::uncaught(error.get());
+    };
+
+    let born = unsafe {
+        call_catching(|| {
+            crate::server::response::exchange_response(
+                object_handle(owner.get()),
+                req.get(),
+                socket.get(),
+                route,
+            )
+        })
+    };
+    if let Some(error) = born.thrown {
+        threw(error);
+        return None;
+    }
+    let response = scope.root_nanbox(born.value);
+
+    let delivered = unsafe {
+        call_catching(|| {
+            if crate::server::response::limit_exchange(owner.get(), socket.get(), response.get()) {
+                let event = constructor::key("dropRequest");
+                perry_ffi::runtime_call(owner.get(), b"emit", &[event, req.get(), socket.get()]);
+                perry_ffi::runtime_call(response.get(), b"writeHead", &[503.0]);
+                perry_ffi::runtime_call(response.get(), b"end", &[]);
+                return undefined;
+            }
+            let event = if pending.is_check_continue
+                && serve::has_listener(object_handle(owner.get()), "checkContinue")
+            {
+                "checkContinue"
+            } else {
+                if pending.is_check_continue {
+                    perry_ffi::runtime_call(response.get(), b"writeContinue", &[]);
+                }
+                "request"
+            };
+            let event = constructor::key(event);
+            perry_ffi::runtime_call(owner.get(), b"emit", &[event, req.get(), response.get()]);
+            undefined
+        })
+    };
+    match delivered.thrown {
+        Some(error) => threw(error),
+        None => deliver_heap_body(req.get(), connection.as_ref()),
+    }
+    Some(response.get())
 }
 
 /// Dispatch one pending request — fire `'request'` listeners, then
@@ -1496,42 +1567,29 @@ fn process_pending(mut pending: HttpPendingRequest) {
         }
     }
 
+    if typed {
+        let answered = dispatch_exchange(&owner, &req_root, &res_root, &mut pending)
+            .map(|response| exchange_roots.root_nanbox(response));
+        unsafe { js_promise_run_microtasks() };
+        if let Some(response) = answered {
+            pending.server_handle = object_handle(owner.get());
+            pending.request = req_root.get();
+            pending.response = response.get();
+            finalize_or_park_request(&pending);
+        }
+        if incoming_async_id != 0 {
+            unsafe { crate::js_async_hooks_provider_end(incoming_async_id) };
+        }
+        return;
+    }
+
+    let connection = connection_of(req_root.get());
     let res_root = exchange_roots.root_nanbox(crate::server::response::exchange_response(
         object_handle(owner.get()),
         req_root.get(),
         res_root.get(),
         pending.route.take(),
     ));
-
-    if typed {
-        let event = if pending.is_check_continue
-            && crate::server::turnloop_serve::has_listener(
-                object_handle(owner.get()),
-                "checkContinue",
-            ) {
-            "checkContinue"
-        } else {
-            "request"
-        };
-        let event = constructor::key(event);
-        unsafe {
-            perry_ffi::runtime_call(
-                owner.get(),
-                b"emit",
-                &[event, req_root.get(), res_root.get()],
-            );
-        }
-        deliver_heap_body(req_root.get());
-        unsafe { js_promise_run_microtasks() };
-        pending.server_handle = object_handle(owner.get());
-        pending.request = req_root.get();
-        pending.response = res_root.get();
-        finalize_or_park_request(&pending);
-        if incoming_async_id != 0 {
-            unsafe { crate::js_async_hooks_provider_end(incoming_async_id) };
-        }
-        return;
-    }
 
     // Fire `'request'` listeners (Node's `server.on('request', ...)`).
     // Node's emitter invokes them with `this` bound to the server, so the
@@ -1592,7 +1650,7 @@ fn process_pending(mut pending: HttpPendingRequest) {
                 js_promise_run_microtasks();
             }
         }
-        deliver_heap_body(req_root.get());
+        deliver_heap_body(req_root.get(), connection.as_ref());
         pending.response = res_root.get();
         pending.request = req_root.get();
         finalize_or_park_request(&pending);
@@ -1623,7 +1681,7 @@ fn process_pending(mut pending: HttpPendingRequest) {
                 );
             }
             if request_rooted.is_empty() {
-                deliver_heap_body(req_root.get());
+                deliver_heap_body(req_root.get(), connection.as_ref());
             }
             js_promise_run_microtasks();
         }
@@ -1645,12 +1703,12 @@ fn process_pending(mut pending: HttpPendingRequest) {
                 );
             }
             if index + 1 == last_listener {
-                deliver_heap_body(req_root.get());
+                deliver_heap_body(req_root.get(), connection.as_ref());
             }
             js_promise_run_microtasks();
         }
     }
-    deliver_heap_body(req_root.get());
+    deliver_heap_body(req_root.get(), connection.as_ref());
 
     // #4728 — if the handler already finished the response (the common
     // synchronous `res.end(...)` shape, or an async handler whose

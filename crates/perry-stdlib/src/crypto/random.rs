@@ -393,6 +393,7 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
             super::hash_handles::adopt_digest_prototype(family, arg(0));
             undefined
         }
+        "createECDH" | "ECDH" => js_crypto_create_ecdh(arg(0)),
         "convertKey" => js_crypto_ecdh_convert_key(arg(0), arg(1), arg(2), arg(3), arg(4)),
         "createHash" => js_crypto_create_hash_options(str_ptr(0), arg(1)),
         // #11617: one-shot `crypto.hash(alg, data, enc = "hex")` reached
@@ -403,30 +404,30 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
                 .then(|| arg(2));
             crypto_hash_one_shot(str_ptr(0), arg(1), encoding)
         }
-        "createSign" | "Sign" => js_crypto_create_sign(str_ptr(0)),
-        "createVerify" | "Verify" => js_crypto_create_verify(str_ptr(0)),
+        "createSign" | "Sign" => js_crypto_create_sign(arg(0)),
+        "createVerify" | "Verify" => js_crypto_create_verify(arg(0)),
         // One-shot `crypto.sign(alg, data, key[, cb])` / `crypto.verify(alg,
         // data, key, sig[, cb])` reached through a CommonJS `require('crypto')`
         // receiver or as a detached value. Without these arms both fell to
         // `_ => undefined` while the static-receiver lowering worked.
-        "sign" if args_len >= 4 => js_crypto_sign_async(str_ptr(0), bytes_ptr(1), arg(2), arg(3)),
-        "sign" => {
-            pointer_value(js_crypto_sign_rsa_sha256(str_ptr(0), bytes_ptr(1), arg(2)) as *mut u8)
-        }
-        "verify" if args_len >= 5 => {
-            js_crypto_verify_async(str_ptr(0), bytes_ptr(1), arg(2), bytes_ptr(3), arg(4))
-        }
-        "verify" => js_crypto_verify_rsa_sha256(str_ptr(0), bytes_ptr(1), arg(2), bytes_ptr(3)),
+        "sign" if args_len >= 4 => js_crypto_sign_async(arg(0), arg(1), arg(2), arg(3)),
+        "sign" => pointer_value(js_crypto_sign_rsa_sha256(arg(0), arg(1), arg(2)) as *mut u8),
+        "verify" if args_len >= 5 => js_crypto_verify_async(arg(0), arg(1), arg(2), arg(3), arg(4)),
+        "verify" => js_crypto_verify_rsa_sha256(arg(0), arg(1), arg(2), arg(3)),
+        "publicEncrypt" => pointer_value(js_crypto_public_encrypt(arg(0), arg(1)) as *mut u8),
+        "publicDecrypt" => pointer_value(js_crypto_public_decrypt(arg(0), arg(1)) as *mut u8),
+        "privateEncrypt" => pointer_value(js_crypto_private_encrypt(arg(0), arg(1)) as *mut u8),
+        "privateDecrypt" => pointer_value(js_crypto_private_decrypt(arg(0), arg(1)) as *mut u8),
         "createHmac" => js_crypto_create_hmac(str_ptr(0), bytes_ptr(1)),
         "createCipheriv" => js_crypto_create_cipheriv(arg(0), arg(1), arg(2), arg(3)),
         "createDecipheriv" => js_crypto_create_decipheriv(arg(0), arg(1), arg(2), arg(3)),
         "createDiffieHellman" | "DiffieHellman" => {
-            js_crypto_create_diffie_hellman(arg(0), arg(1), arg(2))
+            js_crypto_create_diffie_hellman(arg(0), arg(1), arg(2), arg(3))
         }
         "createDiffieHellmanGroup" | "getDiffieHellman" | "DiffieHellmanGroup" => {
             js_crypto_get_diffie_hellman(arg(0))
         }
-        "diffieHellman" => pointer_value(js_crypto_diffie_hellman(arg(0)) as *mut u8),
+        "diffieHellman" => js_crypto_diffie_hellman(arg(0), arg(1)),
         "encapsulate" if args_len >= 2 => js_crypto_encapsulate_async(arg(0), arg(1)),
         "encapsulate" => pointer_value(js_crypto_encapsulate(arg(0)) as *mut u8),
         "decapsulate" if args_len >= 3 => js_crypto_decapsulate_async(arg(0), arg(1), arg(2)),
@@ -460,41 +461,17 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
         // The missing throw left `secretOrPrivateKey` undefined and crashed at
         // `secretOrPrivateKey.type` ("Cannot read properties of undefined").
         // The runtime helpers throw on invalid material, matching Node.
-        "createSecretKey" => {
-            let encoding = if args_len >= 2 && JSValue::from_bits(arg(1).to_bits()).is_any_string()
-            {
-                str_ptr(1)
-            } else {
-                0
-            };
-            pointer_value(js_crypto_create_secret_key(bytes_ptr(0), encoding) as *mut u8)
-        }
+        "createSecretKey" => pointer_value(js_crypto_create_secret_key(arg(0), arg(1)) as *mut u8),
         "createPrivateKey" => {
             f64::from_bits(JSValue::string_ptr(js_crypto_create_private_key_value(arg(0))).bits())
         }
         "createPublicKey" => {
             f64::from_bits(JSValue::string_ptr(js_crypto_create_public_key_value(arg(0))).bits())
         }
-        "generatePrime" if args_len >= 3 => js_crypto_generate_prime_async(arg(0), arg(1), arg(2)),
-        "generatePrime"
-            if args_len == 2
-                && perry_runtime::closure::is_closure_ptr(
-                    perry_runtime::value::js_nanbox_get_pointer(arg(1)) as usize,
-                ) =>
-        {
-            js_crypto_generate_prime_async(arg(0), undefined, arg(1))
-        }
-        "generatePrime" | "generatePrimeSync" => js_crypto_generate_prime_sync(arg(0), arg(1)),
-        "checkPrime" if args_len >= 3 => js_crypto_check_prime_async(arg(0), arg(1), arg(2)),
-        "checkPrime"
-            if args_len == 2
-                && perry_runtime::closure::is_closure_ptr(
-                    perry_runtime::value::js_nanbox_get_pointer(arg(1)) as usize,
-                ) =>
-        {
-            js_crypto_check_prime_async(arg(0), undefined, arg(1))
-        }
-        "checkPrime" | "checkPrimeSync" => js_crypto_check_prime_sync(arg(0), arg(1)),
+        "generatePrime" => js_crypto_generate_prime_async(arg(0), arg(1), arg(2)),
+        "generatePrimeSync" => js_crypto_generate_prime_sync(arg(0), arg(1)),
+        "checkPrime" => js_crypto_check_prime_async(arg(0), arg(1), arg(2)),
+        "checkPrimeSync" => js_crypto_check_prime_sync(arg(0), arg(1)),
         // #11046: the inventory helpers are reached through this dispatcher
         // whenever the receiver is not a statically-known `node:crypto`
         // reference — `let crypto; crypto = require('node:crypto');
@@ -803,42 +780,6 @@ pub(super) fn nanboxed_to_usize(bits: f64) -> Option<usize> {
     Some(bits as usize)
 }
 
-pub(super) unsafe fn crypto_value_bytes(bits: f64) -> Vec<u8> {
-    bytes_from_value_bits(bits.to_bits()).unwrap_or_default()
-}
-
-pub(super) fn bytes_to_u128(bytes: &[u8]) -> Option<u128> {
-    if bytes.len() > 16 {
-        return None;
-    }
-    let mut n = 0u128;
-    for &b in bytes {
-        n = (n << 8) | b as u128;
-    }
-    Some(n)
-}
-
-pub(super) unsafe fn object_field_bool(obj_bits: u64, name: &[u8]) -> Option<bool> {
-    if (obj_bits >> 48) as u16 != 0x7FFD {
-        return None;
-    }
-    let obj_ptr = (obj_bits & 0x0000_FFFF_FFFF_FFFF) as *const ObjectHeader;
-    if (obj_ptr as usize) < 0x1000 {
-        return None;
-    }
-    let key_ptr = js_string_from_bytes(name.as_ptr(), name.len() as u32);
-    match js_object_get_field_by_name(obj_ptr, key_ptr).bits() {
-        0x7FFC_0000_0000_0004 => Some(true),
-        0x7FFC_0000_0000_0003 => Some(false),
-        _ => None,
-    }
-}
-
-pub(super) unsafe fn object_field_u128(obj_bits: u64, name: &[u8]) -> Option<u128> {
-    let bits = object_field_bits(obj_bits, name)?;
-    bytes_to_u128(&crypto_value_bytes(f64::from_bits(bits)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,16 +805,17 @@ mod tests {
         for text in ["a", "abc", "abcde"] {
             let bits = perry_runtime::JSValue::short_string_unchecked(text.as_bytes()).bits();
             unsafe {
-                assert_eq!(crypto_value_bytes(f64::from_bits(bits)), text.as_bytes());
                 assert_eq!(
-                    crypto_key_input_to_private_pem(bits)
-                        .as_deref()
-                        .map(String::as_str),
-                    Some(text)
+                    bytes_from_value_bits(bits).as_deref(),
+                    Some(text.as_bytes())
                 );
-                assert_eq!(
-                    crypto_key_input_to_public_pem(bits),
-                    None,
+                let value = f64::from_bits(bits);
+                let pem = crypto_key_input_to_private_pem(value, KeyArg::PRIVATE);
+                assert_eq!(pem.as_str(), text);
+                assert!(
+                    catch_runtime_throw(|| {
+                        crypto_key_input_to_public_pem(value, KeyArg::PUBLIC);
+                    }),
                     "{text} is no public key"
                 );
             }
@@ -1174,6 +1116,28 @@ mod tests {
     fn js_str(s: &str) -> f64 {
         let ptr = perry_runtime::js_string_from_bytes(s.as_ptr(), s.len() as u32);
         f64::from_bits(perry_runtime::JSValue::string_ptr(ptr).bits())
+    }
+
+    #[test]
+    fn check_prime_with_a_callback_runs_on_the_pool() {
+        let _agent = OwnAgent::enter();
+        reset_record();
+        let method = b"checkPrime";
+        let args = [
+            boxed_ptr(unsafe { alloc_buffer_from_slice(&[7]) } as *const u8),
+            make_record_callback(),
+        ];
+        let submitted = perry_runtime::turnloop_pool::submitted_total();
+        unsafe {
+            js_crypto_native_dispatch(method.as_ptr(), method.len(), args.as_ptr(), args.len());
+        }
+        assert_eq!(
+            perry_runtime::turnloop_pool::submitted_total(),
+            submitted + 1
+        );
+        assert!(!CB_FIRED.with(|f| f.get()));
+        pump_event_loop_until_fired();
+        assert!(CB_FIRED.with(|f| f.get()) && CB_ERR_NULLISH.with(|f| f.get()));
     }
 
     #[test]

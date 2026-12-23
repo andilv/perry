@@ -52,7 +52,8 @@ mod decl_accessors;
 pub(crate) mod declarations;
 pub(crate) use decl_accessors::{
     class_chain_setter_apply, install_decl_prototype_accessor_at, instance_chain_getter_value,
-    instance_chain_setter_apply, instance_chain_setter_apply_bytes, invoke_instance_getter,
+    instance_chain_setter_apply, instance_chain_setter_apply_bytes, instance_proto_accessor_bytes,
+    invoke_instance_getter,
 };
 pub use declarations::{
     js_register_class_declaration, ClassDeclaration, ClassMemberDecl, CLASS_MEMBER_GETTER,
@@ -81,6 +82,8 @@ pub(crate) mod parent_static;
 mod prototype_methods;
 pub(crate) mod prototype_objects;
 mod realm_forget;
+#[cfg(test)]
+pub(crate) use realm_forget::clear_class_identity_word;
 #[cfg(test)]
 #[path = "class_registry/realm_forget_tests.rs"]
 mod realm_forget_tests;

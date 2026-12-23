@@ -235,8 +235,7 @@ pub(crate) fn collect_head_pattern_leaves(
                 match prop {
                     ast::ObjectPatProp::Assign(assign) => {
                         let name = assign.key.sym.to_string();
-                        let id =
-                            ctx.define_head_binding(is_var, &name, Type::Any, assign.key.span);
+                        let id = ctx.define_head_binding(is_var, &name, Type::Any, assign.key.span);
                         out.push((name, id));
                     }
                     ast::ObjectPatProp::KeyValue(kv) => {
@@ -272,10 +271,42 @@ pub(crate) fn emit_for_of_pattern_binding(
     var_idx: &mut usize,
     out: &mut Vec<Stmt>,
 ) -> Result<()> {
+    emit_named_pattern_binding(ctx, pat, source, ".for", var_ids, var_idx, out)
+}
+
+/// The same for a `catch` parameter.
+pub(crate) fn emit_catch_pattern_binding(
+    ctx: &mut LoweringContext,
+    pat: &ast::Pat,
+    source: Expr,
+    var_ids: &[(String, LocalId)],
+    out: &mut Vec<Stmt>,
+) -> Result<()> {
+    emit_named_pattern_binding(ctx, pat, source, ".catch", var_ids, &mut 0, out)
+}
+
+/// `source_name` is V8's name for the variable that holds the source.
+fn emit_named_pattern_binding(
+    ctx: &mut LoweringContext,
+    pat: &ast::Pat,
+    source: Expr,
+    source_name: &str,
+    var_ids: &[(String, LocalId)],
+    var_idx: &mut usize,
+    out: &mut Vec<Stmt>,
+) -> Result<()> {
     if matches!(pat, ast::Pat::Array(_) | ast::Pat::Object(_)) && for_of_pattern_protocol_on() {
-        return emit_for_of_pattern_protocol(ctx, pat, source, var_ids, var_idx, out);
+        let source_name = PatternSource::Named(source_name.to_string());
+        return emit_for_of_pattern_protocol(ctx, pat, source, &source_name, var_ids, var_idx, out);
     }
     emit_for_of_pattern_binding_indexed(ctx, pat, source, var_ids, var_idx, out)
+}
+
+/// What a `for (let { a } = o; ..)` declarator's pattern takes apart.
+pub(crate) fn for_init_source(decl: &ast::VarDeclarator) -> PatternSource {
+    decl.init
+        .as_deref()
+        .map_or(PatternSource::Unnamed, PatternSource::of)
 }
 
 /// `PERRY_FOR_OF_PATTERN_PROTOCOL=0` (also `off` / `false`) is main's for-of
@@ -329,6 +360,7 @@ fn emit_for_of_pattern_protocol(
     ctx: &mut LoweringContext,
     pat: &ast::Pat,
     source: Expr,
+    source_name: &PatternSource,
     var_ids: &[(String, LocalId)],
     var_idx: &mut usize,
     out: &mut Vec<Stmt>,
@@ -344,6 +376,9 @@ fn emit_for_of_pattern_protocol(
                 var_ids.len()
             )
         })?;
+    // The leaves of a `var` head are the function's bindings, which any other
+    // statement may write.
+    let mutable = ids.iter().any(|(_, id)| ctx.var_hoisted_ids.contains(id));
     for (lo, (_, id)) in spans.iter().zip(ids) {
         ctx.lexical_forward_decls.insert(*lo, *id);
     }
@@ -353,10 +388,18 @@ fn emit_for_of_pattern_protocol(
             let plan =
                 crate::destructuring::plan_for_unproven_source(ctx, source, out, arr_pat.span.lo.0);
             crate::destructuring::lower_array_pattern_binding_guarded(
-                ctx, arr_pat, plan, false, false, out,
+                ctx, arr_pat, plan, mutable, false, out,
             )
         }
-        _ => crate::destructuring::lower_pattern_binding_into(ctx, pat, source, false, false, out),
+        _ => crate::destructuring::lower_pattern_binding_into(
+            ctx,
+            pat,
+            source,
+            source_name,
+            mutable,
+            false,
+            out,
+        ),
     };
     // A leaf the binder did not reach (an error) must not leak its id into a
     // later declaration at the same span.
@@ -630,9 +673,11 @@ pub(crate) fn lower_stmt(
     let Some(kind) = crate::lower::jump_frame_kind(stmt) else {
         return lower_stmt_inner(ctx, module, stmt);
     };
+    let head = dead_zone::enter_loop_head(ctx, stmt);
     let depth = ctx.push_jump_frame(kind, Some(stmt));
     let start = module.init.len();
     let lowered = lower_stmt_inner(ctx, module, stmt);
+    dead_zone::leave(ctx, head, &mut module.init[start..]);
     if let Some(label) = ctx.pop_jump_frame(depth) {
         crate::lower::label_lowered_loop(&mut module.init[start..], label);
     }
@@ -1043,7 +1088,6 @@ fn lower_stmt_inner(
                                 // both lower to a receiver-less NativeMethodCall here, so
                                 // this arm covers both shapes.
                                 let http_class = match (mod_name.as_str(), method.as_str()) {
-                                    ("https", "createServer") => Some("HttpsServer"),
                                     ("http2", "createSecureServer") => Some("Http2SecureServer"),
                                     ("tls", "createServer" | "Server") => Some("Server"),
                                     ("async_hooks", "createHook") => Some("AsyncHook"),
@@ -1531,7 +1575,12 @@ fn lower_stmt_inner(
                                             anyhow!("Destructuring requires an initializer")
                                         })?;
                                     let stmts = crate::destructuring::lower_pattern_binding(
-                                        ctx, &decl.name, init_expr, true, true,
+                                        ctx,
+                                        &decl.name,
+                                        init_expr,
+                                        &for_init_source(decl),
+                                        true,
+                                        true,
                                     )?;
                                     for stmt in &stmts {
                                         if let Stmt::Let { id, .. } = stmt {
@@ -1601,7 +1650,12 @@ fn lower_stmt_inner(
                                             anyhow!("Destructuring requires an initializer")
                                         })?;
                                     let stmts = crate::destructuring::lower_pattern_binding(
-                                        ctx, &decl.name, init_expr, true, false,
+                                        ctx,
+                                        &decl.name,
+                                        init_expr,
+                                        &for_init_source(decl),
+                                        true,
+                                        false,
                                     )?;
                                     for stmt in &stmts {
                                         crate::lower_decl::collect_let_decls_in_stmt(
@@ -1655,7 +1709,12 @@ fn lower_stmt_inner(
                                             anyhow!("Destructuring requires an initializer")
                                         })?;
                                     let stmts = crate::destructuring::lower_pattern_binding(
-                                        ctx, &decl.name, init_expr, true, false,
+                                        ctx,
+                                        &decl.name,
+                                        init_expr,
+                                        &for_init_source(decl),
+                                        true,
+                                        false,
                                     )?;
                                     module.init.extend(stmts);
                                     None
@@ -1746,13 +1805,11 @@ fn lower_stmt_inner(
                     if !matches!(pat, ast::Pat::Ident(_)) {
                         let mut leaves = Vec::new();
                         collect_for_of_pattern_leaves(ctx, pat, &mut leaves);
-                        let mut idx = 0usize;
-                        emit_for_of_pattern_binding(
+                        emit_catch_pattern_binding(
                             ctx,
                             pat,
                             Expr::LocalGet(param_id),
                             &leaves,
-                            &mut idx,
                             &mut binding_stmts,
                         )?;
                     }
@@ -1837,6 +1894,7 @@ fn lower_stmt_inner(
                 saved_forward_classes.extend(enter_forward_class_scope(ctx, &case.cons));
             }
 
+            let zone = dead_zone::enter(ctx, dead_zone::case_items(&switch_stmt.cases));
             for case in &switch_stmt.cases {
                 let test = case.test.as_ref().map(|e| lower_expr(ctx, e)).transpose()?;
 
@@ -1848,6 +1906,7 @@ fn lower_stmt_inner(
                 cases.push(SwitchCase { test, body });
             }
 
+            dead_zone::leave_switch(ctx, zone, &mut cases);
             exit_forward_class_scope(ctx, saved_forward_classes);
             exit_class_rename_scope(ctx, saved_class_renames);
             exit_interface_scope(ctx, interfaces);

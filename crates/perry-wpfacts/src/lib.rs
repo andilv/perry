@@ -24,6 +24,7 @@ pub mod call_kinds;
 pub mod canonical_numbers;
 mod const_arrays;
 mod const_numbers;
+mod copies;
 mod ctor_phase;
 mod decl_units;
 pub mod delta;
@@ -31,8 +32,8 @@ mod demand;
 pub mod derive;
 mod diagnostics;
 mod dump;
+mod dv_watch;
 mod element_floors;
-pub mod zero_absorbs;
 mod element_keys;
 pub mod family_reach;
 pub mod field_read_calls;
@@ -51,6 +52,7 @@ mod hold_ledger;
 pub mod host;
 mod imported_consts;
 mod k3_census;
+mod laps;
 mod ledger;
 pub mod list_caps;
 mod member_ops;
@@ -68,14 +70,22 @@ mod rest_elems;
 mod rest_fields;
 mod rooted;
 mod shadow_writes;
+mod site_reps;
 mod ta_elements;
+mod ta_protos;
+mod ta_slice;
+mod typeof_kinds;
+pub mod zero_absorbs;
 pub use shadow_writes::{ShadowLists, ShadowWrites};
+mod int_webs;
 pub mod signatures;
 mod solve;
 mod summary;
 #[cfg(test)]
 mod tests;
+mod toint_uses;
 pub mod topstop;
+pub use int_webs::IntCosts;
 mod trunc_locals;
 mod units;
 pub mod unknown_seeds;
@@ -87,12 +97,12 @@ pub use bindings::{
 };
 pub use derive::dispatch::{elide_enabled, MethodCallCertificate};
 pub use derive::native_calls::{
-    has_own_calls_of, has_own_methods_of, native_member_calls_of, pure_reads_of,
-    url_getter_reads_of,
+    function_member_calls_of, has_own_calls_of, has_own_methods_of, native_member_calls_of,
+    pure_reads_of, url_getter_reads_of,
 };
 pub use derive::{
-    Access, ClassTarget, DispatchObligation, ElementFacts, ElementKey, ElementOp, FieldFacts, KindFact,
-    ReceiverValue, SiteFacts, TemplateFacts, Verdict,
+    Access, ClassTarget, DispatchObligation, ElementFacts, ElementKey, ElementOp, FieldFacts,
+    KindFact, ReceiverValue, SiteFacts, TemplateFacts, Verdict,
 };
 pub use family_reach::{FamilyReach, FamilyVerdict, NativeDispatch};
 pub use field_read_calls::{FieldReadCall, FieldReadDefault};
@@ -113,7 +123,9 @@ pub(crate) const PROGRAM_GLOBAL_KEY: &str = "\u{1}prog";
 
 mod native_abi;
 pub use native_abi::NativeExterns;
-pub use perry_api_manifest::{NativeParam, NativePayload, NativeResult, NativeSignature};
+pub use perry_api_manifest::{
+    NativeParam, NativePayload, NativeRejection, NativeResult, NativeSignature,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct FactsConfig {
@@ -127,6 +139,8 @@ pub struct FactsConfig {
     pub roots: Vec<String>,
     /// Capture observational site data for the existing facts dump only.
     pub diagnostics: bool,
+    /// The target processor's costs for the integer webs (`int_webs`).
+    pub int_costs: IntCosts,
     /// Record the constraint relations for the independent recomputation.
     pub relations: bool,
     /// No integer intervals (`model::range`): every Number is ⊤
@@ -170,6 +184,17 @@ pub struct FactsConfig {
     /// the narrowed reads after the branch again (`PERRY_FACTS_LEAVING_WRITES=0`;
     /// `gen::narrow`, "Writes on a leaving path").
     pub no_leaving_writes: bool,
+    /// R-WEB-DERIVED off (`PERRY_FACTS_VERSION_RELAY=0`): the start of an
+    /// R-ASSIGNED version (`gen::narrow::push_version`) is a plain copy
+    /// target again and widens after `WIDEN_STEPS` growths.
+    pub no_version_relay: bool,
+    /// R-END-RELAY off (`PERRY_FACTS_END_RELAY=0`): the end node of a
+    /// narrowing (`gen::narrow::end_relay_of`) is a copy target that widens
+    /// after `WIDEN_STEPS` growths even while only its start reaches it.
+    pub no_end_relay: bool,
+    /// R-TRIP-BOUND off (`PERRY_FACTS_TRIP_BOUND=0`): a counter stepped in a
+    /// constant-trip nest is not capped (`gen::trip_bound`).
+    pub no_trip_bound: bool,
     /// An element read's past-the-end `undefined` is unconditional again
     /// (`PERRY_FACTS_ELEM_UNDEF=0`, PR-C1: `Cons::ElemUndef`).
     pub no_elem_undef: bool,
@@ -196,10 +221,9 @@ pub struct FactsConfig {
     /// Manifest contracts. As for primitive externs, a native function can
     /// access program objects only through values delivered to foreign code.
     pub native_externs: NativeExterns,
-    /// JSON position classes (`solve::json_pos`), default OFF
-    /// (`PERRY_FACTS_JSON_POSITIONS=1`): off, a parse's objects are one
-    /// token (BATCHB28: on, the three.js skin solve runs past its bound).
-    pub json_positions: bool,
+    /// JSON position classes (`solve::json_pos`) are on. Set (the tests'
+    /// control), the objects of one parse are one token.
+    pub no_json_positions: bool,
     /// The program links an approved Node-API addon (the driver's
     /// `native_addons`): perry installs the runtime's Node-API host
     /// (`js_runtime_install_node_api_host`) only then, and without it a
@@ -306,6 +330,9 @@ pub struct Stats {
     pub gen_ms: f64,
     pub solve_ms: f64,
     pub derive_ms: f64,
+    /// Wall time of each step of the derive, in the order they ran
+    /// (`laps::Laps`).
+    pub derive_steps: Vec<(&'static str, f64)>,
     pub pops: u64,
     /// Summary instances, the shared ones among them, and calls expanded
     /// into their caller's summary.
@@ -546,6 +573,8 @@ pub fn compute_with(
     pf
 }
 
+mod cjs_fresh_key;
+mod json_names;
 #[path = "lib/program_facts.rs"]
 mod program_facts;
 use program_facts::{
@@ -589,6 +618,9 @@ fn generate<'a>(
         birth_census,
         false,
     );
+    g.m.cjs_compiled =
+        cjs_fresh_key::compiled_names(sorted, cfg.sabotage.as_deref() == Some("cjsfreshkey"));
+    g.m.json_names = json_names::text_names(sorted);
     // DECISIONS 225: a body is walked once its function can run.
     g.m.act = act;
     match hold {
@@ -623,9 +655,17 @@ fn generate<'a>(
     g.dynimport_sabotage = cfg.sabotage.as_deref() == Some("dynimport");
     g.chain_call_sabotage = cfg.sabotage.as_deref() == Some("chaincall");
     g.native_export_sabotage = cfg.sabotage.as_deref() == Some("nativeexport");
+    g.ns_var_early_sabotage = cfg.sabotage.as_deref() == Some("nsvarearly");
     g.ext_result_sabotage = cfg.sabotage.as_deref() == Some("extresult");
+    g.ext_bytes_sabotage = cfg.sabotage.as_deref() == Some("extbytes");
+    g.ui_row_sabotage = cfg.sabotage.as_deref() == Some("uirow");
+    g.ui_stack_sabotage = cfg.sabotage.as_deref() == Some("uistack");
+    g.ui_shape_sabotage = cfg.sabotage.as_deref() == Some("uishape");
     g.m.ext_callee_sabotage = cfg.sabotage.as_deref() == Some("extcallee");
     g.m.nb_truthy_sabotage = cfg.sabotage.as_deref() == Some("nbtruthy");
+    g.m.px_iter_self_sabotage = cfg.sabotage.as_deref() == Some("px_iter_self");
+    g.m.px_key_num_sabotage = cfg.sabotage.as_deref() == Some("px_key_num");
+    g.m.px_native_this_sabotage = cfg.sabotage.as_deref() == Some("px_native_this");
     g.sitew_sabotage = cfg.sabotage.as_deref() == Some("sitew-accessor");
     g.exportskey_sabotage = cfg.sabotage.as_deref() == Some("exportskey-guard");
     if let Some(s) = g.m.stop_top.as_mut() {
@@ -638,30 +678,56 @@ fn generate<'a>(
     g.m.range_sabotage = cfg.sabotage.as_deref() == Some("range");
     g.m.rerun_sabotage = cfg.sabotage.as_deref() == Some("rerunlists");
     g.m.eq_presence_sabotage = cfg.sabotage.as_deref() == Some("eqpresence");
+    g.m.absent_key_sabotage = cfg.sabotage.as_deref() == Some("absentkey");
     g.m.prim_eq_sabotage = cfg.sabotage.as_deref() == Some("primeq");
+    g.m.prim_eq_sym_sabotage = cfg.sabotage.as_deref() == Some("primeqsym");
+    g.m.switch_total_sabotage = cfg.sabotage.as_deref() == Some("switchtotal");
+    g.m.switch_total_off = std::env::var("PERRY_FACTS_SWITCH_TOTAL").as_deref() == Ok("0");
     g.m.typeof_str_sabotage = cfg.sabotage.as_deref() == Some("typeofstr");
     g.m.process_ipc_sabotage = cfg.sabotage.as_deref() == Some("processipc");
     g.m.wl_order = cfg.wl_order.unwrap_or_else(crate::model::WlOrder::from_env);
     g.m.arr_len_sabotage = cfg.sabotage.as_deref() == Some("arrlen");
+    g.m.seal_name_sabotage = cfg.sabotage.as_deref() == Some("sealname");
+    g.m.protodef_sabotage = cfg.sabotage.as_deref() == Some("protodef");
     g.m.work_sabotage = cfg.sabotage.as_deref() == Some("work");
     g.m.assign_pairs_sabotage = cfg.sabotage.as_deref() == Some("assignpairs");
+    g.m.assign_key_sabotage = cfg.sabotage.as_deref() == Some("assignkey");
     g.m.elem_undef = !cfg.no_elem_undef;
     g.m.elem_undef_sabotage = cfg.sabotage.as_deref() == Some("arrundef");
     g.m.copy_len_sabotage = cfg.sabotage.as_deref() == Some("copylen");
     g.m.numkey_sabotage = cfg.sabotage.as_deref() == Some("numkey");
     g.m.globget_sabotage = cfg.sabotage.as_deref() == Some("globget");
+    g.m.nsinherit_sabotage = cfg.sabotage.as_deref() == Some("nsinherit");
     g.m.defcls_sabotage = cfg.sabotage.as_deref() == Some("defcls");
+    g.m.late_accessor_sabotage = cfg.sabotage.as_deref() == Some("lateaccessor");
+    g.m.late_symbol_sabotage = cfg.sabotage.as_deref() == Some("latesymbol");
+    g.m.late_define_sabotage = cfg.sabotage.as_deref() == Some("latedefine");
+    g.m.del_definite_sabotage = cfg.sabotage.as_deref() == Some("delkeydefinite");
     g.m.numkey_wrong = cfg.sabotage.as_deref() == Some("numkey-wrong");
     g.m.mapkeys_sabotage = cfg.sabotage.as_deref() == Some("mapkeys");
+    g.m.desckey_sabotage = cfg.sabotage.as_deref() == Some("desckey");
+    g.m.desckey_wrong = cfg.sabotage.as_deref() == Some("desckey-wrong");
+    g.m.accrecv_sabotage = cfg.sabotage.as_deref() == Some("accrecv");
+    g.m.thiscallable_sabotage = cfg.sabotage.as_deref() == Some("thiscallable");
+    g.m.effectread_sabotage = cfg.sabotage.as_deref() == Some("effectread");
     g.m.concat_sabotage = cfg.sabotage.as_deref() == Some("concat");
+    g.m.key_concat_sabotage = cfg.sabotage.as_deref() == Some("keyconcat");
+    g.m.pfx_head_sabotage = cfg.sabotage.as_deref() == Some("pfxhead");
     g.m.mapkeys_wrong = cfg.sabotage.as_deref() == Some("mapkeys-wrong");
+    g.m.dv_kind_sabotage = cfg.sabotage.as_deref() == Some("dvkind");
     g.m.symfor_sabotage = cfg.sabotage.as_deref() == Some("symfor");
+    g.m.fn_kind_sabotage = cfg.sabotage.as_deref() == Some("fnkindproto");
+    g.m.ns_prim_call_sabotage = cfg.sabotage.as_deref() == Some("nsprimcall");
+    g.m.ns_prim_call_wrong = cfg.sabotage.as_deref() == Some("nsprimcall-wrong");
     g.m.spread_key_sabotage = cfg.sabotage.as_deref() == Some("spreadkey");
     g.m.rfam_off = cfg.sabotage.as_deref() == Some("fam")
         || std::env::var("PERRY_FACTS_RFAM").is_ok_and(|v| v == "0");
+    g.m.iset_off = std::env::var("PERRY_FACTS_ISET").is_ok_and(|v| v == "0");
+    g.m.iset_read_sabotage = cfg.sabotage.as_deref() == Some("isetread");
     g.m.forin_arr_sabotage = cfg.sabotage.as_deref() == Some("forinarr");
     g.m.freshroot_off = matches!(cfg.sabotage.as_deref(), Some("freshroot" | "births"));
     g.m.runimage_off = matches!(cfg.sabotage.as_deref(), Some("runimage" | "births"));
+    g.m.birth_toks_off = cfg.sabotage.as_deref() == Some("birthtoks");
     g.m.argsbirth_off = cfg.sabotage.as_deref() == Some("argsbirth")
         || std::env::var("PERRY_FACTS_ARGSBIRTH").is_ok_and(|v| v == "0");
     g.m.fromargs_off = cfg.sabotage.as_deref() == Some("fromargs")
@@ -678,16 +744,16 @@ fn generate<'a>(
         || std::env::var("PERRY_FACTS_CONSTSRC").is_ok_and(|v| v == "0");
     g.m.lazydst_off = cfg.sabotage.as_deref() == Some("lazydst")
         || std::env::var("PERRY_FACTS_LAZYDST").is_ok_and(|v| v == "0");
-    g.m.topcallee_off = cfg.sabotage.as_deref() == Some("topcallee")
-        || std::env::var("PERRY_FACTS_TOPCALLEE").is_ok_and(|v| v == "0");
     g.m.litpos_off = cfg.sabotage.as_deref() == Some("litpos")
         || std::env::var("PERRY_FACTS_LITPOS").is_ok_and(|v| v == "0");
     g.m.symdef_off = cfg.sabotage.as_deref() == Some("symdef")
         || std::env::var("PERRY_FACTS_SYMDEF").is_ok_and(|v| v == "0");
     g.m.obsbirth_off = matches!(cfg.sabotage.as_deref(), Some("obsbirth" | "sharedalone"))
         || std::env::var("PERRY_FACTS_OBS_BIRTH").is_ok_and(|v| v == "0");
-    g.m.obsall_off = matches!(cfg.sabotage.as_deref(), Some("obsall" | "obsbirth" | "sharedalone"))
-        || std::env::var("PERRY_FACTS_OBS_ALL").is_ok_and(|v| v == "0");
+    g.m.obsall_off = matches!(
+        cfg.sabotage.as_deref(),
+        Some("obsall" | "obsbirth" | "sharedalone")
+    ) || std::env::var("PERRY_FACTS_OBS_ALL").is_ok_and(|v| v == "0");
     g.m.mixed_key_sabotage = cfg.sabotage.as_deref() == Some("mixedkey");
     g.m.acc_bfn_sabotage = cfg.sabotage.as_deref() == Some("accbfn");
     g.m.groups_arg_sabotage = cfg.sabotage.as_deref() == Some("groupsarg");
@@ -695,6 +761,20 @@ fn generate<'a>(
     g.m.number_call_sabotage = cfg.sabotage.as_deref() == Some("numbercall");
     g.m.const_numbers = !cfg.no_const_numbers;
     g.m.const_number_sabotage = cfg.sabotage.as_deref() == Some("constnum");
+    g.m.dv_readonly_off = !dv_watch::enabled();
+    g.m.dv_readonly_sabotage = cfg.sabotage.as_deref() == Some("dvreadonly");
+    g.m.ta_slice_off = !ta_slice::enabled();
+    g.m.ta_proto_sabotage = cfg.sabotage.as_deref() == Some("taproto");
+    g.m.ta_slice_sabotage = cfg.sabotage.as_deref() == Some("sliceowner");
+    g.m.ta_from_sabotage = cfg.sabotage.as_deref() == Some("tafrom");
+    g.m.bytes_operand_off = matches!(
+        std::env::var("PERRY_FACTS_BYTES_OPERAND").as_deref(),
+        Ok("0") | Ok("off") | Ok("false")
+    );
+    g.m.bytes_operand_sabotage = cfg.sabotage.as_deref() == Some("bytesoperand");
+    g.m.ta_birth_len_sabotage = cfg.sabotage.as_deref() == Some("tabirthlen");
+    g.m.abuf_len_off = std::env::var("PERRY_FACTS_ABUF_LEN").is_ok_and(|v| v == "0");
+    g.m.abuf_view_sabotage = cfg.sabotage.as_deref() == Some("abufview");
     g.m.arr_cap_sabotage = matches!(cfg.sabotage.as_deref(), Some("arrcap" | "densebirth"));
     g.m.arr_floor_sabotage = cfg.sabotage.as_deref() == Some("arrfloor");
     g.m.arr_append_sabotage = cfg.sabotage.as_deref() == Some("arrappend");
@@ -732,7 +812,13 @@ fn generate<'a>(
     g.m.verify_named_delete = cfg.verify_facts;
     g.m.named_delete_sabotage = cfg.verify_facts && cfg.sabotage.as_deref() == Some("nameddelete");
     g.m.path_copy_sabotage = cfg.sabotage.as_deref() == Some("pathcopy");
+    g.m.forin_own_get_sabotage = cfg.sabotage.as_deref() == Some("forinownget");
+    g.m.assign_index_sabotage = cfg.sabotage.as_deref() == Some("assignindex");
+    g.m.forin_meet_sabotage = cfg.sabotage.as_deref() == Some("forinmeet");
+    g.m.json_wild_parent_sabotage = cfg.sabotage.as_deref() == Some("jsonwildparent");
+    g.m.json_name_text_sabotage = cfg.sabotage.as_deref() == Some("jsonnametext");
     g.m.iter_record_sabotage = cfg.sabotage.as_deref() == Some("iterrecord");
+    g.m.using_dispose_sabotage = cfg.sabotage.as_deref() == Some("usingdispose");
     g.m.declined_sabotage = cfg.sabotage.as_deref() == Some("declined");
     g.m.feed_core_error_own(cfg.sabotage.as_deref() == Some("ceown"));
     g.m.chan_sabotage = cfg.sabotage.as_deref() == Some("nochan");
@@ -744,6 +830,7 @@ fn generate<'a>(
     g.m.named_lengths = named_lengths::enabled() && !cfg.unit;
     g.m.map_values = solve::map_vals::enabled();
     g.m.map_values_sabotage = cfg.sabotage.as_deref() == Some("mapvals");
+    g.m.map_get_key_sabotage = cfg.sabotage.as_deref() == Some("mapgetkey");
     booleans::configure(&mut g.m, cfg.sabotage.as_deref());
     g.m.rest_lane_sabotage = cfg.sabotage.as_deref() == Some("restlane");
     g.m.exact_rules = !cfg.no_exact_rules;
@@ -755,13 +842,28 @@ fn generate<'a>(
     g.m.zero_sign_nz_sabotage = cfg.sabotage.as_deref() == Some("zerosign-nz");
     g.m.zs_record = cfg.verify_facts;
     g.leaving_writes = !cfg.no_leaving_writes;
+    g.version_relay = !cfg.no_version_relay;
+    g.end_relay = !cfg.no_end_relay;
+    g.end_relay_sabotage = cfg.sabotage.as_deref() == Some("endrelay");
+    g.trip_bound = !cfg.no_trip_bound;
     g.leaving_write_sabotage = cfg.sabotage.as_deref() == Some("leavingwrite");
+    g.narrow_else_sabotage = cfg.sabotage.as_deref() == Some("narrowelse");
+    g.loop_step_sabotage = cfg.sabotage.as_deref() == Some("loopstep");
     g.var_decl_write_sabotage = cfg.sabotage.as_deref() == Some("vardeclwrite");
     g.exit_narrow_sabotage = cfg.sabotage.as_deref() == Some("exitnarrow");
     g.arg_write_sabotage = cfg.sabotage.as_deref() == Some("assertw");
+    g.bound_web_sabotage = cfg.sabotage.as_deref() == Some("boundweb");
+    g.alias_write_sabotage = cfg.sabotage.as_deref() == Some("aliaswrite");
+    g.diff_clip_sabotage = r#gen::narrow::DiffSab::of(cfg.sabotage.as_deref());
+    g.cell_guard_on = std::env::var("PERRY_FACTS_CELL_GUARD").as_deref() != Ok("0");
+    g.cell_guard_sabotage = cfg.sabotage.as_deref() == Some("cellguard");
+    g.and_join_sabotage = cfg.sabotage.as_deref() == Some("andjoin");
+    g.g1_sabotage = cfg.sabotage.as_deref() == Some("g1true");
+    g.elem_guard_sabotage = cfg.sabotage.as_deref() == Some("elemguard");
+    g.sum_guard_on =
+        g.cell_guard_on && std::env::var("PERRY_FACTS_SUM_GUARD").as_deref() != Ok("0");
     g.int_ranges = !cfg.no_int_ranges;
-    g.m.len_u32 =
-        !cfg.no_int_ranges && std::env::var("PERRY_FACTS_LEN_U32").as_deref() != Ok("0");
+    g.m.len_u32 = !cfg.no_int_ranges && std::env::var("PERRY_FACTS_LEN_U32").as_deref() != Ok("0");
     g.arr_lengths = g.int_ranges && !cfg.no_array_lengths;
     g.guard_ranges = g.int_ranges && !cfg.no_guard_ranges;
     g.guard_presence = !cfg.no_guard_presence;
@@ -776,7 +878,18 @@ fn generate<'a>(
             };
         }
     }
-    g.m.json_positions = cfg.json_positions;
+    // Negative control `paykind`: a raw slot claimed a read-only span (no
+    // escape); the verifier's boundary check stops the call (exit 86).
+    if cfg.verify_facts && cfg.sabotage.as_deref() == Some("paykind") {
+        for sig in g.m.native_externs.values_mut() {
+            for p in &mut sig.params {
+                if *p == NativeParam::Foreign {
+                    *p = NativeParam::Bytes;
+                }
+            }
+        }
+    }
+    g.m.json_positions = !cfg.no_json_positions;
     g.m.node_addons = cfg.node_addons;
     g.name_folds = reach::name_folds() && cfg.sabotage.as_deref() != Some("noreachfolds");
     g.m.reach_new_target =
@@ -1207,8 +1320,16 @@ fn compute_act<'a>(
     let (mut g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms) = {
         let activation = act.as_ref().map(|a| a.on.len());
         let again = act.clone();
-        let (mut g, mut gen_ms, mut t1) =
-            generate(&sorted, cfg, published, view, act.take(), Hold::Once, t0, spent);
+        let (mut g, mut gen_ms, mut t1) = generate(
+            &sorted,
+            cfg,
+            published,
+            view,
+            act.take(),
+            Hold::Once,
+            t0,
+            spent,
+        );
         crate::diagnostics::keysnap_plan(&mut g);
         let activation =
             activation.map(|n| format!("active={n} functions={} rounds={rounds}", g.m.funcs.len()));
@@ -1221,7 +1342,16 @@ fn compute_act<'a>(
             spent = g.m.phase_work();
             drop(g);
             let t2 = std::time::Instant::now();
-            let (g2, _, t3) = generate(&sorted, cfg, published, view, again, Hold::Seeded(why), t2, spent);
+            let (g2, _, t3) = generate(
+                &sorted,
+                cfg,
+                published,
+                view,
+                again,
+                Hold::Seeded(why),
+                t2,
+                spent,
+            );
             g = g2;
             gen_ms += t3.duration_since(t2).as_secs_f64() * 1000.0;
             t1 = t3;
@@ -1358,10 +1488,13 @@ fn compute_act<'a>(
                     model::Key::Named(a) => m.accessors.get(&(*h, *a)).map_or(0, |x| x.0.len()),
                     model::Key::Any(_) => m.accessor_keys.get(h).map_or(0, |x| x.len()),
                 };
+                let sum = |f: &dyn Fn(&model::AccSub) -> usize| -> usize {
+                    gr.subs.values().map(f).sum()
+                };
                 (
-                    m.nodes[gr.ar as usize].pts.len(),
-                    m.nodes[gr.gt as usize].pts.len(),
-                    m.nodes[gr.ar as usize].succ.len(),
+                    sum(&|s| m.nodes[s.ar as usize].pts.len()),
+                    sum(&|s| m.nodes[s.gt as usize].pts.len()),
+                    gr.subs.len(),
                     ng,
                     *h,
                     *k,
@@ -1371,7 +1504,7 @@ fn compute_act<'a>(
         gs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         for (ar, gt, succ, ng, h, k) in gs.iter().take(12) {
             eprintln!(
-                "perry: wpfacts accgroup {} key={} ar={ar} gt={gt} ar_succ={succ} accessors={ng}",
+                "perry: wpfacts accgroup {} key={} ar={ar} gt={gt} subs={succ} accessors={ng}",
                 m.tok_name(*h),
                 m.key_name(*k)
             );
@@ -1445,7 +1578,10 @@ fn compute_act<'a>(
         g.m.aborted = true;
     }
     let t2 = std::time::Instant::now();
+    let mut laps = laps::Laps::new();
     g.resolve_param_guards();
+    g.copies = copies::Copies::new(&g.m);
+    laps.lap("copies");
     // I32 at rest (PR A): a field's representation (`FieldFacts::rep`, a
     // Number field's I32 or an `Arr` field's `elem`) reads int demand, so
     // demand is solved before the derive. It reads only the solved graph.
@@ -1457,22 +1593,23 @@ fn compute_act<'a>(
     let zero_sign_tolerated = if g.m.aborted {
         0
     } else {
-        zero_sign::solve(&mut g.m)
+        zero_sign::solve(&mut g.m, &g.copies, cfg.diagnostics)
     };
-    let zero_sign_tolerated_elems = g
-        .m
-        .all_fields
-        .values()
-        .filter(|&&e| g.m.nodes[e as usize].zs_tol())
-        .count() as u32;
+    laps.lap("zero-sign");
+    let zero_sign_tolerated_elems =
+        g.m.all_fields
+            .values()
+            .filter(|&&e| g.m.nodes[e as usize].zs_tol())
+            .count() as u32;
     let demand_first = demand::at_rest_demand();
     if demand_first && !g.m.aborted && g.int_ranges && demand::enabled() {
-        demand::solve(&mut g.m);
+        demand::solve(&mut g.m, &g.copies);
     }
+    laps.lap("int-demand");
     let (mut templates, mut sites) = if g.m.aborted {
         (Vec::new(), Vec::new())
     } else {
-        derive::derive(&mut g)
+        derive::derive(&mut g, &mut laps)
     };
     k3_census::write(&g);
     // Value records: a verdict per literal template, after
@@ -1490,6 +1627,7 @@ fn compute_act<'a>(
         .map(|a| (a.tmpl, a.elems_of))
         .collect();
     records::mark_fields(&g.m, &mut templates);
+    laps.lap("records");
     if g.m.value_records && std::env::var("PERRY_VALUE_RECORDS_TRACE").as_deref() == Ok("1") {
         for l in records::ledger_lines(&templates, &record_arrays) {
             eprintln!("perry: wpfacts: {}", l.trim_start_matches("# "));
@@ -1500,8 +1638,9 @@ fn compute_act<'a>(
     } else {
         derive::element_facts(&g)
     };
+    laps.lap("elements");
     if !demand_first && !g.m.aborted && g.int_ranges && demand::enabled() {
-        demand::solve(&mut g.m);
+        demand::solve(&mut g.m, &g.copies);
     }
     // I32 at rest (PR B): the at-rest templates, which `ArrRep::at_rest`
     // (`bindings::collect`) reads. After demand: an element rep reads it.
@@ -1510,7 +1649,9 @@ fn compute_act<'a>(
         (g.m.rest_tmpls, g.m.rest_refused) = (rest, refused);
         rest_elems::mark_fields(&g.m, &mut templates);
     }
+    laps.lap("rest-elems");
     let mut bindings = bindings::collect(&g, cfg.verify_facts);
+    laps.lap("bindings");
     // NXETAG1: TRUNC-ONLY locals take the facts of the program whose
     // writes of them are `| 0` (`trunc_locals`); before every pass that
     // reads a binding's representation.
@@ -1522,7 +1663,26 @@ fn compute_act<'a>(
             cfg.diagnostics.then_some(&mut trunc_probe),
         );
     }
+    // R-TOINT-USES: the locals no use can tell from their ToInt32.
+    if !g.m.aborted && g.int_ranges {
+        let sabotage = cfg.sabotage.as_deref() == Some("toint");
+        toint_uses::collect(&g.modules, &mut bindings, sabotage);
+    }
+    // INT64D: the integer webs decide which admissible locals are carried as
+    // integers; after every pass that changes a local's representation,
+    // before every pass that reads one (`signatures`).
+    if !g.m.aborted && g.int_ranges && int_webs::enabled() {
+        let borders = signatures::call_borders(&g, &sites);
+        int_webs::collect(
+            &g.modules,
+            &mut bindings,
+            cfg.int_costs,
+            &borders,
+            cfg.diagnostics.then_some(&mut trunc_probe),
+        );
+    }
     rest_elems::export(&g, &mut bindings);
+    laps.lap("int-webs");
     records::export(&g, &mut bindings);
     fill_births::export(&g.m, &mut bindings);
     push_fills::export(&g.m, &mut bindings);
@@ -1533,6 +1693,7 @@ fn compute_act<'a>(
         rest_fields::admit(&g, &mut templates)
     };
     rest_fields::export_reads(&g, &templates, &mut bindings);
+    laps.lap("rest-fields");
     let mut rep_probe = if cfg.diagnostics && !g.m.aborted {
         let mut p = bindings::rep_probe(&g);
         p.extend(rest_lanes);
@@ -1553,6 +1714,7 @@ fn compute_act<'a>(
             cfg.sabotage.as_deref() == Some("fieldreadcall"),
             cfg.sabotage.as_deref() == Some("arrb1"),
         );
+        laps.lap("field-read-calls");
     }
     if canonical_numbers::enabled() {
         canonical_numbers::collect(
@@ -1561,6 +1723,7 @@ fn compute_act<'a>(
             cfg.sabotage.as_deref(),
             cfg.diagnostics.then_some(&mut rep_probe),
         );
+        laps.lap("canonical-numbers");
     }
     if call_kinds::enabled() {
         call_kinds::collect(
@@ -1569,11 +1732,15 @@ fn compute_act<'a>(
             cfg.sabotage.as_deref(),
             cfg.diagnostics.then_some(&mut rep_probe),
         );
+        laps.lap("call-kinds");
     }
     list_caps::collect(&g, &mut bindings, cfg.diagnostics.then_some(&mut rep_probe));
+    laps.lap("list-caps");
     if cfg.verify_facts {
         element_floors::collect(&g, &mut bindings);
+        laps.lap("element-floors");
         let (on_sites, flagged) = zero_absorbs::collect(&g, &mut bindings);
+        laps.lap("zero-absorbs");
         if cfg.diagnostics && g.m.zero_sign {
             let [binary, step, other] = g.m.zs_absorb_kinds;
             rep_probe.push(format!(
@@ -1584,26 +1751,41 @@ fn compute_act<'a>(
     }
     if g.m.const_numbers {
         const_numbers::collect(&g, &mut bindings);
+        laps.lap("const-numbers");
+    }
+    for &(mi, f, ret) in &g.m.switch_totals {
+        let open = g.m.nodes[ret as usize].prim & model::prim::UNDEF != 0;
+        bindings[mi as usize]
+            .switch_totals
+            .push((g.m.funcs[f as usize].func_id, open));
+    }
+    for b in bindings.iter_mut() {
+        b.switch_totals.sort_unstable();
+        b.switch_totals.dedup();
     }
     const_arrays::collect(&g, &mut bindings);
+    laps.lap("const-arrays");
     held_lengths::collect(
         &g,
         &mut bindings,
         cfg.sabotage.as_deref() == Some("heldlen"),
         cfg.diagnostics.then_some(&mut rep_probe),
     );
+    laps.lap("held-lengths");
     named_lengths::collect(
         &g,
         &mut bindings,
         cfg.sabotage.as_deref() == Some("namedlen"),
         cfg.diagnostics.then_some(&mut rep_probe),
     );
+    laps.lap("named-lengths");
     gen_sources::collect(
         &g,
         &mut bindings,
         cfg.sabotage.as_deref() == Some("gensrc"),
         cfg.diagnostics.then_some(&mut rep_probe),
     );
+    laps.lap("gen-sources");
     quiet_sites::collect(
         &g,
         &sites,
@@ -1611,23 +1793,38 @@ fn compute_act<'a>(
         cfg.sabotage.as_deref(),
         cfg.diagnostics.then_some(&mut rep_probe),
     );
+    laps.lap("quiet-sites");
     method_sites::collect(
         &g,
         &mut bindings,
         cfg.sabotage.as_deref(),
         cfg.diagnostics.then_some(&mut rep_probe),
     );
+    laps.lap("method-sites");
     ta_elements::collect(
         &g,
         &mut bindings,
         cfg.sabotage.as_deref() == Some("taelement"),
         cfg.diagnostics.then_some(&mut rep_probe),
     );
+    laps.lap("ta-elements");
+    site_reps::collect(
+        &g,
+        &mut bindings,
+        cfg.sabotage.as_deref() == Some("sitearr"),
+        cfg.diagnostics.then_some(&mut rep_probe),
+    );
+    laps.lap("site-reps");
     element_keys::collect(&g, &mut bindings);
+    laps.lap("element-keys");
     element_keys::collect_signs(&g, &mut bindings);
+    laps.lap("element-keys-signs");
     element_keys::collect_wide(&g, &mut bindings);
+    laps.lap("element-keys-wide");
     r#gen::in_bounds::collect(&g, &mut bindings);
+    laps.lap("in-bounds");
     r#gen::in_bounds::collect_reads(&g, &mut bindings);
+    laps.lap("in-bounds-reads");
     if !g.m.aborted && signatures::enabled() {
         signatures::collect(
             &g,
@@ -1636,10 +1833,12 @@ fn compute_act<'a>(
             cfg.sabotage.as_deref(),
             cfg.diagnostics.then_some(&mut rep_probe),
         );
+        laps.lap("signatures");
     }
     // Last: the linked names take the facts every pass above gave the
     // exporters' bindings.
     imported_consts::collect(&g, &mut bindings);
+    laps.lap("imported-consts");
     if g.m.aborted {
         // Over budget: claim nothing (sound), keep the shapes for the dump.
         templates.clear();
@@ -1668,6 +1867,7 @@ fn compute_act<'a>(
         gen_ms,
         solve_ms,
         derive_ms,
+        derive_steps: laps.steps,
         pops: g.m.pops,
         instances: g.m.sum.insts.len() as u64,
         shared_instances: g
@@ -1694,12 +1894,12 @@ fn compute_act<'a>(
         widened_stop: g.m.widened_stop,
         checks,
         pts_entries: g.m.pts_entries,
-        big_nodes: big_nodes(&g.m),
-        builtin_fields: builtin_fields(&g.m),
+        big_nodes: dump_only(cfg, &g.m, big_nodes),
+        builtin_fields: dump_only(cfg, &g.m, builtin_fields),
         top_calls: g.m.top_calls,
-        field_truthy: field_truthy_filters(&g.m),
-        field_truthy_rows: field_truthy_rows(&g.m),
-        solve_counters: solve_counters(&g.m),
+        field_truthy: dump_only(cfg, &g.m, field_truthy_filters),
+        field_truthy_rows: dump_only(cfg, &g.m, field_truthy_rows),
+        solve_counters: dump_only(cfg, &g.m, solve_counters),
         profile: {
             let mut v: Vec<(String, u64, f64)> =
                 g.m.profile
@@ -1937,6 +2137,16 @@ fn compute_act<'a>(
     pf
 }
 
+/// A statistic only the facts dump prints: read off the model for a run that
+/// writes one.
+fn dump_only<T: Default>(cfg: &FactsConfig, m: &model::Model, read: fn(&model::Model) -> T) -> T {
+    if cfg.diagnostics {
+        read(m)
+    } else {
+        T::default()
+    }
+}
+
 impl ProgramFacts {
     /// DESIGN-native-dispatch PR 1: every dispatcher obligation, each owned
     /// by its site: a named member call ([`SiteFacts`]) or a HIR-specialized
@@ -1958,6 +2168,17 @@ impl ProgramFacts {
 /// (`quiet_sites`).
 pub fn quiet_sites_enabled() -> bool {
     quiet_sites::enabled()
+}
+
+/// `PERRY_FACTS_TYPEOF_KINDS=0` turns rule R-TYPEOF-SET off (`typeof_kinds`).
+pub fn typeof_kinds_enabled() -> bool {
+    typeof_kinds::enabled()
+}
+
+/// `PERRY_FACTS_SITE_ARR_REPS=0` turns rule R-SITE-ARR-NULLISH off
+/// (`site_reps`).
+pub fn site_arr_reps_enabled() -> bool {
+    site_reps::enabled()
 }
 
 /// `PERRY_FACTS_TA_ELEMENTS=0` turns the typed-array element-site fact off

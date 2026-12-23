@@ -59,7 +59,7 @@ unsafe fn pbkdf2_digest_name(digest_ptr: i64) -> String {
     if (digest_ptr as usize) < 0x1000 {
         return String::new();
     }
-    let raw = String::from_utf8_lossy(&bytes_from_ptr(digest_ptr)).to_string();
+    let raw = String::from_utf8_lossy(&name_argument(digest_ptr, "digest")).to_string();
     match raw.to_ascii_lowercase().as_str() {
         // The seven PBKDF2 digests Perry implements, under the spellings node
         // accepts. node's remaining set (sha3-*, shake*, blake2*, ripemd160,
@@ -122,26 +122,42 @@ pub unsafe extern "C" fn js_crypto_pbkdf2_async_alg(
     let digest = pbkdf2_digest_name(alg_ptr);
     let iterations = iterations as u32;
     let keylen = keylen as usize;
+    submit_with_callback(
+        callback_bits,
+        move || pbkdf2_derive(&password, &salt, iterations, keylen, &digest),
+        |delivery, callback| unsafe {
+            deliver_kdf_callback(delivery, callback, "PBKDF2REQUEST");
+        },
+    );
+    f64::from_bits(JSValue::undefined().bits())
+}
+
+/// Runs `work` on the pool, then `deliver` with `callback` on this thread, in
+/// the async context of this call.
+pub(super) fn submit_with_callback<T: Send + 'static>(
+    callback: f64,
+    work: impl FnOnce() -> T + Send + 'static,
+    deliver: impl FnOnce(perry_runtime::turnloop_pool::Delivery<T>, f64) + 'static,
+) {
     // Park both the callback and its GC-owned submission snapshot in the
     // job roots; owner-thread delivery receives their rewritten values.
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    let callback = scope.root_nanbox_f64(callback_bits);
+    let callback = scope.root_nanbox_f64(callback);
     let snapshot = perry_runtime::async_hook_slots::async_local_storage_static_snapshot_value();
     perry_runtime::turnloop_pool::submit_or_run_inline_rooted(
         vec![callback.get_nanbox_f64().to_bits(), snapshot.to_bits()],
-        move || pbkdf2_derive(&password, &salt, iterations, keylen, &digest),
+        work,
         move |delivery, roots| {
             let scope = perry_runtime::gc::RuntimeHandleScope::new();
             let callback = scope.root_nanbox_f64(f64::from_bits(roots[0]));
             let snapshot = perry_runtime::value::js_nanbox_get_pointer(f64::from_bits(roots[1]))
                 as *const perry_runtime::closure::ClosureHeader;
             perry_runtime::async_hook_slots::run_with_context_snapshot(snapshot, || {
-                deliver_kdf_callback(delivery, callback.get_nanbox_f64(), "PBKDF2REQUEST");
+                deliver(delivery, callback.get_nanbox_f64());
                 f64::from_bits(JSValue::undefined().bits())
             });
         },
     );
-    f64::from_bits(JSValue::undefined().bits())
 }
 
 /// Settle one pool-derived key: allocate its Buffer on this thread and hand it
@@ -454,7 +470,7 @@ unsafe fn node_argon2_plan(
 ) -> (argon2::Algorithm, argon2::Params, NodeArgon2Params) {
     use argon2::{Algorithm, AssociatedData, Params, ParamsBuilder};
 
-    let algorithm = String::from_utf8_lossy(&bytes_from_ptr(algorithm_ptr)).to_string();
+    let algorithm = String::from_utf8_lossy(&name_argument(algorithm_ptr, "algorithm")).to_string();
     let algorithm_kind = match algorithm.as_str() {
         "argon2d" => Algorithm::Argon2d,
         "argon2i" => Algorithm::Argon2i,
@@ -598,6 +614,7 @@ unsafe fn validate_timing_safe_equal_buffer_source(value: f64, arg_name: &str) -
     perry_runtime::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
 }
 
+/// Only names `new_hash_state_or_throw` accepts, in node's sorted order.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_crypto_get_hashes() -> *mut perry_runtime::array::ArrayHeader {
     string_array(&[
@@ -822,33 +839,27 @@ pub unsafe extern "C" fn js_crypto_get_cipher_info(alg_bits: f64, options_bits: 
         }
     }
 
-    let obj = js_object_alloc(0, 6);
-    set_object_string_field(obj, b"name", info.name);
-    set_object_value_field(obj, b"nid", info.nid);
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let obj = scope.root_raw_mut_ptr(js_object_alloc(0, 6));
+    set_object_string_field(obj.get_raw_mut_ptr(), b"name", info.name);
+    set_object_value_field(obj.get_raw_mut_ptr(), b"nid", info.nid);
     set_object_value_field(
-        obj,
+        obj.get_raw_mut_ptr(),
         b"blockSize",
         info.block_size
             .unwrap_or(f64::from_bits(JSValue::undefined().bits())),
     );
     if let Some(iv_len) = iv_len {
-        set_object_value_field(obj, b"ivLength", iv_len);
+        set_object_value_field(obj.get_raw_mut_ptr(), b"ivLength", iv_len);
     }
-    set_object_value_field(obj, b"keyLength", info.key_len);
-    set_object_string_field(obj, b"mode", info.mode);
-    f64::from_bits(JSValue::pointer(obj as *const u8).bits())
+    set_object_value_field(obj.get_raw_mut_ptr(), b"keyLength", info.key_len);
+    set_object_string_field(obj.get_raw_mut_ptr(), b"mode", info.mode);
+    f64::from_bits(JSValue::pointer(obj.get_raw_mut_ptr::<u8>()).bits())
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_crypto_get_curves() -> *mut perry_runtime::array::ArrayHeader {
-    string_array(&[
-        "prime256v1",
-        "secp256k1",
-        "secp384r1",
-        "secp521r1",
-        "X25519",
-        "X448",
-    ])
+    string_array(&["prime256v1", "secp256k1", "secp384r1", "secp521r1"])
 }
 
 /// `crypto.secureHeapUsed()` — Perry does not use OpenSSL's secure heap,
@@ -859,11 +870,13 @@ pub unsafe extern "C" fn js_crypto_secure_heap_used() -> *mut ObjectHeader {
     if obj.is_null() {
         return std::ptr::null_mut();
     }
-    set_object_value_field(obj, b"total", 0.0);
-    set_object_value_field(obj, b"used", 0.0);
-    set_object_value_field(obj, b"utilization", f64::NAN);
-    set_object_value_field(obj, b"min", 2.0);
-    obj
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let obj = scope.root_raw_mut_ptr(obj);
+    set_object_value_field(obj.get_raw_mut_ptr(), b"total", 0.0);
+    set_object_value_field(obj.get_raw_mut_ptr(), b"used", 0.0);
+    set_object_value_field(obj.get_raw_mut_ptr(), b"utilization", f64::NAN);
+    set_object_value_field(obj.get_raw_mut_ptr(), b"min", 2.0);
+    obj.get_raw_mut_ptr()
 }
 
 // Type aliases for AES-256-CBC

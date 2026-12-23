@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 fn throw_invalid_buffer_from_first_arg() -> ! {
     let message = b"The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object.";
@@ -54,17 +55,14 @@ fn buffer_from_str_bytes(str_bytes: &[u8], encoding: i32) -> *mut BufferHeader {
             // in-place writer skips both. ~2× speedup on 4 KB hex round-trips.
             1 => hex_decode_into_buffer(str_bytes),
             2 | 3 => base64_decode_into_buffer(str_bytes),
-            4 | 5 => latin1_string_to_buffer(str_bytes),
-            6 => buffer_from_vec(utf16le_string_bytes(str_bytes)),
             _ => {
-                // UTF-8 (default)
-                let len = str_bytes.len();
-                let buf = super::pool::copy(len as u32);
-                super::store::set_length(buf as usize, len as u32);
+                let bytes = string_bytes_in_encoding(str_bytes, encoding);
+                let buf = super::pool::copy(bytes.len() as u32);
+                super::store::set_length(buf as usize, bytes.len() as u32);
                 super::bytes::no_gc(|scope| {
                     super::bytes::bytes_mut(crate::value::js_nanbox_pointer(buf as i64), scope)
                         .unwrap()
-                        .copy_from_slice(str_bytes);
+                        .copy_from_slice(&bytes);
                 });
                 buf
             }
@@ -72,62 +70,20 @@ fn buffer_from_str_bytes(str_bytes: &[u8], encoding: i32) -> *mut BufferHeader {
     }
 }
 
-pub(crate) fn buffer_string_bytes_for_encoding(str_bytes: &[u8], encoding: i32) -> Vec<u8> {
+/// The bytes of a JS string, given as stored, in the encoding `encoding` tags
+/// (see `js_buffer_from_string`). `latin1` and `ascii` keep the low byte of
+/// each UTF-16 code unit, and a lone surrogate is U+FFFD in UTF-8.
+pub fn string_bytes_in_encoding(text: &[u8], encoding: i32) -> Cow<'_, [u8]> {
+    let units = || crate::punycode::decode_wtf8_to_utf16_units(text);
     match encoding {
-        1 => decode_hex(str_bytes),
-        2 | 3 => decode_base64(str_bytes),
-        4 | 5 => latin1_string_bytes(str_bytes),
-        6 => utf16le_string_bytes(str_bytes),
-        _ => str_bytes.to_vec(),
+        1 => Cow::Owned(decode_hex(text)),
+        2 | 3 => Cow::Owned(decode_base64(text)),
+        4 | 5 if text.is_ascii() => Cow::Borrowed(text),
+        4 | 5 => Cow::Owned(units().iter().map(|&unit| unit as u8).collect()),
+        6 => Cow::Owned(units().iter().flat_map(|unit| unit.to_le_bytes()).collect()),
+        _ if crate::string::is_utf8(text) => Cow::Borrowed(text),
+        _ => Cow::Owned(String::from_utf16_lossy(&units()).into_bytes()),
     }
-}
-
-fn buffer_from_vec(out: Vec<u8>) -> *mut BufferHeader {
-    unsafe {
-        let buf = super::pool::copy(out.len() as u32);
-        super::store::set_length(buf as usize, out.len() as u32);
-        if !out.is_empty() {
-            super::bytes::no_gc(|scope| {
-                super::bytes::bytes_mut(crate::value::js_nanbox_pointer(buf as i64), scope)
-                    .unwrap()
-                    .copy_from_slice(&out);
-            });
-        }
-        buf
-    }
-}
-
-/// Encode a JS string as Node's `latin1`/`binary` Buffer input encoding.
-///
-/// Perry strings are stored as UTF-8, while Node's latin1 encoder writes the
-/// low byte of each JS code point. This keeps high-bit bytes in binary-over-
-/// string payloads from being expanded into UTF-8 multibyte sequences.
-/// `ascii` uses the same input-encoding behavior in modern Node, so it
-/// shares this path.
-fn latin1_string_to_buffer(str_bytes: &[u8]) -> *mut BufferHeader {
-    buffer_from_vec(latin1_string_bytes(str_bytes))
-}
-
-fn latin1_string_bytes(str_bytes: &[u8]) -> Vec<u8> {
-    let decoded = String::from_utf8_lossy(str_bytes);
-    let mut out = Vec::with_capacity(decoded.chars().count());
-    for ch in decoded.chars() {
-        out.push((ch as u32 & 0xFF) as u8);
-    }
-    out
-}
-
-/// #10426: made `pub(crate)` so `copy_write.rs`'s `js_buffer_write_len`
-/// can reuse it for the new `ucs2Write` method (and to close the same gap
-/// in the pre-existing generic `buf.write(str, offset, 'utf16le')` path,
-/// which silently wrote raw UTF-8 bytes instead of UTF-16LE before this).
-pub(crate) fn utf16le_string_bytes(str_bytes: &[u8]) -> Vec<u8> {
-    let decoded = String::from_utf8_lossy(str_bytes);
-    let mut out = Vec::with_capacity(decoded.len() * 2);
-    for unit in decoded.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out
 }
 
 /// Map a JS string value (NaN-boxed, pointer-tagged, or raw `*const StringHeader`
@@ -672,7 +628,7 @@ pub extern "C" fn js_uint8array_new(val: f64) -> *mut BufferHeader {
     // Plain IEEE double (upper16 < 0x7FFC or > 0x7FFF) — numeric length.
     // Node applies ToIndex (NaN → 0, truncate toward zero) and throws a
     // RangeError on a negative / out-of-range length (#3662).
-    if !(0x7FFC..=0x7FFF).contains(&top16) {
+    if crate::value::JSValue::from_bits(bits).is_number() {
         // `uint8array_length_or_throw` already throws for lengths above
         // `i32::MAX` (#5067), so the cast is in range here.
         let len = uint8array_length_or_throw(val);
@@ -994,8 +950,6 @@ pub extern "C" fn js_buffer_alloc(size: i32, fill: i32) -> *mut BufferHeader {
 }
 
 /// Allocate a buffer and repeat/truncate a Node-compatible fill value.
-/// Numeric fills use the low byte; string/Buffer/Uint8Array/array fills reuse
-/// the same coercion path as `Buffer.from(value, encoding)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_alloc_fill_value(
     size: i32,
@@ -1084,33 +1038,44 @@ pub extern "C" fn js_buffer_fill_value_range(
             buf
         }
     };
-    let handles = crate::gc::RuntimeHandleScope::new();
-    let target = handles.root_raw_mut_ptr(buf);
     let value = crate::JSValue::from_bits(fill_value.to_bits());
-    let byte = if value.is_number() {
-        Some(fill_value as i64 as u8)
-    } else if value.is_bool() {
-        Some(u8::from(value.as_bool()))
-    } else if value.is_undefined() || value.is_null() {
-        Some(0)
-    } else {
-        None
-    };
-    let source = byte
-        .is_none()
-        .then(|| js_buffer_from_value(fill_value.to_bits() as i64, encoding));
-    let source = source.map(|ptr| {
+    // Node repeats encoded strings and the raw byte window of a view.
+    // Everything else goes through ToNumber once, before borrowing the
+    // destination: a coercion hook can throw, collect or mutate the buffer.
+    let source = if let Some(bytes) = crate::string::with_string_value_bytes(fill_value, |s| {
+        if s.is_empty() {
+            vec![0]
+        } else {
+            string_bytes_in_encoding(s, encoding).into_owned()
+        }
+    }) {
+        bytes
+    } else if value.is_pointer()
+        && crate::object::view_brand::view_brand(fill_value)
+            .is_some_and(|brand| brand.has_storage())
+    {
+        // Snapshot the view before a possibly overlapping write.
         super::bytes::no_gc(|scope| {
-            super::bytes::bytes(crate::value::js_nanbox_pointer(ptr as i64), scope)
+            super::bytes::bytes(fill_value, scope)
                 .unwrap_or(&[])
                 .to_vec()
         })
-    });
+    } else {
+        let handles = crate::gc::RuntimeHandleScope::new();
+        let target = handles.root_raw_mut_ptr(buf);
+        let number = crate::builtins::js_number_coerce(fill_value);
+        let bits = crate::value::dyn_to_int32(number);
+        return target.with_mut_ptr(|buf| js_buffer_fill_range(buf, bits, start, end));
+    };
+    if source.is_empty() {
+        if start < end && unsafe { super::store::validated_length(buf as usize) } != 0 {
+            let received = crate::builtins::format_jsvalue(fill_value, 0);
+            crate::validators::throw_invalid_arg_value("value", "is invalid", &received);
+        }
+        return buf;
+    }
     super::bytes::no_gc(|scope| unsafe {
-        let current = target.with_mut_ptr::<BufferHeader, _>(|current| {
-            crate::value::js_nanbox_pointer(current as i64)
-        });
-        let dst = super::bytes::bytes_mut(current, scope)?;
+        let dst = super::bytes::bytes_mut(crate::value::js_nanbox_pointer(buf as i64), scope)?;
         let clamp = |x: i32| {
             if x < 0 {
                 (dst.len() as i64 + x as i64).max(0) as usize
@@ -1121,22 +1086,14 @@ pub extern "C" fn js_buffer_fill_value_range(
         let start = clamp(start);
         let end = clamp(end);
         if start < end {
-            let dst = &mut dst[start..end];
-            let src = source.as_deref().unwrap_or(&[]);
-            if let Some(byte) = byte {
-                dst.fill(byte);
-            } else if src.is_empty() {
-                dst.fill(0);
-            } else {
-                for (i, byte) in dst.iter_mut().enumerate() {
-                    *byte = src[i % src.len()];
-                }
+            for (i, byte) in dst[start..end].iter_mut().enumerate() {
+                *byte = source[i % source.len()];
             }
         }
         Ok::<_, super::bytes::NotBytes>(())
     })
     .unwrap_or_else(|_| super::store::invalid_view());
-    target.with_mut_ptr(|target| target)
+    buf
 }
 
 /// Allocate an uninitialized buffer

@@ -1034,18 +1034,22 @@ pub(crate) unsafe fn arguments_object_set_index(
     obj: *mut ObjectHeader,
     index: u32,
     value: f64,
-) -> bool {
+) -> Option<f64> {
     if !is_arguments_object(obj) {
-        return false;
+        return None;
     }
     if write_present_element(obj, index, value) {
-        return true;
+        return Some(value);
     }
-    // Interning the key allocates, and `obj` is dereferenced after it.
+    // Interning the key allocates; `obj` and `value` are used after it.
     let scope = crate::gc::RuntimeHandleScope::new();
     let obj_h = scope.root_raw_mut_ptr(obj);
+    let value_h = scope.root_nanbox_f64(value);
+    crate::gc::collection_point("arguments.index_key");
     let key = intern_key(&index.to_string());
-    obj_h.with_mut_ptr(|obj| arguments_object_set_field(obj, key, value))
+    obj_h
+        .with_mut_ptr(|obj| arguments_object_set_field(obj, key, value_h.get_nanbox_f64()))
+        .then(|| value_h.get_nanbox_f64())
 }
 
 pub(crate) fn arguments_object_to_string_tag(value: f64) -> Option<f64> {
@@ -1301,9 +1305,9 @@ pub(crate) unsafe fn arguments_object_to_vec(obj: *const ObjectHeader) -> Option
     ))
 }
 
-/// Typed lowering's fast arm. The selected method VALUE must be the
-/// intrinsic apply at this call, or the lookup's by-name answer for a
-/// function whose pristine `Function.prototype` holds it; an override returns
+/// Typed lowering's fast arm. The selected method VALUE (a `call`/`apply`
+/// lookup always reads one) must be the intrinsic apply at this call; an
+/// override returns
 /// the internal miss value and codegen invokes that already-selected value
 /// through its ordinary site.
 #[unsafe(no_mangle)]
@@ -1314,13 +1318,7 @@ pub extern "C-unwind" fn js_arguments_forward_apply(
     args: f64,
 ) -> f64 {
     let bits = method.to_bits();
-    if bits == super::method_call::METHOD_CALL_BY_NAME_DIRECT {
-        let pair = [receiver, args];
-        if let Some(value) = unsafe { super::builtin_method::by_name_function_apply(target, &pair) }
-        {
-            return value;
-        }
-    } else if bits & !crate::value::POINTER_MASK == crate::value::POINTER_TAG {
+    if bits & !crate::value::POINTER_MASK == crate::value::POINTER_TAG {
         let address = (bits & crate::value::POINTER_MASK) as usize;
         if crate::closure::is_closure_ptr(address) {
             if let Some(info) =

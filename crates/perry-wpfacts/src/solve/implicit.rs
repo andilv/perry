@@ -268,10 +268,10 @@ impl Model {
         );
     }
 
-    /// A touch under raised limit `limit` may run program code (a hook, a
-    /// getter): a console call that code makes formats under `limit`
-    /// (`InspectDepthLimitGuard` holds for the dynamic extent). Every
-    /// ambient console request is re-issued under it (monotone).
+    /// A touch under raised limit `limit` may run program code. The runtime
+    /// starts it from the default limit
+    /// (`InspectSettingsGuard::for_program_code`); re-issuing every ambient
+    /// console request under `limit` over-approximates that (monotone).
     pub(super) fn raise_inspect_limit(&mut self, limit: u8) {
         let limit = limit.min(INSPECT_HARD_CAP);
         if limit <= self.inspect_raised.max(INSPECT_DEFAULT_LIMIT) {
@@ -288,6 +288,8 @@ impl Model {
 
     #[track_caller]
     pub(super) fn implicit_touch(&mut self, t: Tok, reason: u32, proto: Protocol, region: NodeId) {
+        // R-BYTES-OPERAND: `Any` on a value that is no byte view.
+        let proto = self.bytes_operand_on(t, proto);
         // A Proxy's ToPrimitive runs its [[Get]]s (`proxy_to_primitive`),
         // the formatter shows it running no trap (`proxy_inspect_shown`),
         // JSON serializes it through its internal methods (`proxy_json`).
@@ -384,6 +386,27 @@ impl Model {
         let mut json_own = false;
         if proto == Protocol::Any {
             reads.push(Key::any());
+        }
+        // R-BYTES-OPERAND: node reads `data.byteLength` with a [[Get]]
+        // (writeFileSync `length = data.byteLength`, then writeSync's
+        // validateOffsetLengthWrite): an accessor there runs. The native
+        // copy reads the elements of a typed array or Buffer (a DataView's
+        // bytes are no elements). `byteLength` is a DataView `READS` key
+        // and names no buffer key, so the read observes nothing else.
+        if proto == Protocol::BytesOperand {
+            let bl = Key::Named(self.atom("byteLength"));
+            reads.push(bl);
+            let dv = matches!(
+                self.toks[t as usize],
+                TokKind::Obj(tm, _) if matches!(
+                    self.tmpls[tm as usize].kind,
+                    TmplKind::BObj { what: "DataView", .. }
+                )
+            );
+            if !dv {
+                let ek = self.elem_key();
+                reads.push(ek);
+            }
         }
         if proto.reads_all() {
             if proto == Protocol::Json && self.json_reads_own(t) {
@@ -617,7 +640,6 @@ impl Model {
             site: 0,
             region: throw,
             fwd_of: None,
-            top_recv: false,
         });
         self.protocol_calls.insert(call);
         self.why_mint(call, Some(t), reason);

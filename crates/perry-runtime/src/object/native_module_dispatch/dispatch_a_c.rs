@@ -52,12 +52,6 @@ pub(crate) unsafe fn nm_dispatch_assert(ctx: &NmCtx, module_name: &str, method_n
         ("assert", "notStrictEqual")
         | ("assert/strict", "notStrictEqual")
         | ("assert/strict", "notEqual") => js_assert_not_strict_equal(arg(0), arg(1), arg(2)),
-        ("assert", "deepEqual") if assert_skip_prototype => {
-            js_assert_deep_equal_skip_prototype(arg(0), arg(1), arg(2))
-        }
-        ("assert", "notDeepEqual") if assert_skip_prototype => {
-            js_assert_not_deep_equal_skip_prototype(arg(0), arg(1), arg(2))
-        }
         ("assert", "deepStrictEqual")
         | ("assert/strict", "deepStrictEqual")
         | ("assert/strict", "deepEqual")
@@ -472,8 +466,19 @@ pub(crate) unsafe fn nm_dispatch_buffer(ctx: &NmCtx, module_name: &str, method_n
         }
         ("buffer", "isAscii") => crate::buffer::js_buffer_is_ascii(arg(0)),
         ("buffer", "isUtf8") => crate::buffer::js_buffer_is_utf8(arg(0)),
+        ("buffer", "atob" | "btoa") if args_len == 0 => {
+            crate::fs::validate::throw_type_error_with_code(
+                "The \"input\" argument must be specified",
+                "ERR_MISSING_ARGS",
+            )
+        }
+        ("buffer", "atob") => crate::value::js_nanbox_string(crate::string::js_atob(arg(0)) as i64),
+        ("buffer", "btoa") => crate::value::js_nanbox_string(crate::string::js_btoa(arg(0)) as i64),
         ("buffer", "resolveObjectURL") => {
             crate::object::global_fetch::call_buffer_resolve_object_url(arg(0))
+        }
+        ("buffer", "transcode") => {
+            ptr_to_f64(crate::buffer::js_buffer_transcode(arg(0), arg(1), arg(2)) as *const u8)
         }
 
         // ── process EventEmitter API ──

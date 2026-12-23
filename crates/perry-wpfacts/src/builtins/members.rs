@@ -23,6 +23,8 @@ pub(super) enum Mem {
     Fn,
     /// A data property or accessor whose value is a primitive of these kinds.
     Prim(u16),
+    /// A shared null-prototype record with declared primitive data fields.
+    NullRecord(&'static str),
     /// The family's constructor (`constructor`).
     Ctor,
     /// `__proto__`: the prototype object itself.
@@ -132,7 +134,10 @@ const ARRAY: &[(&str, Mem)] = &[
     ("values", Mem::Fn),
     ("with", Mem::Fn),
     (super::WK_ITERATOR, Mem::Fn),
-    ("@@__perry_wk_unscopables", Mem::Prim(prim::UNDEF)),
+    (
+        "@@__perry_wk_unscopables",
+        Mem::NullRecord("Array.prototype[\"@@unscopables\"]"),
+    ),
 ];
 
 const STRING: &[(&str, Mem)] = &[
@@ -235,6 +240,8 @@ const COLLECTION: &[(&str, Mem)] = &[
     ("entries", Mem::Fn),
     ("forEach", Mem::Fn),
     ("get", Mem::Fn),
+    ("getOrInsert", Mem::Fn),
+    ("getOrInsertComputed", Mem::Fn),
     ("has", Mem::Fn),
     ("intersection", Mem::Fn),
     ("isDisjointFrom", Mem::Fn),
@@ -434,6 +441,8 @@ const MAP_KEYS: &[&str] = &[
     "entries",
     "forEach",
     "get",
+    "getOrInsert",
+    "getOrInsertComputed",
     "has",
     "keys",
     "set",
@@ -467,6 +476,8 @@ const WEAKMAP_KEYS: &[&str] = &[
     "constructor",
     "delete",
     "get",
+    "getOrInsert",
+    "getOrInsertComputed",
     "has",
     "set",
     "@@__perry_wk_toStringTag",
@@ -1132,6 +1143,13 @@ fn host_statics(name: &str) -> NsStatics {
     NsStatics { prototype, members }
 }
 
+/// `Atomics`' realm declaration describes its statics unless
+/// `PERRY_FACTS_ATOMICS_NS` is `0`.
+fn atomics_described() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_ATOMICS_NS").as_deref() != Ok("0"))
+}
+
 /// The own properties the realm declares for namespace `ns` when that
 /// declaration describes all of them (`Own::Realm`: `host_statics`,
 /// `console`'s one birth, every own key, attribute and value).
@@ -1420,6 +1438,8 @@ pub(super) fn ns_statics(ns: BuiltinNs) -> NsStatics {
                 ("prototype", Mem::Proto),
                 ("from", Mem::Fn),
                 ("concat", Mem::Fn),
+                ("zip", Mem::Fn),
+                ("zipKeyed", Mem::Fn),
             ]),
         ),
         // `console` is one native namespace object (native_module.rs
@@ -1432,6 +1452,13 @@ pub(super) fn ns_statics(ns: BuiltinNs) -> NsStatics {
         // `Other`, the HIR global sentinel (what a bare global name is read
         // off), is the global object: an ordinary object, not callable.
         BuiltinNs::GlobalThis | BuiltinNs::Other | BuiltinNs::Process => (NsProto::Object, None),
+        // `Atomics` is one ordinary object the realm declares in full
+        // (install_static.rs: `Object.prototype`, its thirteen functions and
+        // `@@toStringTag`), as `console` is: its own keys and [[Prototype]]
+        // are that declaration, so a call of one of its members can be the
+        // intrinsic (`derive::namespace_callee`). `PERRY_FACTS_ATOMICS_NS=0`
+        // leaves it undescribed.
+        BuiltinNs::Module("Atomics") if atomics_described() => return host_statics("Atomics"),
         // A host object the realm declares: its [[Prototype]] is the one its
         // declaration names, `Object.prototype` for a module object.
         BuiltinNs::Module(name) => (declared_object_proto(name), None),
@@ -1932,7 +1959,7 @@ fn described_member(description: NsStatics, name: &str) -> Option<Option<Mem>> {
 /// constructor on its chain (`NsProto::Constructor`: `TypeError`, then
 /// `Error`) hold it? A host or undescribed namespace, or a chain that ends
 /// elsewhere: false.
-pub(super) fn ns_ctor_lacks(ns: BuiltinNs, name: &str) -> bool {
+pub(crate) fn ns_ctor_lacks(ns: BuiltinNs, name: &str) -> bool {
     let mut at = ns;
     loop {
         if is_host(at) {

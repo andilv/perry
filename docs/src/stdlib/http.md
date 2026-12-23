@@ -89,6 +89,29 @@ chains all parse). ALPN defaults to `http/1.1` only — programs that want
 HTTP/2 should reach for `node:http2`'s `createSecureServer` (which always
 advertises `[h2, http/1.1]`).
 
+### Server certificates a client accepts
+
+`tls.connect` and `https.request` / `https.get` accept and refuse a server's
+certificate as Node does, and a refusal has Node's `err.code`:
+
+- `ca` replaces the default roots, which are the operating system's. A falsy
+  `ca` (`undefined`, `null`, `""`, `0`) keeps them; `[]` trusts nothing.
+- The chain must end in a self-signed certificate that is trusted. An
+  intermediate alone in `ca` is not enough.
+- Every issuer must be a CA whose key usage, when present, allows signing. A
+  server's own certificate may be a CA too.
+- A certificate that cannot be read, or with an extension that cannot, makes no
+  chain.
+- The host is compared with the DNS names of the certificate, or with its Common
+  Name when it lists none. One `*` may stand for part of the first label, when at
+  least two labels follow it. A `checkServerIdentity` function replaces this
+  comparison, and is called only for a trusted chain.
+- With `rejectUnauthorized: false` the connection opens and
+  `socket.authorizationError` holds the code.
+- TLS options of an `https.Agent` win over the same options of the request.
+
+Not supported: certificates with a P-521 or Ed448 key are never authorized.
+
 ### `http2.createSecureServer({ key, cert }, handler)`
 
 ```typescript,no-test
@@ -219,6 +242,21 @@ change the constructor inherited by existing instances.
 Each call to `blob.stream()` returns a fresh `ReadableStream` of `Uint8Array`
 chunks. To unpack gzip data, pass `blob.stream().pipeThrough(new DecompressionStream("gzip"))`
 to `new Response(stream)` and await the response’s `arrayBuffer()`.
+
+A `ReadableStream` subclass can serve as the source or readable output of
+`pipeThrough()` and as the body of a `Response`. If you omit the constructor,
+the subclass forwards the source and queuing strategy to `ReadableStream`.
+An object created with `Object.create(ReadableStream.prototype)` has no stream
+state and cannot be piped.
+
+You can pass a `WritableStream` subclass instance directly to
+`new ReadableStream(source).pipeTo(sink)`. To keep the sink open for another
+pipe, pass `{ preventClose: true }` and await the first pipe before reusing it.
+
+With `pipeThrough({ readable, writable })`, the returned stream is the supplied
+`readable`. If both the source and that independent readable already have data,
+a fresh sink with synchronous startup receives the first write before an
+immediate `await reader.read()` resumes.
 
 `Headers` and `FormData` are iterable and can be passed to
 `Object.fromEntries`, which respects an own `Symbol.iterator` override.

@@ -39,7 +39,7 @@ pub(crate) mod builder_fold;
 mod context;
 mod context_new;
 pub(crate) use context::perry_ui_factory_returns_handle;
-mod call_site_text;
+pub(crate) mod call_site_text;
 pub(crate) mod class_capture_scope;
 pub(crate) mod expr_assign;
 mod expr_call;
@@ -98,8 +98,8 @@ pub(crate) fn native_host_builds_web_object(
 }
 
 pub(crate) use expr_member::{
-    is_fetch_response_getter_name, private_storage_property, wrap_private_guard, PRIV_OP_READ,
-    PRIV_OP_WRITE,
+    is_fetch_response_getter_name, private_storage_property, unwrap_transparent,
+    wrap_private_guard, PRIV_OP_READ, PRIV_OP_WRITE,
 };
 mod expr_misc;
 /// The Web constructors exported by node:buffer and the argument index
@@ -141,6 +141,7 @@ mod pre_scan;
 pub(crate) use pre_scan::*;
 mod closure_analysis;
 mod const_fold_fn;
+pub(crate) mod dead_zone;
 mod enum_image;
 mod eval_super_scan;
 pub(crate) mod fn_ctor_env;
@@ -156,6 +157,10 @@ pub(crate) use decorators::*;
 pub use decorators::{installs_reflect_metadata, prepend_reflect_metadata_install};
 mod template;
 pub(crate) use template::*;
+mod tool_decl;
+pub(crate) use tool_decl::{
+    is_tools_annotation, lower_tool_decl, pre_register_tools_import, tool_registrations,
+};
 mod widget_decl;
 pub(crate) use widget_decl::*;
 
@@ -228,11 +233,15 @@ mod for_of_counter_tests;
 #[cfg(test)]
 mod late_assigned_client_request_tests;
 #[cfg(test)]
+mod module_lexical_ids_tests;
+#[cfg(test)]
 mod proxy_binding_tests;
 #[cfg(test)]
 mod reflect_metadata_install_tests;
 #[cfg(test)]
 mod shim_named_import_tests;
+#[cfg(test)]
+mod suspending_destructuring_tests;
 #[cfg(test)]
 mod suspending_spread_tests;
 #[cfg(test)]

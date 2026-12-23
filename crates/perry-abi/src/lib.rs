@@ -31,9 +31,9 @@ pub use set_cells::*;
 mod realm_cells;
 pub use realm_cells::*;
 pub mod builtin_records;
-pub mod shape_record;
 pub mod facts;
 pub mod layouts;
+pub mod shape_record;
 pub use layouts::*;
 pub mod realm_header;
 pub mod realm_phase;
@@ -1244,6 +1244,11 @@ pub const METHOD_SITE_BY_NAME: u64 = 0x7FFC_0000_0000_0010;
 /// `bits | 2 == METHOD_SITE_BY_NAME_DIRECT` tests for either by-name answer.
 pub const METHOD_SITE_BY_NAME_DIRECT: u64 = 0x7FFC_0000_0000_0012;
 const _: () = assert!(METHOD_SITE_BY_NAME | 2 == METHOD_SITE_BY_NAME_DIRECT);
+/// The member word a `call`/`apply` site passes `js_function_member_lookup`
+/// when no program layout colours its key: a colour past every mask, so the
+/// leaf goes straight to its decline (which reads `Function.prototype`'s
+/// static slot) and never reads its `proto` operand.
+pub const FUNCTION_MEMBER_NO_COLOUR: u64 = (u32::MAX as u64) << 32;
 /// `object::ObjectMeta::spill` (the object-owned overflow buffer).
 pub const OBJECT_META_SPILL_OFFSET: usize = 32;
 /// `object::ObjectMeta::flags`.
@@ -1470,6 +1475,7 @@ pub struct WasmEhCheckpoint {
     pub private_member_access_hints: u64,
     pub namespace_override: u64,
     pub to_primitive: u64,
+    pub stringify: u64,
     pub ui_owner: u64,
 }
 

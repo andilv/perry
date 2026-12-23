@@ -61,12 +61,17 @@ pub(crate) fn response_body_stream(resp_id: usize) -> f64 {
     {
         return id.value();
     }
-    let bytes = match FETCH_RESPONSES.lock().unwrap().get_mut(&resp_id) {
-        Some(r) if r.body_present => std::mem::take(&mut r.body),
-        Some(_) => return f64::from_bits(TAG_NULL),
-        None => return f64::from_bits(TAG_NULL),
+    let stream = if let Some(error) = take_file_error(resp_id, false) {
+        // The stream now carries the failed read of a `Bun.file` body.
+        crate::streams::alloc_errored_readable(file_error_value(error))
+    } else {
+        let bytes = match FETCH_RESPONSES.lock().unwrap().get_mut(&resp_id) {
+            Some(r) if r.body_present => std::mem::take(&mut r.body),
+            Some(_) => return f64::from_bits(TAG_NULL),
+            None => return f64::from_bits(TAG_NULL),
+        };
+        crate::streams::alloc_readable_from_bytes(bytes)
     };
-    let stream = crate::streams::alloc_readable_from_bytes(bytes);
     if let Some(resp) = FETCH_RESPONSES.lock().unwrap().get_mut(&resp_id) {
         resp.cached_body_stream = Some(stream.bits());
         resp.body_stream = Some(stream.bits());
@@ -129,16 +134,18 @@ pub unsafe extern "C" fn js_response_static_json(
     headers_handle: f64,
 ) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[value, init_status, headers_handle]);
-    // Stringify via runtime (type_hint 1 = object)
+    // `JSON.stringify(data)`, which answers `undefined` for a value with no
+    // JSON form.
     unsafe extern "C" {
-        fn js_json_stringify(value: f64, type_hint: u32) -> *mut StringHeader;
+        fn js_json_stringify_full(value: f64, replacer: f64, spacer: f64) -> i64;
     }
-    let str_ptr = js_json_stringify(value, 1);
-    let body_str = if str_ptr.is_null() {
-        "null".to_string()
-    } else {
-        string_from_header(str_ptr).unwrap_or_else(|| "null".to_string())
-    };
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let json = js_json_stringify_full(value, undefined, undefined) as u64;
+    if json == TAG_UNDEFINED {
+        throw_fetch_type_error("Value is not JSON serializable");
+    }
+    let str_ptr = perry_runtime::js_get_string_pointer_unified(f64::from_bits(json));
+    let body_str = string_from_header(str_ptr as *const StringHeader).unwrap_or_default();
     // Same init validation as `new Response` (#10360): Node range-checks the
     // status, validates statusText (default "", not the reason phrase), and
     // rejects the always-present JSON body under a null-body status.

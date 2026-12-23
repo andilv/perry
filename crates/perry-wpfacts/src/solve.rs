@@ -9,13 +9,13 @@
 //! design section 3.2; `scripts/wpfacts_recompute.py` re-implements them.
 
 mod accessor_lookup;
-mod native_born;
 mod accessors;
 mod copy;
 mod define;
 mod forin_copy;
 mod lookup;
 pub(crate) mod map_vals;
+mod native_born;
 mod not_error;
 mod own_read;
 mod proto_first;
@@ -29,6 +29,7 @@ use crate::builtins;
 
 mod call_and_construct;
 mod native_value;
+pub(crate) mod own_descs;
 mod reflect_construct;
 mod shared;
 mod this_bind;
@@ -43,6 +44,7 @@ pub(crate) mod proxy;
 
 #[path = "solve/store.rs"]
 mod store;
+mod typed_stores;
 
 mod descriptor;
 mod escape;
@@ -433,6 +435,9 @@ impl Model {
         if !fresh.is_empty() {
             let old = std::mem::take(&mut node.pts);
             node.pts = self.sets.extend(old, &fresh);
+            if node.this_callee() {
+                self.this_callable_join(n, fresh.iter().copied());
+            }
         }
         // ⊤ arrived: a member listed before it and escaped since is that ⊤
         // now, and leaves the set (rebuilt) and the node's delta.
@@ -571,12 +576,14 @@ impl Model {
                 | Cons::NotNullish { .. }
                 | Cons::FieldTruthy { .. }
                 | Cons::Fulfil { .. }
+                | Cons::IterSelf { .. }
                 | Cons::Falsy { .. }
                 | Cons::NotBuffer { .. }
                 | Cons::CallableValues { .. }
                 | Cons::StackOverride { .. }
                 | Cons::NotObjectProto { .. }
                 | Cons::NotInstance { .. }
+                | Cons::MemberOf { .. }
                 | Cons::NotRegExp { .. }
                 | Cons::ProtoObjects { .. }
                 | Cons::NotNull { .. }
@@ -1632,6 +1639,7 @@ impl Model {
                 | Cons::GreaterThan { .. }
                 | Cons::IntegerEqual { .. }
                 | Cons::PrimEqual { .. }
+                | Cons::PrimNoneOf { .. }
                 | Cons::TypeofValue { .. }
                 | Cons::ProxyArmTarget { .. }
                 | Cons::Load { .. }
@@ -1651,7 +1659,7 @@ impl Model {
                 // (`builtins::intrinsic_miss_on`).
                 // An own descriptor observes only the declared holder.
                 TokKind::NativeProto(..)
-                    if matches!(c, Cons::OwnDescriptor { .. })
+                    if matches!(c, Cons::OwnDescriptor { .. } | Cons::OwnDescs { .. })
                         && builtins::descriptor_prototype(self, *t).is_some() => {}
                 TokKind::NativeProto(..) if builtins::realm_proto_of(self, *t).is_some() => {}
                 TokKind::NativeProto(..) => native = true,

@@ -61,6 +61,8 @@ mod spread;
 pub use spread::js_object_spread_fresh;
 pub(crate) use spread::{plain_data_entry, plain_data_len};
 #[cfg(test)]
+mod own_body_tests;
+#[cfg(test)]
 mod plain_data_tests;
 #[cfg(test)]
 mod pointer_shaped_number_tests;
@@ -88,6 +90,7 @@ pub(crate) use json_construction::{
     try_empty_json_object_preinstalled, try_object_from_inline_json_fields,
     try_object_from_prevalidated_one_field,
 };
+pub(crate) mod arg_cells;
 mod arguments;
 #[cfg(test)]
 mod arguments_bundle_tests;
@@ -106,6 +109,10 @@ mod class_gc_roots;
 mod class_handles;
 pub mod class_image;
 mod class_registry;
+#[cfg(test)]
+mod rooted_args_tests;
+#[cfg(test)]
+pub(crate) use class_registry::clear_class_identity_word;
 /// A perry/thread worker realm inheriting its spawner's class evaluations.
 pub(crate) use class_registry::inherited_evaluation;
 mod class_super_chain;
@@ -156,6 +163,8 @@ pub(crate) use gc_slots::{
     gc_field_slot_range, gc_shape_keys_edge_slot, gc_shape_prototype_edge_slot,
     rebuild_array_layout_from_slots, rebuild_object_field_layout,
 };
+pub mod blob_options;
+pub(crate) mod fetch_prototypes;
 pub(crate) mod global_fetch;
 pub(crate) use global_fetch::scan_pending_fetch_signal_root_mut;
 pub(crate) mod global_this;
@@ -296,8 +305,8 @@ mod own_override_builtin_install_tests;
 mod own_override_push_tests;
 mod server_async_dispose;
 pub(crate) use object_ops::{
-    ensure_key_in_keys_array, install_builtin_accessor, install_builtin_getter,
-    install_own_builtin_accessor,
+    ensure_key_in_keys_array, install_builtin_accessor, install_builtin_accessor_with_attrs,
+    install_builtin_getter, install_own_builtin_accessor,
 };
 mod object_ops_frozen;
 mod polymorphic_index;
@@ -460,6 +469,7 @@ pub(crate) use descriptor_state::{
     reflect_getter_closure_bits, set_accessor_descriptor, set_builtin_accessor_descriptor,
     set_builtin_property_attrs, set_property_attrs, AccessorDescriptor, PropertyAttrs,
 };
+pub use fetch_prototypes::register_fetch_prototypes;
 #[cfg(test)]
 pub(crate) use field_get_set::private_lexical_brand_depth;
 #[cfg(test)]
@@ -2127,6 +2137,8 @@ unsafe fn set_object_keys_with_live_rep(
 mod builtin_value_tests;
 #[cfg(test)]
 mod keys_front_offset_tests;
+#[cfg(test)]
+mod native_module_namespace_keys_tests;
 #[cfg(test)]
 mod native_module_namespace_proto_tests;
 #[cfg(test)]

@@ -976,6 +976,36 @@ fn lower_member_inner(ctx: &mut LoweringContext, member: &ast::MemberExpr) -> Re
         }
     }
 
+    // #1991: `ui.Key.Escape` through `import * as ui from "perry/ui"`. The const enums have no
+    // runtime value, so the member folds to its number here, as the named import's does.
+    if let (ast::Expr::Member(inner), ast::MemberProp::Ident(prop_ident)) =
+        (member.obj.as_ref(), &member.prop)
+    {
+        if let (ast::Expr::Ident(ns_ident), ast::MemberProp::Ident(enum_ident)) =
+            (inner.obj.as_ref(), &inner.prop)
+        {
+            if ctx.lookup_local(ns_ident.sym.as_ref()).is_none()
+                && matches!(
+                    ctx.lookup_native_module(ns_ident.sym.as_ref()),
+                    Some(("perry/ui", None))
+                )
+            {
+                if let Some(members) = perry_ui_model::const_enum_members(enum_ident.sym.as_ref()) {
+                    let name = prop_ident.sym.as_ref();
+                    return match members.iter().find(|m| m.name == name) {
+                        Some(m) => Ok(Expr::Number(m.value as f64)),
+                        None => crate::lower_bail!(
+                            member.span,
+                            "perry/ui.{} has no member '{}'",
+                            enum_ident.sym,
+                            name
+                        ),
+                    };
+                }
+            }
+        }
+    }
+
     // Check if this is an enum member access (e.g., Color.Red)
     if let ast::Expr::Ident(obj_ident) = member.obj.as_ref() {
         let obj_name = obj_ident.sym.to_string();
@@ -1413,30 +1443,6 @@ fn lower_member_inner(ctx: &mut LoweringContext, member: &ast::MemberExpr) -> Re
                         object: Box::new(object_expr),
                         property: property_name,
                     });
-                } else if module_name == "https"
-                    && class_name == "HttpsServer"
-                    && matches!(
-                        property_name.as_str(),
-                        "listen"
-                            | "close"
-                            | "closeAllConnections"
-                            | "closeIdleConnections"
-                            | "on"
-                            | "addListener"
-                            | "address"
-                            | "setTimeout"
-                    )
-                {
-                    // Bare reads of HTTP/HTTPS server method values
-                    // (`typeof server.listen`) return a callable bound method
-                    // rather than invoking the native method with zero args.
-                    let object_expr = lower_expr(ctx, &member.obj)?;
-                    return Ok(Expr::PropertyGet {
-                        byte_end: 0,
-                        byte_offset: crate::lower::member_token(member),
-                        object: Box::new(object_expr),
-                        property: property_name,
-                    });
                 } else if matches!(module_name.as_str(), "dns" | "dns/promises")
                     && class_name == "Resolver"
                     && is_dns_resolver_method_name(&property_name)
@@ -1718,21 +1724,7 @@ fn lower_member_inner(ctx: &mut LoweringContext, member: &ast::MemberExpr) -> Re
                             | ("ServerResponse", "statusCode")
                             | ("ServerResponse", "headersSent")
                             | ("ServerResponse", "writableEnded")
-                            | ("ServerResponse", "writableFinished")
-                            // Issue #2210 — `server.headersTimeout` etc.
-                            // get rewritten to `__get_<name>` so the read
-                            // dispatches through the per-prop FFI in
-                            // perry-ext-http (Phase 1 returns the
-                            // stored numeric default; Phase 2 will reflect
-                            // the live hyper accept-loop state).
-                            | ("HttpsServer", "listening")
-                            | ("HttpsServer", "headersTimeout")
-                            | ("HttpsServer", "keepAliveTimeout")
-                            | ("HttpsServer", "keepAliveTimeoutBuffer")
-                            | ("HttpsServer", "requestTimeout")
-                            | ("HttpsServer", "timeout")
-                            | ("HttpsServer", "maxHeadersCount")
-                            | ("HttpsServer", "maxRequestsPerSocket") => {
+                            | ("ServerResponse", "writableFinished") => {
                                 format!("__get_{}", property_name)
                             }
                             _ => property_name,
